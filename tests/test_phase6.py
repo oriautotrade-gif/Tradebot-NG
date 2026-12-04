@@ -64,17 +64,21 @@ def _client(tmp_path: Path, environ: dict, restarter, broker=None) -> TestClient
     target.parent.mkdir(parents=True, exist_ok=True)
     source = Path("config/settings.yaml")
     shutil.copy(source, target)
+    merged = dict(environ)
+    merged.setdefault("DASHBOARD_PASSWORD", "test-dashboard")
     app = create_app(
         settings_path=target,
         db_path=tmp_path / "phase6.db",
-        environ=environ,
+        environ=merged,
         restarter=restarter,
         halt_path=tmp_path / "halt",
         broker=broker,
         cache_dirs=[tmp_path / "cache"],
         log_dir=tmp_path / "logs",
     )
-    return TestClient(app)
+    client = TestClient(app)
+    assert client.post("/api/login", json={"password": merged["DASHBOARD_PASSWORD"]}).status_code == 200
+    return client
 
 
 def _held(tmp_path: Path):
@@ -109,6 +113,39 @@ def _engine(trader, risk, clock):
         log_dir=None,
         clock_getter=clock,
     )
+
+
+def test_password_gate_rejects_requests_without_a_session(tmp_path: Path):
+    target = tmp_path / "settings.yaml"
+    shutil.copy(Path("config/settings.yaml"), target)
+    app = create_app(
+        settings_path=target,
+        db_path=tmp_path / "phase6.db",
+        environ={"DASHBOARD_PASSWORD": "test-dashboard"},
+        restarter=lambda: None,
+        halt_path=tmp_path / "halt",
+        cache_dirs=[tmp_path / "cache"],
+        log_dir=tmp_path / "logs",
+    )
+    client = TestClient(app)
+    page = client.get("/")
+    assert page.status_code == 200
+    assert 'id="login-form"' in page.text
+    assert client.get("/api/status").status_code == 401
+    assert client.post("/api/login", json={"password": "wrong"}).status_code == 401
+    assert client.get("/api/status").status_code == 401
+    assert client.post("/api/login", json={"password": "test-dashboard"}).status_code == 200
+    assert client.get("/api/status").status_code == 200
+    locked = TestClient(
+        create_app(
+            settings_path=target,
+            db_path=tmp_path / "locked.db",
+            environ={"DASHBOARD_PASSWORD": ""},
+            restarter=lambda: None,
+            halt_path=tmp_path / "halt-locked",
+        )
+    )
+    assert locked.post("/api/login", json={"password": ""}).status_code == 401
 
 
 def test_live_is_refused_when_keys_are_empty(tmp_path: Path):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import subprocess
 import threading
 import uuid
@@ -11,8 +12,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import ValidationError
 
 from config.config_manager import DEFAULT_SETTINGS_PATH, Settings, load_settings, save_settings
@@ -55,10 +56,33 @@ def create_app(
     app.state.log_dir = Path(log_dir) if log_dir is not None else LOG_DIR
     app.state.jobs = {}
     app.state.job_lock = threading.Lock()
+    app.state.sessions = set()
+
+    @app.middleware("http")
+    async def password_gate(request: Request, call_next):
+        if request.url.path == "/" and request.method == "GET":
+            return await call_next(request)
+        if request.url.path == "/api/login" and request.method == "POST":
+            return await call_next(request)
+        token = request.cookies.get("dashboard_session")
+        if token and token in app.state.sessions:
+            return await call_next(request)
+        return JSONResponse(status_code=401, content={"detail": "login required"})
 
     @app.get("/")
     def index():
         return FileResponse(STATIC / "index.html")
+
+    @app.post("/api/login")
+    def login(body: dict, response: Response):
+        supplied = str(body.get("password") or "")
+        expected = _dashboard_password(app)
+        if not expected or len(supplied) != len(expected) or not secrets.compare_digest(supplied, expected):
+            raise HTTPException(status_code=401, detail="login required")
+        token = secrets.token_urlsafe(32)
+        app.state.sessions.add(token)
+        response.set_cookie("dashboard_session", token, httponly=True, samesite="lax", path="/")
+        return {"ok": True}
 
     @app.get("/api/status")
     def status():
@@ -189,6 +213,10 @@ def _env(app: FastAPI) -> dict:
 
     loaded = dotenv_values(ROOT / ".env")
     return {key: value or "" for key, value in loaded.items()}
+
+
+def _dashboard_password(app: FastAPI) -> str:
+    return str(_env(app).get("DASHBOARD_PASSWORD") or "")
 
 
 def _live_keys_present(environ: dict) -> bool:

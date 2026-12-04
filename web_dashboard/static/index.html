@@ -8,6 +8,16 @@
   <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body class="bg-slate-950 text-slate-100 min-h-screen">
+  <section id="login-screen" class="min-h-screen flex items-center justify-center p-4">
+    <form id="login-form" class="bg-slate-900 border border-slate-800 rounded p-6 w-full max-w-sm">
+      <h1 class="text-xl font-semibold mb-4">Deal Machine</h1>
+      <label class="block text-sm text-slate-300" for="login-password">Password</label>
+      <input id="login-password" name="password" type="password" autocomplete="current-password" class="mt-1 mb-4 w-full bg-slate-950 border border-slate-700 rounded px-2 py-2" required>
+      <button type="submit" class="bg-sky-700 px-3 py-2 rounded font-semibold">Log in</button>
+      <p id="login-error" class="text-sm text-red-400 mt-3"></p>
+    </form>
+  </section>
+  <div id="app" class="hidden">
   <header class="border-b border-slate-800 px-4 py-3 flex flex-wrap items-center gap-3">
     <div id="banner" class="px-3 py-1 rounded font-semibold tracking-wide">PAPER</div>
     <div class="flex-1 min-w-48">
@@ -66,6 +76,7 @@
       <pre id="log-tail" class="bg-slate-900 rounded p-3 text-xs overflow-auto max-h-[70vh]"></pre>
     </section>
   </main>
+  </div>
   <script>
     const tabs = document.querySelectorAll(".tab");
     const sections = ["monitor", "chart", "dna", "learning", "logs"];
@@ -311,9 +322,29 @@
       });
       document.getElementById("log-tail").textContent = chunks.join("\n");
     }
-    show("monitor");
-    refreshHeader();
-    setInterval(refreshHeader, 5000);
+    document.getElementById("login-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const response = await fetch("/api/login", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({password: document.getElementById("login-password").value})
+      });
+      if (!response.ok) {
+        document.getElementById("login-error").textContent = "Login refused";
+        return;
+      }
+      startApp();
+    });
+    async function startApp() {
+      const probe = await fetch("/api/status");
+      if (!probe.ok) return;
+      document.getElementById("login-screen").classList.add("hidden");
+      document.getElementById("app").classList.remove("hidden");
+      show("monitor");
+      refreshHeader();
+      if (!window._dashTimer) window._dashTimer = setInterval(refreshHeader, 5000);
+    }
+    startApp();
   </script>
 </body>
 </html>
