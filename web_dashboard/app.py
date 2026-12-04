@@ -136,6 +136,10 @@ def create_app(
         job_id = _start_job(app, "optimizer", lambda: _run_optimizer(app))
         return {"job_id": job_id, "state": "running"}
 
+    @app.get("/api/optimizer/results")
+    def optimizer_results():
+        return _optimizer_results(app)
+
     @app.get("/api/optimizer/{job_id}")
     def optimizer_status(job_id: str):
         return _job(app, job_id)
@@ -255,7 +259,7 @@ def _start_job(app: FastAPI, kind: str, fn) -> str:
             job["state"] = "done"
         except Exception as exc:
             job["state"] = "failed"
-            job["error"] = type(exc).__name__
+            job["error"] = _public_error(exc)
 
     threading.Thread(target=run, name=f"job-{kind}", daemon=True).start()
     return job_id
@@ -361,6 +365,130 @@ def _flatten_positions(broker) -> int:
         broker.submit_order(request)
         closed += 1
     return closed
+
+
+_SECRET_MARKERS = ("api_key", "secret", "bearer", "password", "token")
+_RESULT_FIELDS = (
+    "timeframe",
+    "open_buffer_mins",
+    "overextension_pct",
+    "min_rvol",
+    "initial_stop_offset_pct",
+    "trailing_step_pct",
+    "stop_update_delay_sec",
+)
+
+
+def _public_error(exc: Exception) -> str:
+    message = str(exc).strip().replace("\n", " ")
+    lowered = message.lower()
+    if not message or any(marker in lowered for marker in _SECRET_MARKERS):
+        return type(exc).__name__
+    if message == type(exc).__name__:
+        return message
+    return f"{type(exc).__name__}: {message[:240]}"
+
+
+def _optimizer_results(app: FastAPI) -> dict:
+    return {"job": _latest_job(app, "optimizer"), "rows": _optimizer_rows(app.state.db_path)}
+
+
+def _latest_job(app: FastAPI, kind: str) -> dict | None:
+    with app.state.job_lock:
+        matches = [job for job in app.state.jobs.values() if job["kind"] == kind]
+    if not matches:
+        return None
+    job = matches[-1]
+    return {"id": job["id"], "kind": job["kind"], "state": job["state"], "error": job["error"]}
+
+
+def _optimizer_rows(db_path: Path) -> list[dict]:
+    """One row per stock per simulated day from the latest backtest parameter set."""
+    if not db_path.exists():
+        return []
+    conn = connect(db_path)
+    try:
+        watch = conn.execute(
+            "SELECT optimized_params_json FROM daily_watchlist ORDER BY date DESC LIMIT 1"
+        ).fetchone()
+        trades = conn.execute(
+            """
+            SELECT date, symbol, entry_price, qty, pnl_usd, params_snapshot_json
+            FROM trades
+            WHERE mode = 'backtest' AND exit_time IS NOT NULL
+            ORDER BY date, symbol, trade_id
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+    parsed = [(row, _load_json(row["params_snapshot_json"])) for row in trades]
+    target = _load_json(watch["optimized_params_json"]) if watch is not None else None
+    chosen = [(row, snapshot) for row, snapshot in parsed if target and _same_params(snapshot, target)]
+    if not chosen and parsed:
+        target = parsed[-1][1]
+        chosen = [(row, snapshot) for row, snapshot in parsed if _same_params(snapshot, target)]
+    grouped: dict[tuple[str, str], dict] = {}
+    order: list[tuple[str, str]] = []
+    for row, snapshot in chosen:
+        key = (str(row["date"]), str(row["symbol"]))
+        bucket = grouped.get(key)
+        if bucket is None:
+            bucket = {"rows": [], "params": snapshot}
+            grouped[key] = bucket
+            order.append(key)
+        bucket["rows"].append(row)
+    table = []
+    for key in order:
+        bucket = grouped[key]
+        dollars = 0.0
+        notional = 0.0
+        missing = False
+        saw_pnl = False
+        for row in bucket["rows"]:
+            if row["pnl_usd"] is not None:
+                dollars += float(row["pnl_usd"])
+                saw_pnl = True
+            if row["entry_price"] is None or row["qty"] is None:
+                missing = True
+                continue
+            notional += float(row["entry_price"]) * float(row["qty"])
+        percent = None if missing or notional == 0 or not saw_pnl else dollars / notional * 100.0
+        params = bucket["params"] if isinstance(bucket["params"], dict) else {}
+        item = {
+            "date": key[0],
+            "symbol": key[1],
+            "pnl_usd": dollars if saw_pnl else None,
+            "pnl_pct": percent,
+        }
+        for field in _RESULT_FIELDS:
+            item[field] = params.get(field)
+        table.append(item)
+    return table
+
+
+def _load_json(raw) -> dict:
+    if not raw:
+        return {}
+    try:
+        loaded = json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _same_params(left: dict, right: dict) -> bool:
+    if not left or not right:
+        return False
+    for field in _RESULT_FIELDS:
+        first = left.get(field)
+        second = right.get(field)
+        if isinstance(first, (int, float)) and isinstance(second, (int, float)) and not isinstance(first, bool):
+            if abs(float(first) - float(second)) > 1e-9:
+                return False
+            continue
+        if first != second:
+            return False
+    return True
 
 
 def pnl_percent(pnl, entry, qty) -> float | None:

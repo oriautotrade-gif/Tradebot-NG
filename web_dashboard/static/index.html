@@ -42,6 +42,11 @@
       <article class="bg-slate-900 rounded p-3" title="Trades and their profit. Percent is profit divided by entry price times share count, and stays blank when quantity is missing."><h2 class="font-semibold mb-2" title="Trades and their profit in US dollars and percent of entry notional.">Trades</h2><div id="card-trades" class="text-sm text-slate-300 overflow-x-auto" title="Symbol, mode, side, quantity, dollar profit, and percent of entry notional.">Loading</div></article>
       <article class="bg-slate-900 rounded p-3" title="Sum of today's closed paper and live profit in US dollars. Percent uses entry notional and stays blank if any of those trades is missing a quantity."><h2 class="font-semibold mb-2" title="Today's closed paper and live profit in US dollars, then percent of entry notional.">Daily PnL</h2><div id="card-pnl" class="text-sm text-slate-300" title="Dollar profit, then percent of entry price times quantity. Percent is blank when quantity is missing.">Loading</div></article>
       <article class="bg-slate-900 rounded p-3" title="Session state and the caps that stop new trades. Percents here are limits, not today's profit."><h2 class="font-semibold mb-2" title="Environment, schedule, halt flag, and the risk caps.">Risk</h2><div id="card-risk" class="text-sm text-slate-300" title="paper or live, whether the New York session is open, halt state, daily loss cap in percent of equity, trade count cap, and how many positions may be open at once.">Loading</div></article>
+      <article class="bg-slate-900 rounded p-3 md:col-span-2" title="Latest optimizer run. One row per stock per simulated day, with the parameters that produced those fills.">
+        <h2 class="font-semibold mb-2" title="Profit for each stock on each simulated day, plus the parameters chosen for that run.">Optimizer results</h2>
+        <p data-optimizer-status class="text-sm text-slate-300 mb-2" title="Running, done, or failed for the optimizer job in this dashboard process."></p>
+        <div data-optimizer-table class="text-sm text-slate-300 overflow-x-auto" title="Date, symbol, dollar profit, percent of entry notional, and the optimized parameters.">Loading</div>
+      </article>
     </section>
     <section id="chart" class="hidden">
       <div class="flex flex-wrap gap-2 mb-3">
@@ -64,6 +69,11 @@
         <button id="optimize" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Search cached bars in the background and refresh the watchlist. It does not place an order.">Run optimizer</button>
       </div>
       <p id="job" class="text-sm text-slate-300 mt-2" title="Whether the last save, DNA job, or optimizer job is running, done, or failed."></p>
+      <div class="mt-4 bg-slate-900 rounded p-3 overflow-x-auto" title="Latest optimizer run. Fills in when a manual run finishes.">
+        <h2 class="font-semibold mb-2" title="Profit for each stock on each simulated day, plus the parameters chosen for that run.">Optimizer results</h2>
+        <p data-optimizer-status class="text-sm text-slate-300 mb-2" title="Running, done, or failed for the optimizer job in this dashboard process."></p>
+        <div data-optimizer-table class="text-sm text-slate-300 overflow-x-auto" title="Date, symbol, dollar profit, percent of entry notional, and the optimized parameters."></div>
+      </div>
     </section>
     <section id="strategy" class="hidden max-w-xl">
       <label class="block text-sm mb-2" for="sim-days" title="How many cached sessions the premarket simulator replays for each stock. A count of trading days. The default is 10, which is what the trainer uses today.">Simulation days per stock</label>
@@ -201,6 +211,78 @@
       document.getElementById("card-watchlist").textContent = list.rows.length ? list.rows.map((row) => row.symbol + " " + Number(row.similarity_score || 0).toFixed(1)).join(", ") : "No watchlist";
       const trades = await get("/api/trades");
       renderTrades(trades.rows);
+      loadOptimizerResults();
+    }
+    function renderOptimizer(box, rows) {
+      box.innerHTML = "";
+      if (!rows.length) {
+        box.textContent = "No optimizer results";
+        return;
+      }
+      const columns = [
+        ["Date", "Simulated session date."],
+        ["Symbol", "Ticker replayed that day."],
+        ["PnL $", "Closed backtest profit in US dollars."],
+        ["PnL %", "Profit divided by entry price times share count. Blank when quantity is missing."],
+        ["Timeframe", "Bar size the optimizer chose."],
+        ["Open buffer", "Minutes after the open before an entry is allowed."],
+        ["Overextension", "How far price may run from the open before a trade is skipped, in percent."],
+        ["Min rvol", "Lowest relative volume the optimizer kept."],
+        ["Stop offset", "First stop distance from entry, in percent."],
+        ["Trailing step", "How far price must move before the stop steps, in percent."],
+        ["Stop delay", "Seconds before a stop replace is sent."]
+      ];
+      const table = document.createElement("table");
+      table.className = "w-full text-left";
+      table.title = "One row per stock per simulated day, with the parameters from that optimizer run.";
+      const head = document.createElement("tr");
+      columns.forEach(([name, hint]) => {
+        const cell = document.createElement("th");
+        cell.className = "pr-3 font-medium whitespace-nowrap";
+        cell.textContent = name;
+        cell.title = hint;
+        head.appendChild(cell);
+      });
+      table.appendChild(head);
+      rows.forEach((row) => {
+        const line = document.createElement("tr");
+        const values = [
+          [row.date, "Simulated session date."],
+          [row.symbol, "Ticker."],
+          [row.pnl_usd == null ? "" : money(row.pnl_usd), "Profit or loss in US dollars."],
+          [percentText(row.pnl_pct), row.pnl_pct == null ? "Quantity is missing, so the percent is blank." : "Profit divided by entry notional, in percent."],
+          [row.timeframe ?? "", "Bar size."],
+          [row.open_buffer_mins ?? "", "Minutes after the open."],
+          [row.overextension_pct ?? "", "Percent from the open."],
+          [row.min_rvol ?? "", "Relative volume floor."],
+          [row.initial_stop_offset_pct ?? "", "Initial stop distance, in percent."],
+          [row.trailing_step_pct ?? "", "Trailing step, in percent."],
+          [row.stop_update_delay_sec ?? "", "Stop replace delay, in seconds."]
+        ];
+        values.forEach(([text, hint]) => {
+          const cell = document.createElement("td");
+          cell.className = "pr-3 whitespace-nowrap";
+          cell.textContent = text == null ? "" : text;
+          cell.title = hint;
+          line.appendChild(cell);
+        });
+        table.appendChild(line);
+      });
+      box.appendChild(table);
+    }
+    async function loadOptimizerResults() {
+      try {
+        const payload = await get("/api/optimizer/results");
+        const status = payload.job
+          ? payload.job.kind + " " + payload.job.state + (payload.job.error ? " " + payload.job.error : "")
+          : "";
+        document.querySelectorAll("[data-optimizer-status]").forEach((node) => {
+          node.textContent = status;
+        });
+        document.querySelectorAll("[data-optimizer-table]").forEach((node) => renderOptimizer(node, payload.rows || []));
+      } catch (err) {
+        return;
+      }
     }
     document.getElementById("stop").addEventListener("click", async () => {
       if (!confirm("Flatten open positions and halt new entries?")) return;
@@ -523,7 +605,10 @@
       }
     }
     document.getElementById("calibrate").addEventListener("click", () => track("/api/dna/calibrate"));
-    document.getElementById("optimize").addEventListener("click", () => track("/api/optimizer"));
+    document.getElementById("optimize").addEventListener("click", async () => {
+      await track("/api/optimizer");
+      loadOptimizerResults();
+    });
     async function loadJournal() {
       const payload = await get("/api/journal");
       const box = document.getElementById("journal");

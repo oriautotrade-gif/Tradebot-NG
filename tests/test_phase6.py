@@ -369,3 +369,69 @@ def test_simulation_days_default_to_ten_and_chart_uses_echarts(tmp_path: Path):
         assert label in page
     digest = hashlib.sha256(Path("config/settings.yaml").read_bytes()).hexdigest()
     assert digest == SETTINGS_HASH
+
+
+def test_optimizer_results_group_the_latest_backtest(tmp_path: Path):
+    import json
+
+    latest = {
+        "timeframe": "5m",
+        "open_buffer_mins": 8,
+        "overextension_pct": 2.5,
+        "min_rvol": 1.2,
+        "initial_stop_offset_pct": 0.4,
+        "trailing_step_pct": 0.2,
+        "stop_update_delay_sec": 5,
+    }
+    older = dict(latest)
+    older["open_buffer_mins"] = 3
+    day = "2026-12-03"
+    conn = connect(tmp_path / "phase6.db")
+    conn.execute(
+        """
+        INSERT INTO daily_watchlist (date, symbol, optimized_params_json)
+        VALUES (?, 'BE', ?)
+        """,
+        (day, json.dumps(latest, sort_keys=True)),
+    )
+    conn.execute(
+        """
+        INSERT INTO trades (
+            trade_id, mode, date, symbol, side, entry_price, exit_time, qty, pnl_usd, params_snapshot_json
+        ) VALUES ('be-sized', 'backtest', ?, 'BE', 'long', 50, ?, 4, 10, ?)
+        """,
+        (day, day + "T20:00:00+00:00", json.dumps(latest, sort_keys=True)),
+    )
+    conn.execute(
+        """
+        INSERT INTO trades (
+            trade_id, mode, date, symbol, side, entry_price, exit_time, qty, pnl_usd, params_snapshot_json
+        ) VALUES ('be-bare', 'backtest', ?, 'BE', 'long', 40, ?, NULL, 3, ?)
+        """,
+        (day, day + "T20:01:00+00:00", json.dumps(latest, sort_keys=True)),
+    )
+    conn.execute(
+        """
+        INSERT INTO trades (
+            trade_id, mode, date, symbol, side, entry_price, exit_time, qty, pnl_usd, params_snapshot_json
+        ) VALUES ('old', 'backtest', '2026-12-02', 'NBIS', 'long', 20, ?, 2, 9, ?)
+        """,
+        ("2026-12-02T20:00:00+00:00", json.dumps(older, sort_keys=True)),
+    )
+    conn.close()
+    client = _client(tmp_path, {}, lambda: None)
+    payload = client.get("/api/optimizer/results").json()
+    assert payload["job"] is None
+    assert len(payload["rows"]) == 1
+    row = payload["rows"][0]
+    assert row["date"] == day
+    assert row["symbol"] == "BE"
+    assert row["pnl_usd"] == 13
+    assert row["pnl_pct"] is None
+    assert row["timeframe"] == "5m"
+    assert row["open_buffer_mins"] == 8
+    assert row["stop_update_delay_sec"] == 5
+    page = client.get("/").text
+    assert "Optimizer results" in page
+    assert "Open buffer" in page
+    assert "Stop delay" in page

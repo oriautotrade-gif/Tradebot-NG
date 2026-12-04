@@ -284,6 +284,56 @@ def test_debug_trainer_uses_a_tiny_cached_search(tmp_path: Path):
     assert {row["mode"] for row in trades} == {"backtest"}
 
 
+def test_debug_trainer_screens_the_multi_day_dna_window(tmp_path: Path):
+    """The latest session can miss a multi-day dollar-volume floor. The screen uses the window."""
+    cache = tmp_path / "cache"
+    _write_volume_day(cache, "BE", date(2026, 12, 2), 400_000.0)
+    _write_volume_day(cache, "BE", date(2026, 12, 3), 100_000.0)
+    result = run_trainer(
+        debug=True,
+        cache_dir=cache,
+        db_path=tmp_path / "trainer.db",
+        log_dir=tmp_path / "logs",
+        trials=1,
+        analyst=_fake_analyst,
+    )
+    close_handlers()
+    assert result.symbols == ["BE"]
+    assert result.days == 1
+
+
+def _write_volume_day(cache: Path, symbol: str, day: date, bar_volume: float) -> None:
+    folder = cache / symbol
+    folder.mkdir(parents=True, exist_ok=True)
+    bars = []
+    quotes = []
+    for offset in range(30):
+        bars.append(
+            {
+                "timestamp": datetime(day.year, day.month, day.day, 9, 30, tzinfo=ET) + timedelta(minutes=offset),
+                "open": 100.0,
+                "high": 104.0 if offset == 0 else 100.2,
+                "low": 99.8,
+                "close": 100.0,
+                "volume": bar_volume,
+                "vwap": 100.0,
+            }
+        )
+        quotes.append(
+            {
+                "timestamp": datetime(day.year, day.month, day.day, 9, 30, tzinfo=ET) + timedelta(minutes=offset),
+                "bid": 100.00,
+                "ask": 100.02,
+                "bid_size": 100,
+                "ask_size": 100,
+                "mid_price": 100.01,
+                "spread_pct": 0.02,
+            }
+        )
+    pd.DataFrame(bars).to_parquet(folder / f"{day.isoformat()}_bars.parquet")
+    pd.DataFrame(quotes).to_parquet(folder / f"{day.isoformat()}_quotes_1s.parquet")
+
+
 def _fake_analyst(candidates, optuna_metrics, settings, log_dir=None):
     from optimizer.ai_analyst import AnalystResult
 

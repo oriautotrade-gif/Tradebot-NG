@@ -66,11 +66,15 @@ def run_trainer(
     catalog = _cached_days(cache)
     if not catalog:
         raise RuntimeError("no cached bars and quotes")
-    days = sorted({day for days_for_symbol in catalog.values() for day in days_for_symbol})
-    days = days[-simulation_day_count(settings, debug):]
+    all_days = sorted({day for days_for_symbol in catalog.values() for day in days_for_symbol})
+    # DNA floors come from a multi-day median. A one-day replay still has to be
+    # screened on that window, or the latest session can miss its own profile.
+    screen_count = max(1, int(settings.simulation_days_per_stock))
+    screen_window = all_days[-screen_count:]
+    days = all_days[-simulation_day_count(settings, debug):]
     stats_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
     stats = _execution_stats(stats_path) if stats_path.exists() else {}
-    screened = _screen_cached(cache, catalog, days[-1], settings, stats)
+    screened = _screen_cached(cache, catalog, screen_window, settings, stats, required=days)
     if not screened:
         raise RuntimeError("no cached symbol passed the DNA guardrails")
     search_symbols = [hit.symbol for hit in screened[: DEBUG_SYMBOLS if debug else len(screened)]]
@@ -224,17 +228,35 @@ def _suggest(trial: optuna.Trial, settings: Settings) -> SimParams:
     )
 
 
-def _screen_cached(cache: Path, catalog: dict[str, set[date]], day: date, settings: Settings, stats: dict):
+def _screen_cached(
+    cache: Path,
+    catalog: dict[str, set[date]],
+    window: list[date],
+    settings: Settings,
+    stats: dict,
+    required: list[date] | None = None,
+):
+    """Score cached names on the DNA window. `required` is the days that will be replayed."""
+    needed = set(required if required is not None else window)
+    as_of = window[-1] if window else date.today()
     rows = []
     for symbol, symbol_days in sorted(catalog.items()):
-        if day not in symbol_days:
+        if needed and not (symbol_days & needed):
+            continue
+        present = [day for day in window if day in symbol_days]
+        if not present:
             continue
         try:
-            bars, quotes = _read_pair(cache, symbol, day)
-            rows.append(metrics_for_symbol(symbol, [bars], [quotes]))
+            bars = []
+            quotes = []
+            for day in present:
+                bar, quote = _read_pair(cache, symbol, day)
+                bars.append(bar)
+                quotes.append(quote)
+            rows.append(metrics_for_symbol(symbol, bars, quotes))
         except (OSError, ValueError, KeyError):
             continue
-    return rank_metrics(rows, settings.target_dna_profile, stats, today=day, limit=10)
+    return rank_metrics(rows, settings.target_dna_profile, stats, today=as_of, limit=10)
 
 
 def _reliability(stat) -> float | None:
