@@ -80,6 +80,22 @@ _CHART_SCRIPT = """
       lastValueVisible: true
     });
     if (spec.stops && spec.stops.length) stop.setData(spec.stops);
+    var bid = chart.addLineSeries({
+      color: "#60a5fa",
+      lineWidth: 2,
+      title: "bid",
+      priceLineVisible: false,
+      lastValueVisible: true
+    });
+    var ask = chart.addLineSeries({
+      color: "#c084fc",
+      lineWidth: 2,
+      title: "ask",
+      priceLineVisible: false,
+      lastValueVisible: true
+    });
+    if (spec.bid && spec.bid.length) bid.setData(spec.bid);
+    if (spec.ask && spec.ask.length) ask.setData(spec.ask);
     chart.subscribeCrosshairMove(function (param) {
       if (!legend) return;
       if (!param || !param.time || !param.seriesData) {
@@ -88,12 +104,16 @@ _CHART_SCRIPT = """
       }
       var bar = param.seriesData.get(candles);
       var stopBar = param.seriesData.get(stop);
+      var bidBar = param.seriesData.get(bid);
+      var askBar = param.seriesData.get(ask);
       if (!bar) {
         legend.textContent = "hover a candle";
         return;
       }
       var text = "O " + bar.open + "  H " + bar.high + "  L " + bar.low + "  C " + bar.close;
       if (stopBar && stopBar.value !== undefined) text += "  stop " + stopBar.value;
+      if (bidBar && bidBar.value !== undefined) text += "  bid " + bidBar.value;
+      if (askBar && askBar.value !== undefined) text += "  ask " + askBar.value;
       legend.textContent = text;
     });
     chart.timeScale().fitContent();
@@ -107,8 +127,8 @@ def eod_ready(now: datetime, timezone_name: str = "America/New_York") -> bool:
     return local.time() >= EOD_CLOCK
 
 
-def render_trade_png(bars, trade: dict, path: Path) -> Path:
-    """Candles, volume, entry, exit, and the trailing stop, with a readable legend."""
+def render_trade_png(bars, trade: dict, path: Path, quotes=None) -> Path:
+    """Candles, volume, entry, exit, trailing stop, and bid/ask where quotes exist."""
     import matplotlib
 
     matplotlib.use("Agg", force=True)
@@ -126,11 +146,15 @@ def render_trade_png(bars, trade: dict, path: Path) -> Path:
     entry = _series(size, _nearest(ohlc.index, trade["entry_time"]), trade["entry_price"])
     exit_ = _series(size, _nearest(ohlc.index, trade.get("exit_time")), trade.get("exit_price"))
     stop = _stepped(ohlc.index, trade.get("stops") or [(ohlc.index[0], trade["entry_price"])])
+    bid_ask = _bid_ask_on_index(ohlc.index, quotes)
     plots = [
         mpf.make_addplot(entry, type="scatter", marker="^", markersize=90, color="green"),
         mpf.make_addplot(exit_, type="scatter", marker="v", markersize=90, color="red"),
         mpf.make_addplot(stop, color="darkorange", width=1.8),
     ]
+    if bid_ask is not None:
+        plots.append(mpf.make_addplot(bid_ask[0], color="#1d4ed8", width=1.6))
+        plots.append(mpf.make_addplot(bid_ask[1], color="#7c3aed", width=1.6))
     title = (
         f"{trade.get('symbol', '')}   entry {_price_label(trade.get('entry_price'))}"
         f"   exit {_price_label(trade.get('exit_price'))}"
@@ -151,16 +175,15 @@ def render_trade_png(bars, trade: dict, path: Path) -> Path:
         datetime_format="%H:%M",
     )
     price_ax = axes[0]
-    price_ax.legend(
-        handles=[
-            Line2D([0], [0], marker="^", color="none", markerfacecolor="green", markersize=9, label="entry"),
-            Line2D([0], [0], marker="v", color="none", markerfacecolor="red", markersize=9, label="exit"),
-            Line2D([0], [0], color="darkorange", lw=2, label="trailing stop"),
-        ],
-        loc="upper left",
-        framealpha=0.92,
-        fontsize=8,
-    )
+    handles = [
+        Line2D([0], [0], marker="^", color="none", markerfacecolor="green", markersize=9, label="entry"),
+        Line2D([0], [0], marker="v", color="none", markerfacecolor="red", markersize=9, label="exit"),
+        Line2D([0], [0], color="darkorange", lw=2, label="trailing stop"),
+    ]
+    if bid_ask is not None:
+        handles.append(Line2D([0], [0], color="#1d4ed8", lw=2, label="bid"))
+        handles.append(Line2D([0], [0], color="#7c3aed", lw=2, label="ask"))
+    price_ax.legend(handles=handles, loc="upper left", framealpha=0.92, fontsize=8)
     fig.savefig(path, dpi=120, bbox_inches="tight")
     plt.close(fig)
     return path
@@ -210,6 +233,7 @@ def build_html(
     lessons: list[str],
     trades: list[dict] | None = None,
     images: list[Path] | None = None,
+    quote_notes: list[str] | None = None,
 ) -> str:
     shown = [_enrich(dict(item)) for item in watchlist]
     rows = "".join(_watchlist_row(item) for item in shown)
@@ -229,6 +253,9 @@ def build_html(
     if images is not None:
         parts.append("<h2>Charts</h2>")
         parts.append(_image_html(images))
+    if quote_notes:
+        parts.append("<h2>Quotes</h2>")
+        parts.extend(f"<p>{_esc(note)}</p>" for note in quote_notes)
     parts.extend(
         [
             "<h2>Reality audit</h2>",
@@ -250,10 +277,14 @@ def build_interactive_html(
     trades: list[dict] | None,
     bars_by_symbol: dict,
     chart_trades: list[dict],
+    quotes_by_symbol: dict | None = None,
+    quote_notes: list[str] | None = None,
 ) -> str:
     """One browser file. Charts come from a CDN so this process does not load Plotly."""
-    fragment = build_html(day, watchlist, audit, health, lessons, trades=trades, images=None)
-    specs = _chart_specs(bars_by_symbol, chart_trades)
+    fragment = build_html(
+        day, watchlist, audit, health, lessons, trades=trades, images=None, quote_notes=quote_notes
+    )
+    specs = _chart_specs(bars_by_symbol, chart_trades, quotes_by_symbol)
     blocks = []
     for spec in specs:
         blocks.append(
@@ -280,7 +311,7 @@ def build_interactive_html(
         f"{fragment}"
         "<h2>Interactive charts</h2>"
         "<p>Open this file in a browser. Scroll to zoom, drag to pan, and hover for the crosshair, "
-        "OHLC, and the trailing stop. Mail apps block this script, so the email itself keeps the PNG charts.</p>"
+        "OHLC, the trailing stop, bid, and ask. Mail apps block this script, so the email itself keeps the PNG charts.</p>"
         f"{chart_html}"
         f"<script>{script}</script>"
         "</body></html>"
@@ -397,6 +428,7 @@ def deliver_eod(
     subject: str = "Trading bot end of day",
     environ: dict | None = None,
     http_client: httpx.Client | None = None,
+    quotes_by_symbol: dict | None = None,
 ) -> str | None:
     if not eod_ready(now, settings.trading_hours.timezone):
         return None
@@ -406,16 +438,31 @@ def deliver_eod(
         bars = bars_by_symbol.get(trade["symbol"])
         if bars is None or getattr(bars, "empty", False):
             continue
-        images.append(render_trade_png(bars, trade, chart_dir / f"{trade['symbol']}-{trade['trade_id']}.png"))
+        quotes = (quotes_by_symbol or {}).get(trade["symbol"])
+        images.append(
+            render_trade_png(bars, trade, chart_dir / f"{trade['symbol']}-{trade['trade_id']}.png", quotes)
+        )
     selected = _merge_watchlist(_watchlist_from_db(conn, day), watchlist)
     closed = _closed_trades(conn, day)
     audit = reality_audit(conn, day)
     health = log_health(log_text)
     lessons = journal_lessons(conn, day)
-    html = build_html(day, selected, audit, health, lessons, trades=closed, images=images)
+    notes = _quote_gap_notes(trades, bars_by_symbol, quotes_by_symbol)
+    html = build_html(day, selected, audit, health, lessons, trades=closed, images=images, quote_notes=notes)
     interactive = chart_dir / INTERACTIVE_NAME
     interactive.write_text(
-        build_interactive_html(day, selected, audit, health, lessons, closed, bars_by_symbol, trades),
+        build_interactive_html(
+            day,
+            selected,
+            audit,
+            health,
+            lessons,
+            closed,
+            bars_by_symbol,
+            trades,
+            quotes_by_symbol,
+            notes,
+        ),
         encoding="utf-8",
     )
     send_report(
@@ -593,7 +640,8 @@ def _image_html(images: list[Path]) -> str:
         alt = f"{image.stem} candles, volume, entry, exit, and trailing stop"
         parts.append(f'<p><img src="cid:{_esc(image.stem)}" alt="{_esc(alt)}"></p>')
     parts.append(
-        "<p>PNG charts in this email show candles, volume, the entry, the exit, and the trailing stop. "
+        "<p>PNG charts in this email show candles, volume, the entry, the exit, the trailing stop, "
+        "and bid and ask where quotes were stored. "
         "The attached interactive-report.html opens in a browser for zoom, pan, and hover.</p>"
     )
     return "".join(parts)
@@ -655,7 +703,7 @@ def _why_from_metrics(symbol, metrics: dict) -> str:
     )
 
 
-def _chart_specs(bars_by_symbol: dict, trades: list[dict]) -> list[dict]:
+def _chart_specs(bars_by_symbol: dict, trades: list[dict], quotes_by_symbol: dict | None = None) -> list[dict]:
     import pandas as pd
 
     specs = []
@@ -718,6 +766,7 @@ def _chart_specs(bars_by_symbol: dict, trades: list[dict]) -> list[dict]:
                 }
             )
         markers.sort(key=lambda item: item["time"])
+        bid_line, ask_line = _quote_series(frame["timestamp"], (quotes_by_symbol or {}).get(trade.get("symbol")))
         specs.append(
             {
                 "id": _chart_id(trade, index, used),
@@ -726,9 +775,91 @@ def _chart_specs(bars_by_symbol: dict, trades: list[dict]) -> list[dict]:
                 "volume": volume,
                 "stops": stops,
                 "markers": markers,
+                "bid": bid_line,
+                "ask": ask_line,
             }
         )
     return specs
+
+
+def _quote_gap_notes(trades: list[dict], bars_by_symbol: dict, quotes_by_symbol: dict | None) -> list[str]:
+    notes = []
+    seen: set[str] = set()
+    for trade in trades:
+        symbol = str(trade.get("symbol") or "")
+        if not symbol or symbol in seen:
+            continue
+        bars = bars_by_symbol.get(symbol)
+        if bars is None or getattr(bars, "empty", True) or "timestamp" not in bars.columns:
+            continue
+        seen.add(symbol)
+        if _aligned_bid_ask(bars["timestamp"], (quotes_by_symbol or {}).get(symbol)) is None:
+            notes.append(f"{symbol} lacked quotes, so bid and ask were not drawn.")
+    return notes
+
+
+def _bid_ask_on_index(index, quotes):
+    return _aligned_bid_ask(list(index), quotes)
+
+
+def _quote_series(stamps, quotes) -> tuple[list[dict], list[dict]]:
+    aligned = _aligned_bid_ask(stamps, quotes)
+    if aligned is None:
+        return [], []
+    bids, asks = aligned
+    bid_line = []
+    ask_line = []
+    for stamp, bid, ask in zip(stamps, bids, asks):
+        if isinstance(bid, float) and math.isnan(bid):
+            continue
+        unix = int(_as_utc(stamp).timestamp())
+        point_bid = {"time": unix, "value": round(float(bid), 4)}
+        point_ask = {"time": unix, "value": round(float(ask), 4)}
+        if bid_line and bid_line[-1]["time"] == unix:
+            bid_line[-1] = point_bid
+            ask_line[-1] = point_ask
+            continue
+        bid_line.append(point_bid)
+        ask_line.append(point_ask)
+    return bid_line, ask_line
+
+
+def _aligned_bid_ask(stamps, quotes):
+    """Last quote at or before each bar, within 90 seconds. None when nothing lands."""
+    import pandas as pd
+
+    if quotes is None or getattr(quotes, "empty", True):
+        return None
+    if not {"timestamp", "bid", "ask"}.issubset(set(quotes.columns)):
+        return None
+    right = quotes.loc[:, ["timestamp", "bid", "ask"]].dropna(subset=["bid", "ask"]).copy()
+    if right.empty:
+        return None
+    right["timestamp"] = right["timestamp"].map(_as_utc)
+    right = right.sort_values("timestamp")
+    left = pd.DataFrame({"timestamp": [_as_utc(stamp) for stamp in stamps]})
+    left["_order"] = range(len(left))
+    merged = pd.merge_asof(
+        left.sort_values("timestamp"),
+        right,
+        on="timestamp",
+        direction="backward",
+        tolerance=pd.Timedelta(seconds=90),
+    ).sort_values("_order")
+    bids: list[float] = []
+    asks: list[float] = []
+    found = False
+    for bid, ask in zip(merged["bid"], merged["ask"]):
+        if pd.isna(bid) or pd.isna(ask):
+            bids.append(math.nan)
+            asks.append(math.nan)
+            continue
+        bids.append(float(bid))
+        asks.append(float(ask))
+        found = True
+    if not found:
+        return None
+    return bids, asks
 
 
 def _stop_series(frame, trade: dict) -> list[dict]:

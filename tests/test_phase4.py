@@ -611,6 +611,79 @@ def test_resend_email_includes_pnl_percent_explanation_and_chart(tmp_path: Path)
     close_handlers()
 
 
+def test_bid_and_ask_lines_and_named_missing_quotes(tmp_path: Path):
+    conn = connect(tmp_path / "quotes.db")
+    try:
+        bars = _candles()
+        quotes = bars.loc[:, ["timestamp"]].copy()
+        quotes["bid"] = 101.11
+        quotes["ask"] = 101.22
+        nvda = {
+            "trade_id": "NVDA-1",
+            "symbol": "NVDA",
+            "entry_time": DAY,
+            "entry_price": 100.0,
+            "exit_time": DAY + timedelta(minutes=5),
+            "exit_price": 100.5,
+            "stops": [(DAY, 99.5)],
+        }
+        intc = {
+            "trade_id": "INTC-1",
+            "symbol": "INTC",
+            "entry_time": DAY,
+            "entry_price": 42.0,
+            "exit_time": DAY + timedelta(minutes=5),
+            "exit_price": 41.5,
+            "stops": [(DAY, 41.4)],
+        }
+        captured = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured["body"] = json.loads(request.content)
+            return httpx.Response(200, json={"id": "msg_test"})
+
+        class Boom:
+            def __init__(self, host, port):
+                raise AssertionError("SMTP was used")
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            html = deliver_eod(
+                now=datetime(2026, 12, 4, 16, 11, tzinfo=ET),
+                day=DAY.date(),
+                conn=conn,
+                bars_by_symbol={"NVDA": bars, "INTC": bars},
+                trades=[nvda, intc],
+                watchlist=[],
+                log_text="",
+                chart_dir=tmp_path / "charts",
+                smtp_config=_smtp(),
+                smtp_factory=Boom,
+                settings=SETTINGS,
+                subject="[SAMPLE] bid ask",
+                environ={"RESEND_API_KEY": "re_test_key", "RESEND_FROM": "Breakout Bot <onboarding@resend.dev>"},
+                http_client=client,
+                quotes_by_symbol={"NVDA": quotes},
+            )
+    finally:
+        conn.close()
+    assert html is not None
+    body = captured["body"]
+    assert "INTC lacked quotes, so bid and ask were not drawn." in body["html"]
+    assert "NVDA lacked quotes" not in body["html"]
+    decoded = base64.b64decode(
+        next(item["content"] for item in body["attachments"] if item["filename"].endswith(".html"))
+    ).decode("utf-8")
+    assert 'title: "bid"' in decoded
+    assert 'title: "ask"' in decoded
+    assert "101.11" in decoded
+    assert "101.22" in decoded
+    assert "INTC lacked quotes, so bid and ask were not drawn." in decoded
+    pngs = [item for item in body["attachments"] if item["filename"].endswith(".png")]
+    assert len(pngs) == 2
+    assert all(base64.b64decode(item["content"]).startswith(b"\x89PNG") for item in pngs)
+    close_handlers()
+
+
 def test_watchdog_timer_thresholds():
     watchdog = HeartbeatWatchdog()
     start = DAY
