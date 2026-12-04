@@ -88,8 +88,7 @@ def create_app(
     def status():
         settings = load_settings(app.state.settings_path)
         now = datetime.now(ZoneInfo(settings.trading_hours.timezone))
-        pnl, notional = _daily_pnl(app.state.db_path, now.date())
-        percent = None if notional <= 0 else pnl / notional * 100.0
+        pnl, percent = _daily_pnl(app.state.db_path, now.date())
         halted = app.state.halt_path.exists()
         return {
             "trading_environment": settings.trading_environment,
@@ -364,24 +363,44 @@ def _flatten_positions(broker) -> int:
     return closed
 
 
-def _daily_pnl(db_path: Path, day: date) -> tuple[float, float]:
+def pnl_percent(pnl, entry, qty) -> float | None:
+    """PnL as a percent of entry notional. Blank when qty or price is missing."""
+    if pnl is None or entry is None or qty is None:
+        return None
+    notional = float(entry) * float(qty)
+    if notional == 0:
+        return None
+    return float(pnl) / notional * 100.0
+
+
+def _daily_pnl(db_path: Path, day: date) -> tuple[float, float | None]:
     if not db_path.exists():
-        return 0.0, 0.0
+        return 0.0, None
     conn = connect(db_path)
     try:
-        row = conn.execute(
+        rows = conn.execute(
             """
-            SELECT COALESCE(SUM(pnl_usd), 0) AS pnl,
-                   COALESCE(SUM(entry_price * qty), 0) AS notional
+            SELECT pnl_usd, entry_price, qty
             FROM trades
             WHERE date = ? AND mode IN ('paper', 'live') AND exit_time IS NOT NULL
-              AND entry_price IS NOT NULL AND qty IS NOT NULL
             """,
             (day.isoformat(),),
-        ).fetchone()
+        ).fetchall()
     finally:
         conn.close()
-    return float(row["pnl"] or 0.0), float(row["notional"] or 0.0)
+    dollars = 0.0
+    notional = 0.0
+    missing = False
+    for row in rows:
+        if row["pnl_usd"] is not None:
+            dollars += float(row["pnl_usd"])
+        if row["entry_price"] is None or row["qty"] is None:
+            missing = True
+            continue
+        notional += float(row["entry_price"]) * float(row["qty"])
+    if missing or notional == 0:
+        return dollars, None
+    return dollars, dollars / notional * 100.0
 
 
 def _watchdog(log_dir: Path, halted: bool) -> str:
@@ -437,7 +456,12 @@ def _trades(db_path: Path, mode: str | None, day: str | None) -> list[dict]:
         ).fetchall()
     finally:
         conn.close()
-    return [dict(row) for row in rows]
+    loaded = []
+    for row in rows:
+        item = dict(row)
+        item["pnl_on_notional_pct"] = pnl_percent(item.get("pnl_usd"), item.get("entry_price"), item.get("qty"))
+        loaded.append(item)
+    return loaded
 
 
 def _journal(db_path: Path) -> list[dict]:

@@ -20,7 +20,7 @@ from live_trader.engine import LiveEngine, liquidation_due, session_is_open
 from live_trader.risk_manager import RiskManager
 from live_trader.symbol_trader import SymbolTrader, TradeParams, TraderState
 from utils.logger import close_handlers
-from web_dashboard.app import create_app
+from web_dashboard.app import create_app, pnl_percent
 
 ET = ZoneInfo("America/New_York")
 SETTINGS = load_settings()
@@ -306,3 +306,40 @@ def test_chart_uses_the_snapshot_timeframe_and_stepped_stop(tmp_path: Path):
     override = client.get("/api/chart-data", params={"trade_id": "t1", "timeframe": "1m"}).json()
     assert override["timeframe"] == "1m"
     assert len(override["candles"]) == 6
+
+
+def test_pnl_percent_is_blank_without_qty_and_controls_have_titles(tmp_path: Path):
+    assert pnl_percent(10, 50, 4) == 5.0
+    assert pnl_percent(10, 50, None) is None
+    assert pnl_percent(10, None, 4) is None
+    day = datetime.now(ET).date().isoformat()
+    conn = connect(tmp_path / "phase6.db")
+    conn.execute(
+        """
+        INSERT INTO trades (trade_id, mode, date, symbol, side, entry_price, exit_time, qty, pnl_usd)
+        VALUES ('sized', 'paper', ?, 'NVDA', 'long', 50, ?, 4, 10)
+        """,
+        (day, day + "T20:00:00+00:00"),
+    )
+    conn.execute(
+        """
+        INSERT INTO trades (trade_id, mode, date, symbol, side, entry_price, exit_time, qty, pnl_usd)
+        VALUES ('bare', 'paper', ?, 'INTC', 'long', 20, ?, NULL, 3)
+        """,
+        (day, day + "T20:01:00+00:00"),
+    )
+    conn.close()
+    client = _client(tmp_path, {}, lambda: None)
+    status = client.get("/api/status").json()
+    assert status["daily_pnl_usd"] == 13
+    assert status["daily_pnl_pct"] is None
+    rows = {row["trade_id"]: row for row in client.get("/api/trades").json()["rows"]}
+    assert rows["sized"]["pnl_on_notional_pct"] == 5.0
+    assert rows["bare"]["pnl_usd"] == 3
+    assert rows["bare"]["pnl_on_notional_pct"] is None
+    page = client.get("/").text
+    for label in ("Emergency Stop", "PnL %", "Quantity is missing", "Daily PnL", "Live monitor", "DNA + risk"):
+        assert label in page
+    assert page.count("title=") >= 30
+    assert 'title="Dashboard password' in page
+    assert 'title="Market-close open positions' in page

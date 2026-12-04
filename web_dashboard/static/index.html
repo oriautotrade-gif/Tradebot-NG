@@ -9,71 +9,71 @@
 </head>
 <body class="bg-slate-950 text-slate-100 min-h-screen">
   <section id="login-screen" class="min-h-screen flex items-center justify-center p-4">
-    <form id="login-form" class="bg-slate-900 border border-slate-800 rounded p-6 w-full max-w-sm">
-      <h1 class="text-xl font-semibold mb-4">Deal Machine</h1>
-      <label class="block text-sm text-slate-300" for="login-password">Password</label>
-      <input id="login-password" name="password" type="password" autocomplete="current-password" class="mt-1 mb-4 w-full bg-slate-950 border border-slate-700 rounded px-2 py-2" required>
-      <button type="submit" class="bg-sky-700 px-3 py-2 rounded font-semibold">Log in</button>
-      <p id="login-error" class="text-sm text-red-400 mt-3"></p>
+    <form id="login-form" class="bg-slate-900 border border-slate-800 rounded p-6 w-full max-w-sm" title="Sign in to the dashboard. This password is not a brokerage key.">
+      <h1 class="text-xl font-semibold mb-4" title="Deal Machine dashboard.">Deal Machine</h1>
+      <label class="block text-sm text-slate-300" for="login-password" title="Dashboard password. It is not a brokerage key.">Password</label>
+      <input id="login-password" name="password" type="password" autocomplete="current-password" title="Dashboard password. It is not a brokerage key." class="mt-1 mb-4 w-full bg-slate-950 border border-slate-700 rounded px-2 py-2" required>
+      <button type="submit" class="bg-sky-700 px-3 py-2 rounded font-semibold" title="Open the dashboard. A session cookie keeps you signed in until the browser closes.">Log in</button>
+      <p id="login-error" class="text-sm text-red-400 mt-3" title="Why the last sign-in was refused."></p>
     </form>
   </section>
   <div id="app" class="hidden">
   <header class="border-b border-slate-800 px-4 py-3 flex flex-wrap items-center gap-3">
-    <div id="banner" class="px-3 py-1 rounded font-semibold tracking-wide">PAPER</div>
-    <div class="flex-1 min-w-48">
-      <div class="text-xs text-slate-400">Daily PnL</div>
-      <div id="pnl" class="text-lg font-semibold">$0.00</div>
-      <div class="h-1.5 bg-slate-800 rounded mt-1"><div id="pnl-bar" class="h-1.5 rounded bg-slate-500" style="width:0%"></div></div>
+    <div id="banner" class="px-3 py-1 rounded font-semibold tracking-wide" title="PAPER simulates orders. LIVE sends them to the real account.">PAPER</div>
+    <div class="flex-1 min-w-48" title="Today's closed paper and live profit in US dollars, and that profit divided by entry price times share count. The percent stays blank if any of those trades is missing a quantity.">
+      <div class="text-xs text-slate-400" title="Today's closed paper and live profit. Dollars, then percent of entry notional.">Daily PnL</div>
+      <div id="pnl" class="text-lg font-semibold" title="Profit in US dollars. The percent is that amount divided by entry price times quantity, and is blank when quantity is missing.">$0.00</div>
+      <div class="h-1.5 bg-slate-800 rounded mt-1" title="How far today's percent has moved toward the daily profit target. The width is a percent of that target."><div id="pnl-bar" class="h-1.5 rounded bg-slate-500" style="width:0%" title="Filled portion of the daily profit target, in percent of that target."></div></div>
     </div>
-    <div id="watchdog" class="px-2 py-1 rounded bg-slate-800 text-sm">watchdog</div>
-    <button id="stop" class="bg-red-700 hover:bg-red-600 px-3 py-2 rounded font-semibold">Emergency Stop</button>
+    <div id="watchdog" class="px-2 py-1 rounded bg-slate-800 text-sm" title="Feed health. ok means ticks are arriving. stalled means the feed went quiet. halted means emergency stop is on.">watchdog</div>
+    <button id="stop" class="bg-red-700 hover:bg-red-600 px-3 py-2 rounded font-semibold" title="Market-close open positions and halt new entries. Does not place a new directional trade.">Emergency Stop</button>
   </header>
   <nav class="flex flex-wrap gap-2 px-4 py-3 border-b border-slate-800">
-    <button class="tab bg-slate-800 px-3 py-1 rounded" data-tab="monitor">Live monitor</button>
-    <button class="tab px-3 py-1 rounded" data-tab="chart">Chart inspector</button>
-    <button class="tab px-3 py-1 rounded" data-tab="dna">DNA + risk</button>
-    <button class="tab px-3 py-1 rounded" data-tab="learning">Learning</button>
-    <button class="tab px-3 py-1 rounded" data-tab="logs">Logs</button>
+    <button class="tab bg-slate-800 px-3 py-1 rounded" data-tab="monitor" title="Today's watchlist, trades, profit, and risk limits.">Live monitor</button>
+    <button class="tab px-3 py-1 rounded" data-tab="chart" title="Candles, bid, ask, entry, exit, and the stepped stop for one trade. Prices are US dollars.">Chart inspector</button>
+    <button class="tab px-3 py-1 rounded" data-tab="dna" title="Target DNA, risk limits, and the paper or live switch.">DNA + risk</button>
+    <button class="tab px-3 py-1 rounded" data-tab="learning" title="Post-close lessons, and the button that writes one into settings.">Learning</button>
+    <button class="tab px-3 py-1 rounded" data-tab="logs" title="Recent log lines, plus the git branch and tag this process is running.">Logs</button>
   </nav>
   <main class="p-4">
     <section id="monitor" class="grid md:grid-cols-2 gap-3">
-      <article class="bg-slate-900 rounded p-3"><h2 class="font-semibold mb-2">Watchlist</h2><div id="card-watchlist" class="text-sm text-slate-300">Loading</div></article>
-      <article class="bg-slate-900 rounded p-3"><h2 class="font-semibold mb-2">Trades</h2><div id="card-trades" class="text-sm text-slate-300">Loading</div></article>
-      <article class="bg-slate-900 rounded p-3"><h2 class="font-semibold mb-2">Daily PnL</h2><div id="card-pnl" class="text-sm text-slate-300">Loading</div></article>
-      <article class="bg-slate-900 rounded p-3"><h2 class="font-semibold mb-2">Risk</h2><div id="card-risk" class="text-sm text-slate-300">Loading</div></article>
+      <article class="bg-slate-900 rounded p-3" title="Names chosen for today and their DNA similarity, from 0 to 100. This card does not show profit."><h2 class="font-semibold mb-2" title="Names chosen for today and their DNA similarity, from 0 to 100. This card does not show profit.">Watchlist</h2><div id="card-watchlist" class="text-sm text-slate-300" title="Each name is followed by its DNA similarity score, 0 to 100. Not a profit figure.">Loading</div></article>
+      <article class="bg-slate-900 rounded p-3" title="Trades and their profit. Percent is profit divided by entry price times share count, and stays blank when quantity is missing."><h2 class="font-semibold mb-2" title="Trades and their profit in US dollars and percent of entry notional.">Trades</h2><div id="card-trades" class="text-sm text-slate-300 overflow-x-auto" title="Symbol, mode, side, quantity, dollar profit, and percent of entry notional.">Loading</div></article>
+      <article class="bg-slate-900 rounded p-3" title="Sum of today's closed paper and live profit in US dollars. Percent uses entry notional and stays blank if any of those trades is missing a quantity."><h2 class="font-semibold mb-2" title="Today's closed paper and live profit in US dollars, then percent of entry notional.">Daily PnL</h2><div id="card-pnl" class="text-sm text-slate-300" title="Dollar profit, then percent of entry price times quantity. Percent is blank when quantity is missing.">Loading</div></article>
+      <article class="bg-slate-900 rounded p-3" title="Session state and the caps that stop new trades. Percents here are limits, not today's profit."><h2 class="font-semibold mb-2" title="Environment, schedule, halt flag, and the risk caps.">Risk</h2><div id="card-risk" class="text-sm text-slate-300" title="paper or live, whether the New York session is open, halt state, daily loss cap in percent of equity, trade count cap, and how many positions may be open at once.">Loading</div></article>
     </section>
     <section id="chart" class="hidden">
       <div class="flex flex-wrap gap-2 mb-3">
-        <select id="mode" class="bg-slate-900 border border-slate-700 rounded px-2 py-1">
-          <option value="paper">paper</option>
-          <option value="live">live</option>
-          <option value="backtest">backtest</option>
+        <select id="mode" class="bg-slate-900 border border-slate-700 rounded px-2 py-1" title="Which trades to list: paper, live, or backtest.">
+          <option value="paper" title="Simulated fills.">paper</option>
+          <option value="live" title="Fills from the real account.">live</option>
+          <option value="backtest" title="Fills from the historical simulator.">backtest</option>
         </select>
-        <select id="trade" class="bg-slate-900 border border-slate-700 rounded px-2 py-1"></select>
-        <div id="frames" class="flex gap-1"></div>
+        <select id="trade" class="bg-slate-900 border border-slate-700 rounded px-2 py-1" title="Trade to draw. Entry, exit, bid, ask, and the stepped stop come from the saved fill."></select>
+        <div id="frames" class="flex gap-1" title="Bar size for the candles. Auto uses the size saved with the trade. Prices are US dollars."></div>
       </div>
-      <p id="chart-note" class="text-sm text-amber-300 mb-2"></p>
-      <div id="tv" class="h-[480px] bg-slate-900 rounded"></div>
+      <p id="chart-note" class="text-sm text-amber-300 mb-2" title="Why the chart is empty, or which symbol and bar size are drawn."></p>
+      <div id="tv" class="h-[480px] bg-slate-900 rounded" title="Candles and volume in US dollars, bid, ask, entry, exit, and the stepped stop."></div>
     </section>
     <section id="dna" class="hidden">
-      <form id="settings-form" class="space-y-4 max-w-3xl"></form>
+      <form id="settings-form" class="space-y-4 max-w-3xl" title="Every settings group. Hover a field for its unit."></form>
       <div class="mt-4 flex gap-2">
-        <button id="save" type="button" class="bg-sky-700 px-3 py-2 rounded">Save settings</button>
-        <button id="calibrate" type="button" class="bg-slate-700 px-3 py-2 rounded">Calibrate DNA</button>
-        <button id="optimize" type="button" class="bg-slate-700 px-3 py-2 rounded">Run optimizer</button>
+        <button id="save" type="button" class="bg-sky-700 px-3 py-2 rounded" title="Save these settings. Switching to live asks twice, then restarts the trading engine. Live is refused when the live keys are empty.">Save settings</button>
+        <button id="calibrate" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Recompute DNA targets from the reference symbols. This downloads market data and rewrites the DNA profile. It does not place an order.">Calibrate DNA</button>
+        <button id="optimize" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Search cached bars in the background and refresh the watchlist. It does not place an order.">Run optimizer</button>
       </div>
-      <p id="job" class="text-sm text-slate-300 mt-2"></p>
+      <p id="job" class="text-sm text-slate-300 mt-2" title="Whether the last save, DNA job, or optimizer job is running, done, or failed."></p>
     </section>
     <section id="learning" class="hidden">
       <div class="flex gap-2 mb-3">
-        <input id="learn-date" type="date" class="bg-slate-900 border border-slate-700 rounded px-2 py-1">
-        <button id="learn" class="bg-sky-700 px-3 py-2 rounded">Run learning</button>
+        <input id="learn-date" type="date" class="bg-slate-900 border border-slate-700 rounded px-2 py-1" title="Session date to review, as a calendar day in America/New_York.">
+        <button id="learn" class="bg-sky-700 px-3 py-2 rounded" title="Compare paper and live fills for that date and store a lesson. Does not place an order.">Run learning</button>
       </div>
-      <div id="journal" class="space-y-3"></div>
+      <div id="journal" class="space-y-3" title="Saved lessons. Pending means the bound change is not in settings yet."></div>
     </section>
     <section id="logs" class="hidden">
-      <p id="git" class="mb-2 text-sm"></p>
-      <pre id="log-tail" class="bg-slate-900 rounded p-3 text-xs overflow-auto max-h-[70vh]"></pre>
+      <p id="git" class="mb-2 text-sm" title="Git branch and tag the dashboard process is running."></p>
+      <pre id="log-tail" class="bg-slate-900 rounded p-3 text-xs overflow-auto max-h-[70vh]" title="Latest log lines. Lines that look like secrets are redacted."></pre>
     </section>
   </main>
   </div>
@@ -95,25 +95,89 @@
       return response.json();
     }
     function money(value) {
-      const number = Number(value || 0);
+      const number = Number(value);
       return (number < 0 ? "-$" : "$") + Math.abs(number).toFixed(2);
+    }
+    function percentText(value) {
+      if (value == null || value === "" || Number.isNaN(Number(value))) return "";
+      return Number(value).toFixed(2) + "%";
+    }
+    function pnlText(dollars, percent) {
+      if (dollars == null || dollars === "") return "";
+      const pct = percentText(percent);
+      return pct ? money(dollars) + " (" + pct + ")" : money(dollars);
+    }
+    function renderTrades(rows) {
+      const box = document.getElementById("card-trades");
+      box.innerHTML = "";
+      if (!rows.length) {
+        box.textContent = "No trades";
+        return;
+      }
+      const columns = [
+        ["Symbol", "Ticker for this trade."],
+        ["Mode", "paper, live, or backtest."],
+        ["Side", "long buys first. short sells first."],
+        ["Qty", "Share count. Blank when the fill did not record a size."],
+        ["PnL $", "Profit or loss in US dollars."],
+        ["PnL %", "Profit divided by entry price times share count. Blank when quantity is missing."]
+      ];
+      const table = document.createElement("table");
+      table.className = "w-full text-left";
+      table.title = "Profit in US dollars, and the same profit as a percent of entry notional.";
+      const head = document.createElement("tr");
+      columns.forEach(([name, hint]) => {
+        const cell = document.createElement("th");
+        cell.className = "pr-2 font-medium";
+        cell.textContent = name;
+        cell.title = hint;
+        head.appendChild(cell);
+      });
+      table.appendChild(head);
+      rows.slice(0, 8).forEach((row) => {
+        const line = document.createElement("tr");
+        const qtyMissing = row.qty == null;
+        const values = [
+          [row.symbol, "Ticker."],
+          [row.mode, "paper, live, or backtest."],
+          [row.side, "long or short."],
+          [qtyMissing ? "" : row.qty, qtyMissing ? "Quantity was not recorded." : "Share count."],
+          [row.pnl_usd == null ? "" : money(row.pnl_usd), "Profit or loss in US dollars."],
+          [percentText(row.pnl_on_notional_pct), qtyMissing || row.pnl_on_notional_pct == null ? "Quantity is missing, so the percent is blank." : "Profit divided by entry price times quantity, in percent."]
+        ];
+        values.forEach(([text, hint]) => {
+          const cell = document.createElement("td");
+          cell.className = "pr-2";
+          cell.textContent = text == null ? "" : text;
+          cell.title = hint;
+          line.appendChild(cell);
+        });
+        table.appendChild(line);
+      });
+      box.appendChild(table);
     }
     async function refreshHeader() {
       const status = await get("/api/status");
       const banner = document.getElementById("banner");
       const live = status.trading_environment === "live";
       banner.textContent = live ? "LIVE" : "PAPER";
+      banner.title = live ? "LIVE: orders go to the real brokerage account." : "PAPER: orders are simulated. No real money moves.";
       banner.className = live ? "px-3 py-1 rounded font-semibold bg-red-700" : "px-3 py-1 rounded font-semibold bg-amber-500 text-slate-950";
-      const pct = status.daily_pnl_pct == null ? "" : ` (${Number(status.daily_pnl_pct).toFixed(2)}%)`;
-      document.getElementById("pnl").textContent = money(status.daily_pnl_usd) + pct;
+      const pnlLine = pnlText(status.daily_pnl_usd, status.daily_pnl_pct);
+      document.getElementById("pnl").textContent = pnlLine;
       const width = Math.min(100, Math.abs(Number(status.daily_pnl_pct || 0)) / Math.max(status.daily_profit_target_pct, 0.1) * 100);
       const bar = document.getElementById("pnl-bar");
       bar.style.width = width + "%";
       bar.className = "h-1.5 rounded " + (Number(status.daily_pnl_usd) >= 0 ? "bg-emerald-500" : "bg-red-500");
       const badge = document.getElementById("watchdog");
       badge.textContent = "watchdog " + status.watchdog;
+      badge.title = status.watchdog === "ok"
+        ? "Watchdog is ok: market ticks are arriving."
+        : status.watchdog === "stalled"
+          ? "Watchdog is stalled: the market feed went quiet."
+          : "Watchdog is halted: emergency stop is on.";
       badge.className = "px-2 py-1 rounded text-sm " + (status.watchdog === "ok" ? "bg-emerald-800" : "bg-red-800");
-      document.getElementById("card-pnl").textContent = money(status.daily_pnl_usd) + pct;
+      document.getElementById("card-pnl").textContent = pnlLine;
       document.getElementById("card-risk").textContent = [
         "environment " + status.trading_environment,
         "schedule " + (status.schedule_open ? "open" : "idle"),
@@ -125,7 +189,7 @@
       const list = await get("/api/watchlist");
       document.getElementById("card-watchlist").textContent = list.rows.length ? list.rows.map((row) => row.symbol + " " + Number(row.similarity_score || 0).toFixed(1)).join(", ") : "No watchlist";
       const trades = await get("/api/trades");
-      document.getElementById("card-trades").textContent = trades.rows.slice(0, 6).map((row) => `${row.mode} ${row.symbol} ${row.side} ${money(row.pnl_usd)}`).join("\n") || "No trades";
+      renderTrades(trades.rows);
     }
     document.getElementById("stop").addEventListener("click", async () => {
       if (!confirm("Flatten open positions and halt new entries?")) return;
@@ -153,9 +217,17 @@
     const frames = ["auto", "1m", "3m", "5m", "10m"];
     let frame = "auto";
     const frameBox = document.getElementById("frames");
+    const frameHints = {
+      auto: "Use the bar size saved with this trade. Prices are US dollars.",
+      "1m": "One-minute candles. Prices are US dollars.",
+      "3m": "Three-minute candles. Prices are US dollars.",
+      "5m": "Five-minute candles. Prices are US dollars.",
+      "10m": "Ten-minute candles. Prices are US dollars."
+    };
     frames.forEach((name) => {
       const button = document.createElement("button");
       button.textContent = name;
+      button.title = frameHints[name];
       button.className = "px-2 py-1 rounded bg-slate-800";
       button.addEventListener("click", () => { frame = name; draw(); });
       frameBox.appendChild(button);
@@ -189,6 +261,54 @@
       candleSeries.setMarkers(data.markers);
       chart.timeScale().fitContent();
     }
+    const HINTS = {
+      trading_environment: "paper simulates orders. live sends them to the real account. Switching to live asks twice.",
+      llm_provider: "Service that writes the analyst notes. A name, not a price.",
+      llm_model: "Model name used for those notes.",
+      llm_enabled: "On sends notes to the cloud analyst. Off keeps the quantitative fallback.",
+      daily_profit_target_pct: "Stop new entries after the account is up this percent today. Percent of equity.",
+      max_daily_loss_pct: "Flatten and halt after the account is down this percent today. Percent of equity.",
+      max_trade_loss_pct: "Largest loss allowed on one trade, as a percent of the entry price.",
+      max_trades_per_day: "Most new trades allowed in one session. A count.",
+      min_position_value_usd: "Smallest order size, in US dollars.",
+      max_daily_stocks: "How many symbols the watchlist may hold. A count.",
+      max_concurrent_positions: "How many positions may be open at once. A count.",
+      capital_allocation_mode: "dynamic_concurrent splits buying power across open slots. fixed_per_stock uses a set dollar amount per name.",
+      trading_hours: "The clock window when the bot may trade.",
+      "trading_hours.start": "Session open, 24-hour HH:MM in the timezone below.",
+      "trading_hours.end": "Session close, 24-hour HH:MM. Positions are flattened at 15:55 before this.",
+      "trading_hours.timezone": "Timezone for the session clock. America/New_York.",
+      reference_symbols: "Tickers used to measure target DNA. Comma-separated.",
+      target_dna_profile: "The volatility and liquidity shape a name must resemble.",
+      "target_dna_profile.calibrated_at": "When DNA was last measured. A timestamp, or empty if it has not been measured.",
+      "target_dna_profile.calibrated_from_symbols": "Tickers that measurement used. Comma-separated.",
+      "target_dna_profile.target_adr_pct": "Target average daily range, in percent of price.",
+      "target_dna_profile.target_intraday_5m_atr_pct": "Target 5-minute average true range, in percent of price.",
+      "target_dna_profile.min_dollar_volume": "Minimum typical traded value, in US dollars.",
+      "target_dna_profile.max_spread_pct": "Widest bid-ask spread allowed, in percent of the mid price.",
+      "target_dna_profile.min_stock_price": "Cheapest stock allowed, in US dollars.",
+      "target_dna_profile.max_stock_price": "Most expensive stock allowed, in US dollars.",
+      optimizer_bounds: "The ranges the nightly search is allowed to try.",
+      "optimizer_bounds.timeframe_options": "Bar sizes the search may try, such as 3m or 5m.",
+      "optimizer_bounds.open_buffer_mins": "Minutes after the open before an entry is allowed. min and max, in minutes.",
+      "optimizer_bounds.overextension_pct": "How far price may run from the open before a trade is skipped. min and max, in percent.",
+      "optimizer_bounds.min_rvol": "Lowest relative volume allowed, as a ratio versus recent bars. min and max.",
+      "optimizer_bounds.initial_stop_offset_pct": "First stop distance from entry. min and max, in percent.",
+      "optimizer_bounds.trailing_step_pct": "How far price must move before the stop steps. min and max, in percent.",
+      "optimizer_bounds.stop_update_delay_sec": "Wait before a stop replace is sent. min and max, in seconds.",
+      simulator_physics: "How the simulator copies live delay and slippage.",
+      "simulator_physics.measured_latency_ms": "Assumed order delay, in milliseconds.",
+      "simulator_physics.measured_slippage_pct": "Assumed fill slippage, in percent of price.",
+      "simulator_physics.stop_slippage_multiplier": "Extra slippage on stops, as a multiple of the entry slippage.",
+      "simulator_physics.auto_calibrate_physics": "When on, the 16:05 job rewrites latency and slippage from real fills.",
+      learning_settings: "What the close may change without a person clicking apply.",
+      "learning_settings.auto_tighten_bounds": "When on, a losing pattern tightens an optimizer bound immediately. DNA targets stay put.",
+      "learning_settings.blacklist_poor_fill_symbols": "When on, a name with bad live fills is benched for several sessions.",
+      "learning_settings.max_allowed_sim_vs_live_drift_pct": "Largest simulator-versus-live gap before a name is treated as unreliable, in percent."
+    };
+    function describe(path) {
+      return HINTS[path] || ("Setting " + path + ".");
+    }
     let settingsPayload = null;
     async function loadSettings() {
       settingsPayload = await get("/api/settings");
@@ -199,8 +319,11 @@
     function field(key, value) {
       const wrap = document.createElement("fieldset");
       wrap.className = "border border-slate-800 rounded p-3";
+      const hint = describe(key);
+      wrap.title = hint;
       const legend = document.createElement("legend");
       legend.textContent = key;
+      legend.title = hint;
       legend.className = "px-1 text-sm text-slate-400";
       wrap.appendChild(legend);
       if (value && typeof value === "object" && !Array.isArray(value)) {
@@ -214,8 +337,11 @@
       const label = document.createElement("label");
       label.className = "block text-sm mb-2";
       label.textContent = path;
+      const hint = describe(path);
+      label.title = hint;
       const input = document.createElement("input");
       input.dataset.path = path;
+      input.title = hint;
       input.className = "mt-1 w-full bg-slate-950 border border-slate-700 rounded px-2 py-1";
       if (typeof value === "boolean") {
         input.type = "checkbox";
@@ -282,17 +408,23 @@
       payload.rows.forEach((row) => {
         const card = document.createElement("article");
         card.className = "bg-slate-900 rounded p-3";
+        card.title = row.applied_automatically
+          ? "This lesson is already written into settings."
+          : "This lesson is waiting. Apply writes the optimizer bound change and leaves DNA targets alone.";
         const title = document.createElement("div");
         title.className = "font-semibold";
+        title.title = card.title;
         title.textContent = row.date + " " + row.mode + (row.applied_automatically ? " applied" : " pending");
         const text = document.createElement("p");
         text.className = "text-sm text-slate-300 mt-1";
+        text.title = "The lesson text for this date.";
         text.textContent = row.ai_postmortem_summary || "";
         card.appendChild(title);
         card.appendChild(text);
         if (!row.applied_automatically) {
           const button = document.createElement("button");
           button.className = "mt-2 bg-sky-700 px-2 py-1 rounded text-sm";
+          button.title = "Write this lesson's optimizer bound change into settings. DNA targets stay as they are.";
           button.textContent = "Apply lesson";
           button.addEventListener("click", async () => {
             const response = await fetch("/api/apply-lesson", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({journal_id: row.id})});
