@@ -30,6 +30,13 @@ CACHE_RETENTION_DAYS = 30
 QUOTE_CHUNK_MINUTES = 5
 BARS_SUFFIX = "_bars.parquet"
 QUOTES_SUFFIX = "_quotes_1s.parquet"
+PICK_QUOTES_SUFFIX = "_quotes_pick.parquet"
+_KIND_SUFFIX = {
+    "bars": BARS_SUFFIX,
+    "quotes": QUOTES_SUFFIX,
+    "quotes_1s": QUOTES_SUFFIX,
+    "quotes_pick": PICK_QUOTES_SUFFIX,
+}
 QUOTE_COLUMNS = ["timestamp", "bid", "ask", "bid_size", "ask_size", "mid_price", "spread_pct"]
 BAR_COLUMNS = ["timestamp", "open", "high", "low", "close", "volume", "vwap", "trade_count"]
 
@@ -124,7 +131,7 @@ class DataDownloader:
 
     def cached_dates(self, symbol: str, kind: str) -> set[date]:
         folder = self.cache_dir / symbol.upper()
-        suffix = BARS_SUFFIX if kind == "bars" else QUOTES_SUFFIX
+        suffix = _KIND_SUFFIX[kind]
         if not folder.is_dir():
             return set()
         found: set[date] = set()
@@ -150,6 +157,32 @@ class DataDownloader:
                     self._write_parquet(self._fetch_bars(name, session), self._path(name, session.day, "bars"))
                 if not have_quotes:
                     self._write_parquet(self._fetch_quotes(name, session), self._path(name, session.day, "quotes"))
+                report.fetched.append((name, session.day))
+        return report
+
+    def ensure_pick(self, symbols: list[str], sessions: list[Session]) -> DownloadReport:
+        """Minute bars and one quote per session.
+
+        The 1-second tape is left for the optimizer. A day that already has that
+        tape is reused and not sampled again.
+        """
+        report = DownloadReport()
+        for symbol in symbols:
+            name = symbol.upper()
+            for session in sessions:
+                have_bars = session.day in self.cached_dates(name, "bars")
+                have_tape = session.day in self.cached_dates(name, "quotes_1s")
+                have_sample = session.day in self.cached_dates(name, "quotes_pick")
+                if have_bars and (have_tape or have_sample):
+                    report.cached.append((name, session.day))
+                    continue
+                if not have_bars:
+                    self._write_parquet(self._fetch_bars(name, session), self._path(name, session.day, "bars"))
+                if not have_tape and not have_sample:
+                    self._write_parquet(
+                        self._fetch_pick_quote(name, session),
+                        self._path(name, session.day, "quotes_pick"),
+                    )
                 report.fetched.append((name, session.day))
         return report
 
@@ -239,6 +272,32 @@ class DataDownloader:
             raise RuntimeError(f"no quotes returned for {symbol} {session.day.isoformat()}")
         return combined
 
+    def _fetch_pick_quote(self, symbol: str, session: Session) -> pd.DataFrame:
+        """One NBBO after the open. One request, not the session tape."""
+        start = session.start + timedelta(minutes=15)
+        if start >= session.end:
+            start = session.start
+        end = min(session.end, start + timedelta(minutes=1))
+        if end <= start:
+            end = start + timedelta(seconds=1)
+        raw = self._call(
+            symbol,
+            "quotes",
+            lambda: self.data_client.get_stock_quotes(
+                StockQuotesRequest(
+                    symbol_or_symbols=symbol,
+                    start=start,
+                    end=end,
+                    limit=1,
+                    feed=self.feed,
+                )
+            ),
+        )
+        frame = resample_quotes_1s(_quotes_frame(raw.get(symbol, [])))
+        if frame.empty:
+            raise RuntimeError(f"no pick quote for {symbol} {session.day.isoformat()}")
+        return frame
+
     def _call(self, symbol: str, label: str, fn):
         delay = self.retry_sleep
         for attempt in range(4):
@@ -283,8 +342,7 @@ class DataDownloader:
         )
 
     def _path(self, symbol: str, day: date, kind: str) -> Path:
-        suffix = BARS_SUFFIX if kind == "bars" else QUOTES_SUFFIX
-        return self.cache_dir / symbol / f"{day.isoformat()}{suffix}"
+        return self.cache_dir / symbol / f"{day.isoformat()}{_KIND_SUFFIX[kind]}"
 
     @staticmethod
     def _write_parquet(frame: pd.DataFrame, path: Path) -> None:
@@ -304,7 +362,7 @@ def _chunks(start: datetime, end: datetime, minutes: int):
 
 
 def _file_day(name: str) -> date | None:
-    for suffix in (BARS_SUFFIX, QUOTES_SUFFIX):
+    for suffix in (BARS_SUFFIX, QUOTES_SUFFIX, PICK_QUOTES_SUFFIX):
         if name.endswith(suffix):
             try:
                 return date.fromisoformat(name[: -len(suffix)])

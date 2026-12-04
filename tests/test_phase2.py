@@ -15,7 +15,7 @@ from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
 from config.config_manager import Settings, load_settings, save_settings
 from data_engine.dna_calibrator import aggregate_profile, calibrate
-from data_engine.downloader import DataDownloader, Session, resample_quotes_1s
+from data_engine.downloader import QUOTE_CHUNK_MINUTES, DataDownloader, Session, _chunks, resample_quotes_1s
 from data_engine.metrics import SymbolWindowMetrics
 from data_engine.screener import (
     UNIVERSE_CAP,
@@ -176,6 +176,46 @@ def test_empty_quote_chunk_keeps_timestamps_datelike(tmp_path: Path):
     assert rows[0]["spread_pct"] is not None
     assert rows[0]["dollar_volume"] is not None
     assert rows[0]["price"] is not None
+
+
+def test_pick_downloads_one_quote_instead_of_the_tape(tmp_path: Path):
+    market = StubMarket()
+    engine = _downloader(tmp_path, market)
+    start = datetime(2026, 12, 3, 14, 30, tzinfo=timezone.utc)
+    session = Session(date(2026, 12, 3), start, start + timedelta(hours=6, minutes=30))
+    tape_requests = len(list(_chunks(session.start, session.end, QUOTE_CHUNK_MINUTES)))
+    assert tape_requests == 78
+    rows = pick_stocks(
+        load_settings(),
+        engine.cache_dir,
+        symbols=["INV"],
+        sessions=[session],
+        downloader=engine,
+    )
+    assert market.bar_calls == 1
+    assert market.quote_calls == 1
+    assert engine.api_calls == 2
+    row = rows[0]
+    assert row["symbol"] == "INV"
+    assert row["similarity"] is not None
+    assert row["adr_pct"] is not None
+    assert row["atr_5m_pct"] is not None
+    assert row["spread_pct"] is not None
+    assert row["dollar_volume"] is not None
+    assert row["price"] is not None
+    folder = engine.cache_dir / "INV"
+    assert (folder / "2026-12-03_bars.parquet").exists()
+    assert (folder / "2026-12-03_quotes_pick.parquet").exists()
+    assert not (folder / "2026-12-03_quotes_1s.parquet").exists()
+    pick_stocks(
+        load_settings(),
+        engine.cache_dir,
+        symbols=["INV"],
+        sessions=[session],
+        downloader=engine,
+    )
+    assert market.quote_calls == 1
+    assert market.bar_calls == 1
 
 
 def test_incremental_cache_partial_refetch_and_purge(tmp_path):

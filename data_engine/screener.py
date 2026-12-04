@@ -216,8 +216,9 @@ def pick_stocks(
     """Score every most-active name and every DNA reference. No optimizer search.
 
     A name that already has `simulation_days_per_stock` cached sessions is read
-    from disk. Any other name is fetched for that many sessions only, not a
-    longer history. Rows are ranked by similarity. The optimizer walks that
+    from disk. Any other name is fetched for that many sessions only: minute
+    bars, plus one quote for the spread. The 1-second quote tape is left for
+    the optimizer. Rows are ranked by similarity. The optimizer walks that
     order and keeps a name only when its own best profit clears 0.5%.
     """
     profile = settings.target_dna_profile
@@ -254,7 +255,7 @@ def pick_stocks(
         needed = [session for session in window if session.day not in have]
         try:
             if needed:
-                downloader.ensure([symbol], needed)
+                downloader.ensure_pick([symbol], needed)
             measured.append(_measure_cached(Path(cache_dir), symbol, [session.day for session in window]))
             as_of = window[-1].day
         except (OSError, ValueError, KeyError, RuntimeError):
@@ -351,7 +352,10 @@ def _paired_days(cache: Path) -> dict[str, set[date]]:
                 day = date.fromisoformat(bars.name[:10])
             except ValueError:
                 continue
-            if (folder / f"{day.isoformat()}_quotes_1s.parquet").exists():
+            stamp = day.isoformat()
+            if (folder / f"{stamp}_quotes_1s.parquet").exists() or (
+                folder / f"{stamp}_quotes_pick.parquet"
+            ).exists():
                 days.add(day)
         if days:
             found[folder.name.upper()] = days
@@ -363,8 +367,11 @@ def _measure_cached(cache: Path, symbol: str, days: list[date]) -> SymbolWindowM
     quotes = []
     folder = cache / symbol
     for day in days:
-        bars.append(pd.read_parquet(folder / f"{day.isoformat()}_bars.parquet"))
-        quotes.append(pd.read_parquet(folder / f"{day.isoformat()}_quotes_1s.parquet"))
+        stamp = day.isoformat()
+        bars.append(pd.read_parquet(folder / f"{stamp}_bars.parquet"))
+        tape = folder / f"{stamp}_quotes_1s.parquet"
+        sample = folder / f"{stamp}_quotes_pick.parquet"
+        quotes.append(pd.read_parquet(tape if tape.exists() else sample))
     return metrics_for_symbol(symbol, bars, quotes)
 
 
