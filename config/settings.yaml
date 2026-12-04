@@ -1,0 +1,64 @@
+trading_environment: paper
+llm_provider: openrouter
+llm_model: deepseek/deepseek-v4.1-flash
+llm_enabled: true
+daily_profit_target_pct: 2.0
+max_daily_loss_pct: 1.5
+max_trade_loss_pct: 0.6
+max_trades_per_day: 12
+min_position_value_usd: 2500
+max_daily_stocks: 4
+max_concurrent_positions: 1
+capital_allocation_mode: dynamic_concurrent
+trading_hours:
+  start: "09:30"
+  end: "16:00"
+  timezone: America/New_York
+reference_symbols:
+  - NVDA
+  - TSLA
+  - AMD
+  - META
+target_dna_profile:
+  calibrated_at: null
+  calibrated_from_symbols: []
+  target_adr_pct: 4.0
+  target_intraday_5m_atr_pct: 0.45
+  min_dollar_volume: 500000000
+  max_spread_pct: 0.08
+  min_stock_price: 15.0
+  max_stock_price: 1000.0
+optimizer_bounds:
+  timeframe_options:
+    - 3m
+    - 4m
+    - 5m
+    - 10m
+    - rolling_5m
+  open_buffer_mins:
+    min: 5
+    max: 20
+  overextension_pct:
+    min: 1.5
+    max: 5.0
+  min_rvol:
+    min: 0.8
+    max: 2.5
+  initial_stop_offset_pct:
+    min: 0.15
+    max: 0.60
+  trailing_step_pct:
+    min: 0.10
+    max: 0.40
+  stop_update_delay_sec:
+    min: 2
+    max: 12
+simulator_physics:
+  measured_latency_ms: 200
+  measured_slippage_pct: 0.02
+  stop_slippage_multiplier: 1.2
+  auto_calibrate_physics: true
+learning_settings:
+  auto_tighten_bounds: false
+  blacklist_poor_fill_symbols: true
+  max_allowed_sim_vs_live_drift_pct: 0.15

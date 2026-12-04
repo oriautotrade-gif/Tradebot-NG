@@ -1,0 +1,270 @@
+"""Load, validate, and atomically save config/settings.yaml."""
+
+from __future__ import annotations
+
+import os
+import re
+import tempfile
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+DEFAULT_SETTINGS_PATH = Path(__file__).resolve().parent / "settings.yaml"
+_TIME = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+_SYMBOL = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
+ALLOWED_TIMEFRAMES = ("3m", "4m", "5m", "10m", "rolling_5m")
+
+
+class SettingsDumper(yaml.SafeDumper):
+    def ignore_aliases(self, data: object) -> bool:
+        return True
+
+
+def _represent_str(dumper: yaml.SafeDumper, data: str) -> yaml.nodes.ScalarNode:
+    return dumper.represent_scalar("tag:yaml.org,2002:str", data, style='"')
+
+
+SettingsDumper.add_representer(str, _represent_str)
+
+
+class IntRange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    min: int
+    max: int
+
+    @model_validator(mode="after")
+    def _ordered(self) -> IntRange:
+        if self.min > self.max:
+            raise ValueError("min must be <= max")
+        return self
+
+
+class FloatRange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    min: float = Field(ge=0)
+    max: float = Field(ge=0)
+
+    @model_validator(mode="after")
+    def _ordered(self) -> FloatRange:
+        if self.min > self.max:
+            raise ValueError("min must be <= max")
+        return self
+
+
+class TradingHours(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    start: str = "09:30"
+    end: str = "16:00"
+    timezone: str = "America/New_York"
+
+    @field_validator("start", "end")
+    @classmethod
+    def _clock(cls, value: str) -> str:
+        if not _TIME.match(value):
+            raise ValueError("time must be HH:MM")
+        return value
+
+    @model_validator(mode="after")
+    def _window(self) -> TradingHours:
+        try:
+            ZoneInfo(self.timezone)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError(f"unknown timezone: {self.timezone}") from exc
+        start_m = _minutes(self.start)
+        end_m = _minutes(self.end)
+        if start_m >= end_m:
+            raise ValueError("trading start must be before end")
+        return self
+
+
+class TargetDnaProfile(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    calibrated_at: str | None = None
+    calibrated_from_symbols: list[str] = Field(default_factory=list)
+    target_adr_pct: float = Field(default=4.0, ge=0)
+    target_intraday_5m_atr_pct: float = Field(default=0.45, ge=0)
+    min_dollar_volume: int = Field(default=500_000_000, ge=0)
+    max_spread_pct: float = Field(default=0.08, ge=0)
+    min_stock_price: float = Field(default=15.0, gt=0)
+    max_stock_price: float = Field(default=1000.0, gt=0)
+
+    @field_validator("calibrated_at")
+    @classmethod
+    def _calibrated_at(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("calibrated_at must be null or a non-empty timestamp")
+        return value
+
+    @field_validator("calibrated_from_symbols")
+    @classmethod
+    def _symbols(cls, value: list[str]) -> list[str]:
+        return _clean_symbols(value)
+
+    @model_validator(mode="after")
+    def _prices(self) -> TargetDnaProfile:
+        if self.min_stock_price >= self.max_stock_price:
+            raise ValueError("min_stock_price must be < max_stock_price")
+        return self
+
+
+class OptimizerBounds(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    timeframe_options: list[str] = Field(
+        default_factory=lambda: ["3m", "4m", "5m", "10m", "rolling_5m"]
+    )
+    open_buffer_mins: IntRange = Field(default_factory=lambda: IntRange(min=5, max=20))
+    overextension_pct: FloatRange = Field(
+        default_factory=lambda: FloatRange(min=1.5, max=5.0)
+    )
+    min_rvol: FloatRange = Field(default_factory=lambda: FloatRange(min=0.8, max=2.5))
+    initial_stop_offset_pct: FloatRange = Field(
+        default_factory=lambda: FloatRange(min=0.15, max=0.60)
+    )
+    trailing_step_pct: FloatRange = Field(
+        default_factory=lambda: FloatRange(min=0.10, max=0.40)
+    )
+    stop_update_delay_sec: IntRange = Field(default_factory=lambda: IntRange(min=2, max=12))
+
+    @field_validator("timeframe_options")
+    @classmethod
+    def _frames(cls, value: list[str]) -> list[str]:
+        if not value:
+            raise ValueError("timeframe_options must not be empty")
+        unknown = [item for item in value if item not in ALLOWED_TIMEFRAMES]
+        if unknown:
+            raise ValueError(f"unsupported timeframes: {unknown}")
+        if len(set(value)) != len(value):
+            raise ValueError("duplicate timeframes")
+        return value
+
+
+class SimulatorPhysics(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    measured_latency_ms: int = Field(default=200, ge=0)
+    measured_slippage_pct: float = Field(default=0.02, ge=0)
+    stop_slippage_multiplier: float = Field(default=1.2, gt=0)
+    auto_calibrate_physics: bool = True
+
+
+class LearningSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    auto_tighten_bounds: bool = False
+    blacklist_poor_fill_symbols: bool = True
+    max_allowed_sim_vs_live_drift_pct: float = Field(default=0.15, ge=0)
+
+
+class Settings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    trading_environment: Literal["paper", "live"] = "paper"
+    llm_provider: str = "openrouter"
+    llm_model: str = "deepseek/deepseek-v4.1-flash"
+    llm_enabled: bool = True
+    daily_profit_target_pct: float = Field(default=2.0, ge=0)
+    max_daily_loss_pct: float = Field(default=1.5, ge=0)
+    max_trade_loss_pct: float = Field(default=0.6, ge=0)
+    max_trades_per_day: int = Field(default=12, ge=1)
+    min_position_value_usd: int = Field(default=2500, gt=0)
+    max_daily_stocks: int = Field(default=4, ge=1)
+    max_concurrent_positions: int = Field(default=1, ge=1)
+    capital_allocation_mode: Literal["dynamic_concurrent", "fixed_per_stock"] = (
+        "dynamic_concurrent"
+    )
+    trading_hours: TradingHours = Field(default_factory=TradingHours)
+    reference_symbols: list[str] = Field(
+        default_factory=lambda: ["NVDA", "TSLA", "AMD", "META"]
+    )
+    target_dna_profile: TargetDnaProfile = Field(default_factory=TargetDnaProfile)
+    optimizer_bounds: OptimizerBounds = Field(default_factory=OptimizerBounds)
+    simulator_physics: SimulatorPhysics = Field(default_factory=SimulatorPhysics)
+    learning_settings: LearningSettings = Field(default_factory=LearningSettings)
+
+    @field_validator("llm_provider", "llm_model")
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        text = value.strip()
+        if not text:
+            raise ValueError("must not be empty")
+        return text
+
+    @field_validator("reference_symbols")
+    @classmethod
+    def _reference_symbols(cls, value: list[str]) -> list[str]:
+        return _clean_symbols(value)
+
+
+def _minutes(value: str) -> int:
+    hour, minute = value.split(":")
+    return int(hour) * 60 + int(minute)
+
+
+def _clean_symbols(value: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise ValueError("symbol must be a string")
+        symbol = item.strip().upper()
+        if not _SYMBOL.match(symbol):
+            raise ValueError(f"invalid symbol: {item}")
+        cleaned.append(symbol)
+    if len(set(cleaned)) != len(cleaned):
+        raise ValueError("duplicate symbols")
+    return cleaned
+
+
+def load_settings(path: Path | None = None) -> Settings:
+    settings_path = Path(path) if path is not None else DEFAULT_SETTINGS_PATH
+    raw = yaml.safe_load(settings_path.read_text(encoding="utf-8"))
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("settings root must be a mapping")
+    return Settings.model_validate(raw)
+
+
+def save_settings(settings: Settings, path: Path | None = None) -> None:
+    """Validate, then replace the YAML file in one atomic rename."""
+    settings_path = Path(path) if path is not None else DEFAULT_SETTINGS_PATH
+    validated = Settings.model_validate(settings.model_dump())
+    payload = validated.model_dump(mode="python")
+    text = yaml.dump(
+        payload,
+        Dumper=SettingsDumper,
+        sort_keys=False,
+        allow_unicode=True,
+        default_flow_style=False,
+    )
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=settings_path.parent,
+        prefix=f".{settings_path.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, settings_path)
+        dir_fd = os.open(settings_path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def update_settings(path: Path, changes: dict[str, Any]) -> Settings:
+    """Validate a top-level patch and save it. Invalid patches leave the file untouched."""
+    current = load_settings(path).model_dump()
+    current.update(changes)
+    validated = Settings.model_validate(current)
+    save_settings(validated, path)
+    return validated

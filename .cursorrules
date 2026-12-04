@@ -1,0 +1,30 @@
+# Trading Bot v2
+
+## Git and production
+
+- `main` is the protected production branch. systemd services always run `main`.
+- The initial Phase 1 commit is the only change that lands directly on `main`.
+- After that commit, any feature, logic change, or bug fix MUST be a branch named `feat/<name>` or `fix/<name>`.
+- On that branch, run pytest on this server, summarize the diff, and WAIT for Ori's explicit approval before merging to `main`, tagging `vX.Y`, or restarting `trading-engine.service`.
+- Local git cannot enforce branch protection. Do not merge, tag, or restart trading without that approval.
+- Never commit `.env`, `.venv/`, `logs/`, `data_cache/`, or `*.db`.
+
+## Module boundaries
+
+- `data_engine`, `optimizer`, `live_trader`, `learning_engine`, and `web_dashboard` communicate ONLY via SQLite and Parquet.
+- No UI code inside trading or optimizer modules (`data_engine`, `optimizer`, `live_trader`, `learning_engine`). UI stays in `web_dashboard`.
+
+## Orders
+
+- Orders are only `MarketOrderRequest` and pure `StopOrderRequest` (stop-market).
+- Never use Limit or Stop-Limit orders.
+
+## Runtime
+
+- This VPS is lightweight. Keep CPU and RAM use minimal.
+- LLM reasoning goes to OpenRouter. Do not run local LLMs here.
+
+## Tests
+
+- Every new module or fix needs tests in `tests/`.
+- Run pytest with `/root/trading_bot_v2/.venv` on this server before asking Ori to approve a merge.
