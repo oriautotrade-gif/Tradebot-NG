@@ -1,0 +1,271 @@
+"""Dashboard settings, holiday idle, and the 15:55 flatten. The broker is mocked."""
+
+from __future__ import annotations
+
+import hashlib
+import shutil
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+from alpaca.trading.enums import OrderSide, TimeInForce
+from alpaca.trading.requests import MarketOrderRequest
+from fastapi.testclient import TestClient
+
+from config.config_manager import load_settings
+from db.database import connect
+from live_trader.engine import LiveEngine, liquidation_due, session_is_open
+from live_trader.risk_manager import RiskManager
+from live_trader.symbol_trader import SymbolTrader, TradeParams, TraderState
+from utils.logger import close_handlers
+from web_dashboard.app import create_app
+
+ET = ZoneInfo("America/New_York")
+SETTINGS = load_settings()
+SETTINGS_HASH = "620555e7e8b027178eec3772890facc08e13f231a251e9d88cb441f7eb0978ba"
+FRIDAY = datetime(2026, 12, 4, 10, 0, tzinfo=ET)
+FLAT_AT = datetime(2026, 12, 4, 15, 55, tzinfo=ET)
+
+
+class Broker:
+    def __init__(self, positions=None) -> None:
+        self.submitted = []
+        self.positions = list(positions or [])
+
+    def submit_order(self, request):
+        self.submitted.append(request)
+        return SimpleNamespace(id="order-1")
+
+    def list_positions(self):
+        return self.positions
+
+    def cancel_order_by_id(self, _order_id):
+        return None
+
+
+class Stream:
+    def subscribe_quotes(self, handler, *symbols):
+        return None
+
+    def subscribe_bars(self, handler, *symbols):
+        return None
+
+    def subscribe_trade_updates(self, handler):
+        return None
+
+    def stop(self):
+        return None
+
+
+def _client(tmp_path: Path, environ: dict, restarter, broker=None) -> TestClient:
+    target = tmp_path / "settings.yaml"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    source = Path("config/settings.yaml")
+    shutil.copy(source, target)
+    app = create_app(
+        settings_path=target,
+        db_path=tmp_path / "phase6.db",
+        environ=environ,
+        restarter=restarter,
+        halt_path=tmp_path / "halt",
+        broker=broker,
+        cache_dirs=[tmp_path / "cache"],
+        log_dir=tmp_path / "logs",
+    )
+    return TestClient(app)
+
+
+def _held(tmp_path: Path):
+    broker = Broker()
+    risk = RiskManager(SETTINGS, 100_000)
+    trader = SymbolTrader(
+        "NVDA",
+        SETTINGS,
+        risk,
+        broker,
+        TradeParams(),
+        db_path=tmp_path / "phase6.db",
+        log_dir=tmp_path,
+    )
+    trader.state = TraderState.IN_POSITION
+    trader.side = "long"
+    trader.qty = 3
+    trader.bid = 100.0
+    trader.ask = 100.1
+    return trader, broker, risk
+
+
+def _engine(trader, risk, clock):
+    return LiveEngine(
+        SETTINGS,
+        risk,
+        [trader],
+        Stream(),
+        Stream(),
+        data_factory=Stream,
+        trade_factory=Stream,
+        log_dir=None,
+        clock_getter=clock,
+    )
+
+
+def test_live_is_refused_when_keys_are_empty(tmp_path: Path):
+    calls = []
+    client = _client(tmp_path, {}, calls.append)
+    body = client.get("/api/settings").json()
+    for key in (
+        "trading_environment",
+        "llm_provider",
+        "llm_model",
+        "llm_enabled",
+        "daily_profit_target_pct",
+        "max_daily_loss_pct",
+        "max_trade_loss_pct",
+        "max_trades_per_day",
+        "min_position_value_usd",
+        "max_daily_stocks",
+        "max_concurrent_positions",
+        "capital_allocation_mode",
+        "trading_hours",
+        "reference_symbols",
+        "target_dna_profile",
+        "optimizer_bounds",
+        "simulator_physics",
+        "learning_settings",
+    ):
+        assert key in body
+    before = (tmp_path / "settings.yaml").read_bytes()
+    response = client.post("/api/settings", json={"trading_environment": "live"})
+    assert response.status_code == 400
+    assert response.json()["detail"] == "live keys are empty"
+    assert (tmp_path / "settings.yaml").read_bytes() == before
+    assert calls == []
+    assert load_settings(tmp_path / "settings.yaml").trading_environment == "paper"
+    page = client.get("/")
+    assert page.status_code == 200
+    for label in ("Live monitor", "Chart inspector", "DNA + risk", "Learning", "Logs", "Emergency Stop"):
+        assert label in page.text
+    digest = hashlib.sha256(Path("config/settings.yaml").read_bytes()).hexdigest()
+    assert digest == SETTINGS_HASH
+
+
+def test_live_save_restarts_only_after_keys_exist(tmp_path: Path):
+    calls = []
+    client = _client(
+        tmp_path,
+        {"ALPACA_LIVE_API_KEY": "present", "ALPACA_LIVE_SECRET_KEY": "present"},
+        lambda: calls.append("restart"),
+    )
+    response = client.post("/api/settings", json={"trading_environment": "live"})
+    assert response.status_code == 200
+    assert response.json()["restarted"] is True
+    assert calls == ["restart"]
+    assert load_settings(tmp_path / "settings.yaml").trading_environment == "live"
+    digest = hashlib.sha256(Path("config/settings.yaml").read_bytes()).hexdigest()
+    assert digest == SETTINGS_HASH
+
+
+def test_holiday_and_weekend_stay_idle(tmp_path: Path):
+    closed = SimpleNamespace(is_open=False)
+    assert session_is_open(FRIDAY, SETTINGS, closed) is False
+    saturday = datetime(2026, 12, 5, 10, 0, tzinfo=ET)
+    assert session_is_open(saturday, SETTINGS, SimpleNamespace(is_open=True)) is False
+    trader, broker, risk = _held(tmp_path)
+    engine = _engine(trader, risk, lambda: closed)
+    engine.poll(FRIDAY)
+    engine.poll(FLAT_AT)
+    assert broker.submitted == []
+    assert risk.trading_halted is False
+    close_handlers()
+
+
+def test_fifteen_fifty_five_flattens_with_a_market_order(tmp_path: Path):
+    assert liquidation_due(FLAT_AT, SETTINGS) is True
+    assert liquidation_due(datetime(2026, 12, 4, 15, 54, tzinfo=ET), SETTINGS) is False
+    trader, broker, risk = _held(tmp_path)
+    engine = _engine(trader, risk, None)
+    engine.poll(datetime(2026, 12, 4, 15, 54, tzinfo=ET))
+    assert broker.submitted == []
+    engine.poll(FLAT_AT)
+    assert len(broker.submitted) == 1
+    order = broker.submitted[0]
+    assert type(order) is MarketOrderRequest
+    assert order.side == OrderSide.SELL
+    assert order.time_in_force == TimeInForce.DAY
+    assert order.qty == 3
+    assert risk.trading_halted is True
+    engine.poll(datetime(2026, 12, 4, 15, 56, tzinfo=ET))
+    assert len(broker.submitted) == 1
+    close_handlers()
+
+
+def test_emergency_stop_uses_a_market_order_only_for_a_position(tmp_path: Path):
+    flat = Broker()
+    quiet = _client(tmp_path / "flat", {}, lambda _value: None, broker=flat)
+    assert quiet.post("/api/emergency-stop").json() == {"halted": True, "closed": 0}
+    assert flat.submitted == []
+    held = Broker([SimpleNamespace(symbol="NVDA", qty="2")])
+    client = _client(tmp_path / "held", {}, lambda _value: None, broker=held)
+    body = client.post("/api/emergency-stop").json()
+    assert body == {"halted": True, "closed": 1}
+    order = held.submitted[0]
+    assert type(order) is MarketOrderRequest
+    assert order.side == OrderSide.SELL
+    assert order.qty == 2
+    assert order.time_in_force == TimeInForce.DAY
+
+
+def test_chart_uses_the_snapshot_timeframe_and_stepped_stop(tmp_path: Path):
+    cache = tmp_path / "cache" / "NVDA"
+    cache.mkdir(parents=True)
+    start = pd.Timestamp("2026-12-04 14:30", tz="UTC")
+    pd.DataFrame(
+        {
+            "timestamp": pd.date_range(start, periods=6, freq="1min"),
+            "open": [10, 11, 12, 13, 14, 15],
+            "high": [11, 12, 13, 14, 15, 16],
+            "low": [9, 10, 11, 12, 13, 14],
+            "close": [10.5, 11.5, 12.5, 13.5, 14.5, 15.5],
+            "volume": [100, 100, 100, 100, 100, 100],
+        }
+    ).to_parquet(cache / "2026-12-04_bars.parquet")
+    pd.DataFrame(
+        {
+            "timestamp": pd.date_range(start, periods=4, freq="1s"),
+            "bid": [10.0, 10.1, 10.2, 10.3],
+            "ask": [10.2, 10.3, 10.4, 10.5],
+        }
+    ).to_parquet(cache / "2026-12-04_quotes_1s.parquet")
+    conn = connect(tmp_path / "phase6.db")
+    conn.execute(
+        """
+        INSERT INTO trades (
+            trade_id, mode, date, symbol, side, entry_time, entry_price, exit_time, exit_price,
+            qty, pnl_usd, params_snapshot_json
+        ) VALUES (?, 'paper', '2026-12-04', 'NVDA', 'long', ?, 10.2, ?, 15.5, 1, 5.3, ?)
+        """,
+        ("t1", start.isoformat(), (start + pd.Timedelta(minutes=5)).isoformat(), '{"timeframe": "5m"}'),
+    )
+    conn.execute(
+        "INSERT INTO trade_events (trade_id, timestamp, event_type, price, stop_price) VALUES (?, ?, 'stop_set', 10, 9.5)",
+        ("t1", start.isoformat()),
+    )
+    conn.execute(
+        "INSERT INTO trade_events (trade_id, timestamp, event_type, price, stop_price) VALUES (?, ?, 'stop_update', 11, 10.4)",
+        ("t1", (start + pd.Timedelta(minutes=3)).isoformat()),
+    )
+    conn.close()
+    client = _client(tmp_path, {}, lambda _value: None)
+    payload = client.get("/api/chart-data", params={"trade_id": "t1"}).json()
+    assert payload["timeframe"] == "5m"
+    assert payload["auto_timeframe"] == "5m"
+    assert payload["candles"]
+    assert payload["bid"] and payload["ask"]
+    assert [point["value"] for point in payload["stops"]][:1] == [9.5]
+    assert payload["stops"][-1]["value"] == 10.4
+    assert len(payload["markers"]) == 2
+    override = client.get("/api/chart-data", params={"trade_id": "t1", "timeframe": "1m"}).json()
+    assert override["timeframe"] == "1m"
+    assert len(override["candles"]) == 6

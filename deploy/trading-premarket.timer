@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the trainer 45 minutes before the New York open
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 08:45:00 America/New_York
+Persistent=false
+Unit=trading-premarket.service
+
+[Install]
+WantedBy=timers.target

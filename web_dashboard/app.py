@@ -1,0 +1,651 @@
+"""Dashboard API. Secrets stay in the environment and are never returned."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import threading
+import uuid
+from datetime import date, datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from pydantic import ValidationError
+
+from config.config_manager import DEFAULT_SETTINGS_PATH, Settings, load_settings, save_settings
+from db.database import DEFAULT_DB_PATH, connect
+from live_trader.engine import HALT_PATH, LIVE_KEY, LIVE_SECRET, session_is_open
+
+ROOT = Path(__file__).resolve().parent.parent
+STATIC = Path(__file__).resolve().parent / "static"
+LOG_DIR = ROOT / "logs"
+LOG_NAMES = (
+    "live_trader.log",
+    "errors_and_alerts.log",
+    "optimizer.log",
+    "learning.log",
+    "orders.log",
+)
+TIMEFRAME_MINUTES = {"1m": 1, "3m": 3, "4m": 4, "5m": 5, "10m": 10, "rolling_5m": 5}
+SECRET_TOKENS = ("api_key", "secret", "bearer ", "re_", "password", "smtp_pass")
+
+
+def create_app(
+    *,
+    settings_path: Path | None = None,
+    db_path: Path | None = None,
+    environ: dict | None = None,
+    restarter=None,
+    halt_path: Path | None = None,
+    broker=None,
+    cache_dirs: list[Path] | None = None,
+    log_dir: Path | None = None,
+) -> FastAPI:
+    app = FastAPI(title="Deal Machine")
+    app.state.settings_path = Path(settings_path) if settings_path is not None else DEFAULT_SETTINGS_PATH
+    app.state.db_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
+    app.state.environ = environ
+    app.state.restarter = restarter or _restart_engine
+    app.state.halt_path = Path(halt_path) if halt_path is not None else HALT_PATH
+    app.state.broker = broker
+    app.state.cache_dirs = cache_dirs if cache_dirs is not None else _default_caches()
+    app.state.log_dir = Path(log_dir) if log_dir is not None else LOG_DIR
+    app.state.jobs = {}
+    app.state.job_lock = threading.Lock()
+
+    @app.get("/")
+    def index():
+        return FileResponse(STATIC / "index.html")
+
+    @app.get("/api/status")
+    def status():
+        settings = load_settings(app.state.settings_path)
+        now = datetime.now(ZoneInfo(settings.trading_hours.timezone))
+        pnl, notional = _daily_pnl(app.state.db_path, now.date())
+        percent = None if notional <= 0 else pnl / notional * 100.0
+        halted = app.state.halt_path.exists()
+        return {
+            "trading_environment": settings.trading_environment,
+            "daily_pnl_usd": pnl,
+            "daily_pnl_pct": percent,
+            "watchdog": _watchdog(app.state.log_dir, halted),
+            "halted": halted,
+            "schedule_open": session_is_open(now, settings, None),
+            "max_daily_loss_pct": settings.max_daily_loss_pct,
+            "daily_profit_target_pct": settings.daily_profit_target_pct,
+            "max_trades_per_day": settings.max_trades_per_day,
+            "max_concurrent_positions": settings.max_concurrent_positions,
+        }
+
+    @app.get("/api/settings")
+    def get_settings():
+        return load_settings(app.state.settings_path).model_dump()
+
+    @app.post("/api/settings")
+    def post_settings(body: dict):
+        current = load_settings(app.state.settings_path)
+        proposed = _merge_settings(current, body)
+        switching_live = proposed.trading_environment == "live" and current.trading_environment != "live"
+        staying_live = proposed.trading_environment == "live"
+        if staying_live and not _live_keys_present(_env(app)):
+            raise HTTPException(status_code=400, detail="live keys are empty")
+        save_settings(proposed, app.state.settings_path)
+        restarted = False
+        if switching_live:
+            app.state.restarter()
+            restarted = True
+        return {
+            "ok": True,
+            "trading_environment": proposed.trading_environment,
+            "restarted": restarted,
+        }
+
+    @app.post("/api/dna/calibrate")
+    def dna_calibrate():
+        job_id = _start_job(app, "dna", lambda: _run_dna(app.state.settings_path))
+        return {"job_id": job_id, "state": "running"}
+
+    @app.post("/api/optimizer")
+    def start_optimizer():
+        job_id = _start_job(app, "optimizer", lambda: _run_optimizer(app))
+        return {"job_id": job_id, "state": "running"}
+
+    @app.get("/api/optimizer/{job_id}")
+    def optimizer_status(job_id: str):
+        return _job(app, job_id)
+
+    @app.get("/api/jobs/{job_id}")
+    def job_status(job_id: str):
+        return _job(app, job_id)
+
+    @app.post("/api/learning/{day}")
+    def learning_for_date(day: str):
+        try:
+            parsed = date.fromisoformat(day)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="date must be YYYY-MM-DD") from exc
+        try:
+            return _run_learning(app, parsed)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=type(exc).__name__) from exc
+
+    @app.post("/api/apply-lesson")
+    def apply_lesson(body: dict):
+        journal_id = body.get("journal_id")
+        if not isinstance(journal_id, int):
+            raise HTTPException(status_code=422, detail="journal_id must be an integer")
+        try:
+            return _apply_lesson(app, journal_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="journal entry was not found") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=type(exc).__name__) from exc
+
+    @app.post("/api/emergency-stop")
+    def emergency_stop():
+        path = app.state.halt_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("1\n", encoding="utf-8")
+        closed = 0
+        if app.state.broker is not None:
+            closed = _flatten_positions(app.state.broker)
+        return {"halted": True, "closed": closed}
+
+    @app.get("/api/watchlist")
+    def watchlist(day: str | None = None):
+        return {"day": day, "rows": _watchlist(app.state.db_path, day)}
+
+    @app.get("/api/trades")
+    def trades(mode: str | None = None, day: str | None = None):
+        if mode is not None and mode not in {"paper", "live", "backtest"}:
+            raise HTTPException(status_code=422, detail="mode must be paper, live, or backtest")
+        return {"rows": _trades(app.state.db_path, mode, day)}
+
+    @app.get("/api/chart-data")
+    def chart_data(trade_id: str, timeframe: str | None = None):
+        return _chart_data(app, trade_id, timeframe)
+
+    @app.get("/api/journal")
+    def journal():
+        return {"rows": _journal(app.state.db_path)}
+
+    @app.get("/api/logs")
+    def logs():
+        tails = {}
+        for name in LOG_NAMES:
+            tails[name] = _tail(app.state.log_dir / name)
+        return {"git": _git_meta(), "logs": tails}
+
+    return app
+
+
+def _env(app: FastAPI) -> dict:
+    if app.state.environ is not None:
+        return {key: value or "" for key, value in app.state.environ.items()}
+    from dotenv import dotenv_values
+
+    loaded = dotenv_values(ROOT / ".env")
+    return {key: value or "" for key, value in loaded.items()}
+
+
+def _live_keys_present(environ: dict) -> bool:
+    return bool(str(environ.get(LIVE_KEY) or "").strip()) and bool(str(environ.get(LIVE_SECRET) or "").strip())
+
+
+def _merge_settings(current: Settings, patch: dict) -> Settings:
+    data = current.model_dump()
+    for key, value in patch.items():
+        if key not in data:
+            raise HTTPException(status_code=422, detail=f"unknown setting: {key}")
+        if isinstance(value, dict) and isinstance(data.get(key), dict):
+            merged = dict(data[key])
+            merged.update(value)
+            data[key] = merged
+        else:
+            data[key] = value
+    try:
+        return Settings.model_validate(data)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="settings did not validate") from exc
+
+
+def _restart_engine() -> None:
+    subprocess.run(["systemctl", "restart", "trading-engine.service"], check=False)
+
+
+def _start_job(app: FastAPI, kind: str, fn) -> str:
+    job_id = uuid.uuid4().hex[:12]
+    job = {"id": job_id, "kind": kind, "state": "running", "error": None, "result": None}
+    with app.state.job_lock:
+        app.state.jobs[job_id] = job
+
+    def run() -> None:
+        try:
+            job["result"] = fn()
+            job["state"] = "done"
+        except Exception as exc:
+            job["state"] = "failed"
+            job["error"] = type(exc).__name__
+
+    threading.Thread(target=run, name=f"job-{kind}", daemon=True).start()
+    return job_id
+
+
+def _job(app: FastAPI, job_id: str) -> dict:
+    with app.state.job_lock:
+        job = app.state.jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="job was not found")
+    return {"id": job["id"], "kind": job["kind"], "state": job["state"], "error": job["error"], "result": job["result"]}
+
+
+def _run_dna(settings_path: Path) -> dict:
+    from data_engine.dna_calibrator import calibrate
+
+    result = calibrate(settings_path)
+    return {"symbols": list(result.profile.calibrated_from_symbols)}
+
+
+def _run_optimizer(app: FastAPI) -> dict:
+    from optimizer.daily_trainer import run_trainer
+
+    result = run_trainer(
+        debug=True,
+        settings_path=app.state.settings_path,
+        db_path=app.state.db_path,
+        log_dir=app.state.log_dir,
+    )
+    return {"symbols": list(result.symbols), "watchlist_date": result.watchlist_date}
+
+
+def _run_learning(app: FastAPI, day: date) -> dict:
+    from learning_engine.calibrator import run_calibration
+    from learning_engine.post_mortem import write_postmortem
+
+    settings = load_settings(app.state.settings_path)
+    now = datetime.now(ZoneInfo(settings.trading_hours.timezone))
+    conn = connect(app.state.db_path)
+    try:
+        cache = _first_cache(app.state.cache_dirs)
+        result = run_calibration(
+            now=now,
+            conn=conn,
+            settings=settings,
+            cache_dir=cache,
+            settings_path=app.state.settings_path,
+            force=True,
+        )
+        comparisons = [] if result is None else list(result.get("comparisons") or [])
+        journal_id = write_postmortem(
+            day=day,
+            conn=conn,
+            settings=load_settings(app.state.settings_path),
+            comparisons=comparisons,
+            settings_path=app.state.settings_path,
+            api_key="",
+            log_dir=app.state.log_dir,
+        )
+    finally:
+        conn.close()
+    return {"journal_id": journal_id, "physics_updated": bool(result and result.get("physics_updated"))}
+
+
+def _apply_lesson(app: FastAPI, journal_id: int) -> dict:
+    from learning_engine.post_mortem import apply_bound_suggestions
+
+    conn = connect(app.state.db_path)
+    try:
+        row = conn.execute("SELECT * FROM learning_journal WHERE id = ?", (journal_id,)).fetchone()
+        if row is None:
+            raise KeyError(journal_id)
+        payload = json.loads(row["parameter_adjustments_json"] or "{}")
+        suggestions = list(payload.get("suggestions") or [])
+        settings = load_settings(app.state.settings_path)
+        updated = apply_bound_suggestions(settings, suggestions)
+        save_settings(updated, app.state.settings_path)
+        payload["approval"] = "applied"
+        conn.execute(
+            "UPDATE learning_journal SET applied_automatically = 1, parameter_adjustments_json = ? WHERE id = ?",
+            (json.dumps(payload, sort_keys=True), journal_id),
+        )
+    finally:
+        conn.close()
+    return {"ok": True, "journal_id": journal_id}
+
+
+def _flatten_positions(broker) -> int:
+    from alpaca.trading.enums import OrderSide, TimeInForce
+    from alpaca.trading.requests import MarketOrderRequest
+
+    closed = 0
+    for position in broker.list_positions():
+        qty = float(getattr(position, "qty", 0) or 0)
+        if qty == 0:
+            continue
+        request = MarketOrderRequest(
+            symbol=str(position.symbol),
+            qty=abs(qty),
+            side=OrderSide.SELL if qty > 0 else OrderSide.BUY,
+            time_in_force=TimeInForce.DAY,
+        )
+        broker.submit_order(request)
+        closed += 1
+    return closed
+
+
+def _daily_pnl(db_path: Path, day: date) -> tuple[float, float]:
+    if not db_path.exists():
+        return 0.0, 0.0
+    conn = connect(db_path)
+    try:
+        row = conn.execute(
+            """
+            SELECT COALESCE(SUM(pnl_usd), 0) AS pnl,
+                   COALESCE(SUM(entry_price * qty), 0) AS notional
+            FROM trades
+            WHERE date = ? AND mode IN ('paper', 'live') AND exit_time IS NOT NULL
+              AND entry_price IS NOT NULL AND qty IS NOT NULL
+            """,
+            (day.isoformat(),),
+        ).fetchone()
+    finally:
+        conn.close()
+    return float(row["pnl"] or 0.0), float(row["notional"] or 0.0)
+
+
+def _watchdog(log_dir: Path, halted: bool) -> str:
+    if halted:
+        return "halted"
+    errors = log_dir / "errors_and_alerts.log"
+    text = errors.read_text(encoding="utf-8", errors="replace") if errors.exists() else ""
+    if any("[WATCHDOG_STALL]" in line for line in text.splitlines()[-40:]):
+        return "stalled"
+    return "ok"
+
+
+def _watchlist(db_path: Path, day: str | None) -> list[dict]:
+    if not db_path.exists():
+        return []
+    conn = connect(db_path)
+    try:
+        chosen = day
+        if chosen is None:
+            row = conn.execute("SELECT date FROM daily_watchlist ORDER BY date DESC LIMIT 1").fetchone()
+            chosen = None if row is None else row["date"]
+        if chosen is None:
+            return []
+        rows = conn.execute(
+            """
+            SELECT date, symbol, similarity_score, backtest_score, ai_verdict, allocated_capital, selection_reason_json
+            FROM daily_watchlist
+            WHERE date = ?
+            ORDER BY similarity_score DESC
+            """,
+            (chosen,),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [dict(row) for row in rows]
+
+
+def _trades(db_path: Path, mode: str | None, day: str | None) -> list[dict]:
+    if not db_path.exists():
+        return []
+    conn = connect(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT trade_id, mode, date, symbol, side, entry_time, entry_price, exit_time, exit_price,
+                   qty, pnl_usd, pnl_pct, exit_reason, params_snapshot_json
+            FROM trades
+            WHERE (? IS NULL OR mode = ?) AND (? IS NULL OR date = ?)
+            ORDER BY COALESCE(entry_time, date) DESC
+            LIMIT 200
+            """,
+            (mode, mode, day, day),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [dict(row) for row in rows]
+
+
+def _journal(db_path: Path) -> list[dict]:
+    if not db_path.exists():
+        return []
+    conn = connect(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, date, mode, trades_analyzed, ai_postmortem_summary, parameter_adjustments_json, applied_automatically
+            FROM learning_journal
+            ORDER BY id DESC
+            LIMIT 50
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+    return [dict(row) for row in rows]
+
+
+def _chart_data(app: FastAPI, trade_id: str, timeframe: str | None) -> dict:
+    conn = connect(app.state.db_path)
+    try:
+        trade = conn.execute("SELECT * FROM trades WHERE trade_id = ?", (trade_id,)).fetchone()
+        events = []
+        if trade is not None:
+            events = conn.execute(
+                """
+                SELECT timestamp, event_type, price, stop_price
+                FROM trade_events
+                WHERE trade_id = ? AND stop_price IS NOT NULL
+                ORDER BY timestamp, id
+                """,
+                (trade_id,),
+            ).fetchall()
+    finally:
+        conn.close()
+    if trade is None:
+        raise HTTPException(status_code=404, detail="trade was not found")
+    snapshot = {}
+    try:
+        snapshot = json.loads(trade["params_snapshot_json"] or "{}")
+    except json.JSONDecodeError:
+        snapshot = {}
+    auto = str(snapshot.get("timeframe") or "1m")
+    if auto not in TIMEFRAME_MINUTES:
+        auto = "1m"
+    chosen = auto if timeframe in (None, "", "auto") else str(timeframe)
+    if chosen not in TIMEFRAME_MINUTES:
+        raise HTTPException(status_code=422, detail="unsupported timeframe")
+    symbol = str(trade["symbol"])
+    day = str(trade["date"])
+    bars_path = _find_parquet(app.state.cache_dirs, symbol, day, "bars")
+    quotes_path = _find_parquet(app.state.cache_dirs, symbol, day, "quotes_1s")
+    note = ""
+    candles: list[dict] = []
+    volume: list[dict] = []
+    bid: list[dict] = []
+    ask: list[dict] = []
+    if bars_path is None:
+        note = f"{symbol} has no cached bars, so the chart is empty."
+    else:
+        frame = _ohlcv(pd.read_parquet(bars_path), TIMEFRAME_MINUTES[chosen])
+        for stamp, row in frame.iterrows():
+            unix = _unix(stamp)
+            open_ = float(row["open"])
+            close = float(row["close"])
+            candles.append(
+                {
+                    "time": unix,
+                    "open": open_,
+                    "high": float(row["high"]),
+                    "low": float(row["low"]),
+                    "close": close,
+                }
+            )
+            volume.append(
+                {
+                    "time": unix,
+                    "value": float(row.get("volume") or 0.0),
+                    "color": "#26a69a" if close >= open_ else "#ef5350",
+                }
+            )
+    if quotes_path is None:
+        if not note:
+            note = f"{symbol} lacked quotes, so bid and ask were not drawn."
+    else:
+        quotes = pd.read_parquet(quotes_path)
+        quotes["timestamp"] = pd.to_datetime(quotes["timestamp"], utc=True).astype("datetime64[ns, UTC]")
+        quotes = quotes.sort_values("timestamp").drop_duplicates("timestamp", keep="last")
+        for row in quotes.to_dict("records"):
+            unix = _unix(row["timestamp"])
+            if row.get("bid") is not None:
+                bid.append({"time": unix, "value": float(row["bid"])})
+            if row.get("ask") is not None:
+                ask.append({"time": unix, "value": float(row["ask"])})
+    stops = _stepped_stops(events, [item["time"] for item in candles])
+    markers = []
+    if trade["entry_time"] is not None and trade["entry_price"] is not None and candles:
+        markers.append(
+            {
+                "time": _snap([item["time"] for item in candles], trade["entry_time"]),
+                "position": "belowBar",
+                "color": "#15803d",
+                "shape": "arrowUp",
+                "text": f"Entry {float(trade['entry_price']):.2f}",
+            }
+        )
+    if trade["exit_time"] is not None and trade["exit_price"] is not None and candles:
+        markers.append(
+            {
+                "time": _snap([item["time"] for item in candles], trade["exit_time"]),
+                "position": "aboveBar",
+                "color": "#b91c1c",
+                "shape": "arrowDown",
+                "text": f"Exit {float(trade['exit_price']):.2f}",
+            }
+        )
+    return {
+        "trade_id": trade_id,
+        "symbol": symbol,
+        "mode": trade["mode"],
+        "timeframe": chosen,
+        "auto_timeframe": auto,
+        "note": note,
+        "candles": candles,
+        "volume": volume,
+        "bid": bid,
+        "ask": ask,
+        "stops": stops,
+        "markers": markers,
+    }
+
+
+def _ohlcv(frame: pd.DataFrame, minutes: int) -> pd.DataFrame:
+    work = frame.copy()
+    work["timestamp"] = pd.to_datetime(work["timestamp"], utc=True).astype("datetime64[ns, UTC]")
+    work = work.dropna(subset=["timestamp", "open", "high", "low", "close"])
+    work = work.sort_values("timestamp").set_index("timestamp")
+    if minutes > 1:
+        work = (
+            work.resample(f"{minutes}min", label="left", closed="left")
+            .agg(open=("open", "first"), high=("high", "max"), low=("low", "min"), close=("close", "last"), volume=("volume", "sum"))
+            .dropna(subset=["open", "high", "low", "close"])
+        )
+    return work
+
+
+def _stepped_stops(events, candle_times: list[int]) -> list[dict]:
+    points = []
+    for event in events:
+        if event["stop_price"] is None:
+            continue
+        points.append((_unix(event["timestamp"]), float(event["stop_price"])))
+    points.sort(key=lambda item: item[0])
+    if not points:
+        return []
+    if not candle_times:
+        return [{"time": stamp, "value": price} for stamp, price in points]
+    out = []
+    index = 0
+    current = None
+    for stamp in candle_times:
+        while index < len(points) and points[index][0] <= stamp:
+            current = points[index][1]
+            index += 1
+        if current is not None:
+            out.append({"time": stamp, "value": current})
+    if not out:
+        out = [{"time": stamp, "value": price} for stamp, price in points]
+    return out
+
+
+def _snap(times: list[int], value) -> int:
+    target = _unix(value)
+    return min(times, key=lambda item: abs(item - target))
+
+
+def _unix(value) -> int:
+    stamp = pd.Timestamp(value)
+    if stamp.tzinfo is None:
+        stamp = stamp.tz_localize("UTC")
+    else:
+        stamp = stamp.tz_convert("UTC")
+    return int(stamp.timestamp())
+
+
+def _find_parquet(cache_dirs, symbol: str, day: str, kind: str) -> Path | None:
+    name = f"{day}_{kind}.parquet"
+    for root in cache_dirs:
+        path = Path(root) / symbol / name
+        if path.exists():
+            return path
+    return None
+
+
+def _default_caches() -> list[Path]:
+    from data_engine.downloader import DEFAULT_CACHE_DIR
+
+    return [DEFAULT_CACHE_DIR, Path("/tmp/phase2_screener_cache")]
+
+
+def _first_cache(cache_dirs) -> Path:
+    for root in cache_dirs:
+        path = Path(root)
+        if path.exists():
+            return path
+    return Path(cache_dirs[0]) if cache_dirs else ROOT / "data_cache"
+
+
+def _tail(path: Path, limit: int = 80) -> list[str]:
+    if not path.exists():
+        return []
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return [_safe_line(line) for line in lines[-limit:]]
+
+
+def _safe_line(line: str) -> str:
+    lowered = line.lower()
+    if any(token in lowered for token in SECRET_TOKENS):
+        return "[redacted]"
+    return line
+
+
+def _git_meta() -> dict:
+    branch = _git_output(["git", "rev-parse", "--abbrev-ref", "HEAD"])
+    tag = _git_output(["git", "describe", "--tags", "--exact-match", "HEAD"])
+    return {"branch": branch, "tag": tag}
+
+
+def _git_output(argv: list[str]) -> str:
+    try:
+        completed = subprocess.run(argv, cwd=ROOT, check=True, capture_output=True, text=True)
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return ""
+    return completed.stdout.strip()
+
+
+app = create_app()

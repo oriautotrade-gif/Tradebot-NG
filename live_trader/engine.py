@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time as time_module
 from datetime import datetime, time
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -26,6 +27,8 @@ PAPER_KEY = "ALPACA_PAPER_API_KEY"
 PAPER_SECRET = "ALPACA_PAPER_SECRET_KEY"
 LIVE_KEY = "ALPACA_LIVE_API_KEY"
 LIVE_SECRET = "ALPACA_LIVE_SECRET_KEY"
+LIQUIDATE_AT = time(15, 55)
+HALT_PATH = Path(__file__).resolve().parent.parent / "logs" / "halt"
 
 
 class LiveKeysMissing(RuntimeError):
@@ -64,11 +67,36 @@ class HeartbeatWatchdog:
 
 
 def in_market_hours(now: datetime, settings: Settings) -> bool:
-    zone = ZoneInfo(settings.trading_hours.timezone)
-    local = now.astimezone(zone)
+    local = _local(now, settings)
     start = _clock(settings.trading_hours.start)
     end = _clock(settings.trading_hours.end)
     return start <= local.time() < end
+
+
+def session_is_open(now: datetime, settings: Settings, clock=None) -> bool:
+    """Weekends and a closed Alpaca clock stay idle. The configured window still applies."""
+    local = _local(now, settings)
+    if local.weekday() >= 5:
+        return False
+    if clock is not None and not bool(getattr(clock, "is_open", False)):
+        return False
+    return in_market_hours(now, settings)
+
+
+def liquidation_due(now: datetime, settings: Settings) -> bool:
+    """15:55 ET through the close. Open positions are flattened so nothing is held overnight."""
+    local = _local(now, settings)
+    if local.weekday() >= 5:
+        return False
+    return LIQUIDATE_AT <= local.time() < _clock(settings.trading_hours.end)
+
+
+def halt_requested(path: Path | None = None) -> bool:
+    return Path(path or HALT_PATH).exists()
+
+
+def _local(now: datetime, settings: Settings) -> datetime:
+    return now.astimezone(ZoneInfo(settings.trading_hours.timezone))
 
 
 def connect_broker(
@@ -132,6 +160,8 @@ class LiveEngine:
         log_dir: Path | None = None,
         symbols: list[str] | None = None,
         watchdog: HeartbeatWatchdog | None = None,
+        clock_getter=None,
+        halt_path: Path | None = None,
     ) -> None:
         self.settings = settings
         self.risk = risk
@@ -144,7 +174,10 @@ class LiveEngine:
         self.log_dir = log_dir
         self.symbols = symbols if symbols is not None else [trader.symbol for trader in traders]
         self.watchdog = watchdog or HeartbeatWatchdog()
+        self.clock_getter = clock_getter
+        self.halt_path = halt_path
         self.reconnect_count = 0
+        self._liquidated_on = None
 
     def subscribe(self) -> None:
         if not self.symbols:
@@ -156,6 +189,8 @@ class LiveEngine:
     def on_quote(self, quote) -> None:
         symbol = str(getattr(quote, "symbol", "")).upper()
         now = getattr(quote, "timestamp", None)
+        if now is not None and not self._session_open(now):
+            return
         if now is not None:
             self.watchdog.note_tick(now)
         trader = self.by_symbol.get(symbol)
@@ -180,7 +215,12 @@ class LiveEngine:
         self.watchdog.note_tick(now)
 
     def poll(self, now: datetime) -> None:
-        market = in_market_hours(now, self.settings)
+        market = self._session_open(now)
+        if halt_requested(self.halt_path):
+            self.flatten_open(now, "emergency_stop")
+        elif market and liquidation_due(now, self.settings) and self._liquidated_on != _local(now, self.settings).date():
+            self._liquidated_on = _local(now, self.settings).date()
+            self.flatten_open(now, "session_flat_1555")
         if self.watchdog.pulse_due(now, market):
             emit_log("live_trader", "INFO", "health pulse", log_dir=self.log_dir)
             self.watchdog.mark_pulse(now)
@@ -194,6 +234,26 @@ class LiveEngine:
             )
             self.reconnect()
             self.watchdog.note_tick(now)
+
+    def flatten_open(self, now: datetime, reason: str) -> int:
+        """Market-close every open position and halt new entries. No limit orders."""
+        self.risk.entries_halted = True
+        self.risk.trading_halted = True
+        closed = 0
+        for trader in self.traders:
+            if trader.flatten(trader.bid, trader.ask, now, reason):
+                closed += 1
+            trader.halt()
+        return closed
+
+    def _session_open(self, now: datetime) -> bool:
+        clock = None
+        if self.clock_getter is not None:
+            try:
+                clock = self.clock_getter()
+            except Exception:
+                return False
+        return session_is_open(now, self.settings, clock)
 
     def reconnect(self) -> None:
         for stream in (self.data_stream, self.trade_stream):
@@ -244,3 +304,64 @@ def build_traders(rows: list[dict], settings: Settings, risk: RiskManager, clien
 def _clock(value: str) -> time:
     hour, minute = value.split(":")
     return time(int(hour), int(minute))
+
+
+def _equity(client) -> float:
+    account = client.get_account()
+    value = float(getattr(account, "equity", 0.0) or 0.0)
+    if value <= 0:
+        raise RuntimeError("account equity is empty")
+    return value
+
+
+def serve() -> None:
+    """Paper loop. Idle unless Alpaca's clock and the New York session both say open."""
+    from dotenv import dotenv_values
+
+    from config.config_manager import load_settings
+    from db.database import DEFAULT_DB_PATH, connect
+
+    settings = load_settings()
+    env_path = Path(__file__).resolve().parent.parent / ".env"
+    environ = {key: value or "" for key, value in dotenv_values(env_path).items()}
+    try:
+        client, data_stream, trade_stream = connect_broker(settings, environ)
+    except Exception as exc:
+        emit_log("live_trader", "ERROR", "engine start failed", context={"error": type(exc).__name__})
+        raise
+    try:
+        equity = _equity(client)
+    except Exception:
+        equity = 100_000.0
+    risk = RiskManager(settings, equity)
+    conn = connect(DEFAULT_DB_PATH)
+    try:
+        rows = load_watchlist(conn, datetime.now(ZoneInfo(settings.trading_hours.timezone)).date(), settings)
+    finally:
+        conn.close()
+    traders = build_traders(rows, settings, risk, client, DEFAULT_DB_PATH, None)
+    engine = LiveEngine(
+        settings,
+        risk,
+        traders,
+        data_stream,
+        trade_stream,
+        data_factory=lambda: connect_broker(settings, environ)[1],
+        trade_factory=lambda: connect_broker(settings, environ)[2],
+        symbols=[row["symbol"] for row in rows],
+        clock_getter=client.get_clock,
+    )
+    launched = False
+    while True:
+        now = datetime.now(ZoneInfo(settings.trading_hours.timezone))
+        engine.poll(now)
+        if not launched and engine._session_open(now) and not halt_requested():
+            engine.subscribe()
+            engine._launch(engine.data_stream)
+            engine._launch(engine.trade_stream)
+            launched = True
+        time_module.sleep(5)
+
+
+if __name__ == "__main__":
+    serve()

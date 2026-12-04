@@ -1,0 +1,10 @@
+[Unit]
+Description=Deal Machine learning pass and end-of-day report
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/trading_bot_v2
+EnvironmentFile=-/root/trading_bot_v2/.env
+ExecStart=/root/trading_bot_v2/.venv/bin/python -m learning_engine.session
+TimeoutStartSec=30min

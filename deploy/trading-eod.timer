@@ -1,0 +1,10 @@
+[Unit]
+Description=Learning at 16:05 ET and the report at 16:10 ET
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 16:05:00 America/New_York
+Persistent=false
+Unit=trading-eod.service
+
+[Install]
+WantedBy=timers.target

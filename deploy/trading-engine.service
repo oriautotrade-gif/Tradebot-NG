@@ -1,0 +1,14 @@
+[Unit]
+Description=Deal Machine paper trading engine
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/trading_bot_v2
+EnvironmentFile=-/root/trading_bot_v2/.env
+ExecStart=/root/trading_bot_v2/.venv/bin/python -m live_trader.engine
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

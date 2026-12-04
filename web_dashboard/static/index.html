@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Deal Machine</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen">
+  <header class="border-b border-slate-800 px-4 py-3 flex flex-wrap items-center gap-3">
+    <div id="banner" class="px-3 py-1 rounded font-semibold tracking-wide">PAPER</div>
+    <div class="flex-1 min-w-48">
+      <div class="text-xs text-slate-400">Daily PnL</div>
+      <div id="pnl" class="text-lg font-semibold">$0.00</div>
+      <div class="h-1.5 bg-slate-800 rounded mt-1"><div id="pnl-bar" class="h-1.5 rounded bg-slate-500" style="width:0%"></div></div>
+    </div>
+    <div id="watchdog" class="px-2 py-1 rounded bg-slate-800 text-sm">watchdog</div>
+    <button id="stop" class="bg-red-700 hover:bg-red-600 px-3 py-2 rounded font-semibold">Emergency Stop</button>
+  </header>
+  <nav class="flex flex-wrap gap-2 px-4 py-3 border-b border-slate-800">
+    <button class="tab bg-slate-800 px-3 py-1 rounded" data-tab="monitor">Live monitor</button>
+    <button class="tab px-3 py-1 rounded" data-tab="chart">Chart inspector</button>
+    <button class="tab px-3 py-1 rounded" data-tab="dna">DNA + risk</button>
+    <button class="tab px-3 py-1 rounded" data-tab="learning">Learning</button>
+    <button class="tab px-3 py-1 rounded" data-tab="logs">Logs</button>
+  </nav>
+  <main class="p-4">
+    <section id="monitor" class="grid md:grid-cols-2 gap-3">
+      <article class="bg-slate-900 rounded p-3"><h2 class="font-semibold mb-2">Watchlist</h2><div id="card-watchlist" class="text-sm text-slate-300">Loading</div></article>
+      <article class="bg-slate-900 rounded p-3"><h2 class="font-semibold mb-2">Trades</h2><div id="card-trades" class="text-sm text-slate-300">Loading</div></article>
+      <article class="bg-slate-900 rounded p-3"><h2 class="font-semibold mb-2">Daily PnL</h2><div id="card-pnl" class="text-sm text-slate-300">Loading</div></article>
+      <article class="bg-slate-900 rounded p-3"><h2 class="font-semibold mb-2">Risk</h2><div id="card-risk" class="text-sm text-slate-300">Loading</div></article>
+    </section>
+    <section id="chart" class="hidden">
+      <div class="flex flex-wrap gap-2 mb-3">
+        <select id="mode" class="bg-slate-900 border border-slate-700 rounded px-2 py-1">
+          <option value="paper">paper</option>
+          <option value="live">live</option>
+          <option value="backtest">backtest</option>
+        </select>
+        <select id="trade" class="bg-slate-900 border border-slate-700 rounded px-2 py-1"></select>
+        <div id="frames" class="flex gap-1"></div>
+      </div>
+      <p id="chart-note" class="text-sm text-amber-300 mb-2"></p>
+      <div id="tv" class="h-[480px] bg-slate-900 rounded"></div>
+    </section>
+    <section id="dna" class="hidden">
+      <form id="settings-form" class="space-y-4 max-w-3xl"></form>
+      <div class="mt-4 flex gap-2">
+        <button id="save" type="button" class="bg-sky-700 px-3 py-2 rounded">Save settings</button>
+        <button id="calibrate" type="button" class="bg-slate-700 px-3 py-2 rounded">Calibrate DNA</button>
+        <button id="optimize" type="button" class="bg-slate-700 px-3 py-2 rounded">Run optimizer</button>
+      </div>
+      <p id="job" class="text-sm text-slate-300 mt-2"></p>
+    </section>
+    <section id="learning" class="hidden">
+      <div class="flex gap-2 mb-3">
+        <input id="learn-date" type="date" class="bg-slate-900 border border-slate-700 rounded px-2 py-1">
+        <button id="learn" class="bg-sky-700 px-3 py-2 rounded">Run learning</button>
+      </div>
+      <div id="journal" class="space-y-3"></div>
+    </section>
+    <section id="logs" class="hidden">
+      <p id="git" class="mb-2 text-sm"></p>
+      <pre id="log-tail" class="bg-slate-900 rounded p-3 text-xs overflow-auto max-h-[70vh]"></pre>
+    </section>
+  </main>
+  <script>
+    const tabs = document.querySelectorAll(".tab");
+    const sections = ["monitor", "chart", "dna", "learning", "logs"];
+    tabs.forEach((button) => button.addEventListener("click", () => show(button.dataset.tab)));
+    function show(name) {
+      sections.forEach((id) => document.getElementById(id).classList.toggle("hidden", id !== name));
+      tabs.forEach((button) => button.classList.toggle("bg-slate-800", button.dataset.tab === name));
+      if (name === "chart") loadTrades();
+      if (name === "dna") loadSettings();
+      if (name === "learning") loadJournal();
+      if (name === "logs") loadLogs();
+    }
+    async function get(url) {
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(await response.text());
+      return response.json();
+    }
+    function money(value) {
+      const number = Number(value || 0);
+      return (number < 0 ? "-$" : "$") + Math.abs(number).toFixed(2);
+    }
+    async function refreshHeader() {
+      const status = await get("/api/status");
+      const banner = document.getElementById("banner");
+      const live = status.trading_environment === "live";
+      banner.textContent = live ? "LIVE" : "PAPER";
+      banner.className = live ? "px-3 py-1 rounded font-semibold bg-red-700" : "px-3 py-1 rounded font-semibold bg-amber-500 text-slate-950";
+      const pct = status.daily_pnl_pct == null ? "" : ` (${Number(status.daily_pnl_pct).toFixed(2)}%)`;
+      document.getElementById("pnl").textContent = money(status.daily_pnl_usd) + pct;
+      const width = Math.min(100, Math.abs(Number(status.daily_pnl_pct || 0)) / Math.max(status.daily_profit_target_pct, 0.1) * 100);
+      const bar = document.getElementById("pnl-bar");
+      bar.style.width = width + "%";
+      bar.className = "h-1.5 rounded " + (Number(status.daily_pnl_usd) >= 0 ? "bg-emerald-500" : "bg-red-500");
+      const badge = document.getElementById("watchdog");
+      badge.textContent = "watchdog " + status.watchdog;
+      badge.className = "px-2 py-1 rounded text-sm " + (status.watchdog === "ok" ? "bg-emerald-800" : "bg-red-800");
+      document.getElementById("card-pnl").textContent = money(status.daily_pnl_usd) + pct;
+      document.getElementById("card-risk").textContent = [
+        "environment " + status.trading_environment,
+        "schedule " + (status.schedule_open ? "open" : "idle"),
+        "halted " + status.halted,
+        "loss cap " + status.max_daily_loss_pct + "%",
+        "trades " + status.max_trades_per_day,
+        "concurrent " + status.max_concurrent_positions
+      ].join(" · ");
+      const list = await get("/api/watchlist");
+      document.getElementById("card-watchlist").textContent = list.rows.length ? list.rows.map((row) => row.symbol + " " + Number(row.similarity_score || 0).toFixed(1)).join(", ") : "No watchlist";
+      const trades = await get("/api/trades");
+      document.getElementById("card-trades").textContent = trades.rows.slice(0, 6).map((row) => `${row.mode} ${row.symbol} ${row.side} ${money(row.pnl_usd)}`).join("\n") || "No trades";
+    }
+    document.getElementById("stop").addEventListener("click", async () => {
+      if (!confirm("Flatten open positions and halt new entries?")) return;
+      const response = await fetch("/api/emergency-stop", {method: "POST"});
+      const body = await response.json();
+      alert(body.halted ? "Halted. Closed " + body.closed + "." : "Stop failed");
+      refreshHeader();
+    });
+    let chart, candleSeries, volumeSeries, bidSeries, askSeries, stopSeries;
+    function ensureChart() {
+      if (chart) return;
+      chart = LightweightCharts.createChart(document.getElementById("tv"), {
+        layout: {background: {color: "#0f172a"}, textColor: "#e2e8f0"},
+        grid: {vertLines: {color: "#1e293b"}, horzLines: {color: "#1e293b"}},
+        rightPriceScale: {borderColor: "#334155"},
+        timeScale: {borderColor: "#334155", timeVisible: true}
+      });
+      candleSeries = chart.addCandlestickSeries();
+      volumeSeries = chart.addHistogramSeries({priceFormat: {type: "volume"}, priceScaleId: "vol"});
+      chart.priceScale("vol").applyOptions({scaleMargins: {top: 0.8, bottom: 0}});
+      bidSeries = chart.addLineSeries({color: "#60a5fa", lineWidth: 1, title: "bid"});
+      askSeries = chart.addLineSeries({color: "#c084fc", lineWidth: 1, title: "ask"});
+      stopSeries = chart.addLineSeries({color: "#f59e0b", lineWidth: 2, title: "stop", lineType: 1});
+    }
+    const frames = ["auto", "1m", "3m", "5m", "10m"];
+    let frame = "auto";
+    const frameBox = document.getElementById("frames");
+    frames.forEach((name) => {
+      const button = document.createElement("button");
+      button.textContent = name;
+      button.className = "px-2 py-1 rounded bg-slate-800";
+      button.addEventListener("click", () => { frame = name; draw(); });
+      frameBox.appendChild(button);
+    });
+    async function loadTrades() {
+      const mode = document.getElementById("mode").value;
+      const payload = await get("/api/trades?mode=" + mode);
+      const select = document.getElementById("trade");
+      select.innerHTML = "";
+      payload.rows.forEach((row) => {
+        const option = document.createElement("option");
+        option.value = row.trade_id;
+        option.textContent = row.date + " " + row.symbol + " " + row.trade_id;
+        select.appendChild(option);
+      });
+      if (payload.rows.length) draw();
+    }
+    document.getElementById("mode").addEventListener("change", loadTrades);
+    document.getElementById("trade").addEventListener("change", draw);
+    async function draw() {
+      const tradeId = document.getElementById("trade").value;
+      if (!tradeId) return;
+      ensureChart();
+      const data = await get("/api/chart-data?trade_id=" + encodeURIComponent(tradeId) + "&timeframe=" + frame);
+      document.getElementById("chart-note").textContent = data.note || (data.symbol + " " + data.timeframe + " (auto " + data.auto_timeframe + ")");
+      candleSeries.setData(data.candles);
+      volumeSeries.setData(data.volume);
+      bidSeries.setData(data.bid);
+      askSeries.setData(data.ask);
+      stopSeries.setData(data.stops);
+      candleSeries.setMarkers(data.markers);
+      chart.timeScale().fitContent();
+    }
+    let settingsPayload = null;
+    async function loadSettings() {
+      settingsPayload = await get("/api/settings");
+      const form = document.getElementById("settings-form");
+      form.innerHTML = "";
+      Object.keys(settingsPayload).forEach((key) => form.appendChild(field(key, settingsPayload[key])));
+    }
+    function field(key, value) {
+      const wrap = document.createElement("fieldset");
+      wrap.className = "border border-slate-800 rounded p-3";
+      const legend = document.createElement("legend");
+      legend.textContent = key;
+      legend.className = "px-1 text-sm text-slate-400";
+      wrap.appendChild(legend);
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        Object.keys(value).forEach((child) => wrap.appendChild(control(key + "." + child, value[child])));
+      } else {
+        wrap.appendChild(control(key, value));
+      }
+      return wrap;
+    }
+    function control(path, value) {
+      const label = document.createElement("label");
+      label.className = "block text-sm mb-2";
+      label.textContent = path;
+      const input = document.createElement("input");
+      input.dataset.path = path;
+      input.className = "mt-1 w-full bg-slate-950 border border-slate-700 rounded px-2 py-1";
+      if (typeof value === "boolean") {
+        input.type = "checkbox";
+        input.checked = value;
+        input.className = "ml-2";
+      } else if (Array.isArray(value)) {
+        input.value = value.join(", ");
+      } else if (value && typeof value === "object") {
+        input.value = JSON.stringify(value);
+      } else {
+        input.value = value == null ? "" : value;
+      }
+      label.appendChild(input);
+      return label;
+    }
+    function collect(source) {
+      const next = JSON.parse(JSON.stringify(source));
+      document.querySelectorAll("#settings-form input").forEach((input) => {
+        const parts = input.dataset.path.split(".");
+        let cursor = next;
+        for (let i = 0; i < parts.length - 1; i += 1) cursor = cursor[parts[i]];
+        const leaf = parts[parts.length - 1];
+        const original = cursor[leaf];
+        if (typeof original === "boolean") cursor[leaf] = input.checked;
+        else if (Array.isArray(original)) cursor[leaf] = input.value.split(",").map((item) => item.trim()).filter(Boolean);
+        else if (typeof original === "number") cursor[leaf] = Number(input.value);
+        else if (original && typeof original === "object") cursor[leaf] = JSON.parse(input.value || "{}");
+        else if (original == null && input.value === "") cursor[leaf] = null;
+        else cursor[leaf] = input.value;
+      });
+      return next;
+    }
+    document.getElementById("save").addEventListener("click", async () => {
+      const next = collect(settingsPayload);
+      if (next.trading_environment === "live") {
+        if (!confirm("Switch the engine to LIVE?")) return;
+        if (!confirm("Confirm again: LIVE uses the live account.")) return;
+      }
+      const response = await fetch("/api/settings", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(next)});
+      const body = await response.json();
+      document.getElementById("job").textContent = response.ok ? "Saved " + body.trading_environment : (body.detail || "Save refused");
+      if (response.ok) refreshHeader();
+    });
+    async function track(url) {
+      const response = await fetch(url, {method: "POST"});
+      const body = await response.json();
+      if (!body.job_id) {
+        document.getElementById("job").textContent = body.detail || "Job refused";
+        return;
+      }
+      for (let i = 0; i < 60; i += 1) {
+        const job = await get("/api/jobs/" + body.job_id);
+        document.getElementById("job").textContent = job.kind + " " + job.state + (job.error ? " " + job.error : "");
+        if (job.state !== "running") return;
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+      }
+    }
+    document.getElementById("calibrate").addEventListener("click", () => track("/api/dna/calibrate"));
+    document.getElementById("optimize").addEventListener("click", () => track("/api/optimizer"));
+    async function loadJournal() {
+      const payload = await get("/api/journal");
+      const box = document.getElementById("journal");
+      box.innerHTML = "";
+      payload.rows.forEach((row) => {
+        const card = document.createElement("article");
+        card.className = "bg-slate-900 rounded p-3";
+        const title = document.createElement("div");
+        title.className = "font-semibold";
+        title.textContent = row.date + " " + row.mode + (row.applied_automatically ? " applied" : " pending");
+        const text = document.createElement("p");
+        text.className = "text-sm text-slate-300 mt-1";
+        text.textContent = row.ai_postmortem_summary || "";
+        card.appendChild(title);
+        card.appendChild(text);
+        if (!row.applied_automatically) {
+          const button = document.createElement("button");
+          button.className = "mt-2 bg-sky-700 px-2 py-1 rounded text-sm";
+          button.textContent = "Apply lesson";
+          button.addEventListener("click", async () => {
+            const response = await fetch("/api/apply-lesson", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({journal_id: row.id})});
+            const body = await response.json();
+            button.textContent = response.ok ? "Applied" : (body.detail || "Failed");
+          });
+          card.appendChild(button);
+        }
+        box.appendChild(card);
+      });
+    }
+    document.getElementById("learn").addEventListener("click", async () => {
+      const day = document.getElementById("learn-date").value;
+      if (!day) return;
+      const response = await fetch("/api/learning/" + day, {method: "POST"});
+      const body = await response.json();
+      document.getElementById("job").textContent = response.ok ? "journal " + body.journal_id : (body.detail || "Learning failed");
+      loadJournal();
+    });
+    async function loadLogs() {
+      const payload = await get("/api/logs");
+      document.getElementById("git").textContent = "branch " + (payload.git.branch || "unknown") + "  tag " + (payload.git.tag || "none");
+      const chunks = [];
+      Object.keys(payload.logs).forEach((name) => {
+        chunks.push("## " + name);
+        chunks.push((payload.logs[name] || []).join("\n") || "(empty)");
+      });
+      document.getElementById("log-tail").textContent = chunks.join("\n");
+    }
+    show("monitor");
+    refreshHeader();
+    setInterval(refreshHeader, 5000);
+  </script>
+</body>
+</html>
