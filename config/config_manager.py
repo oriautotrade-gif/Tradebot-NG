@@ -179,6 +179,7 @@ class Settings(BaseModel):
     target_dna_profile: TargetDnaProfile = Field(default_factory=TargetDnaProfile)
     optimizer_bounds: OptimizerBounds = Field(default_factory=OptimizerBounds)
     simulator_physics: SimulatorPhysics = Field(default_factory=SimulatorPhysics)
+    simulation_days_per_stock: int = Field(default=10, ge=1)
     learning_settings: LearningSettings = Field(default_factory=LearningSettings)
 
     @field_validator("llm_provider", "llm_model")

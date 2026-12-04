@@ -58,6 +58,7 @@ simulator_physics:
   measured_slippage_pct: 0.02
   stop_slippage_multiplier: 1.2
   auto_calibrate_physics: true
+simulation_days_per_stock: 10
 learning_settings:
   auto_tighten_bounds: false
   blacklist_poor_fill_symbols: true

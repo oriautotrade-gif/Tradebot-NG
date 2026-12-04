@@ -42,6 +42,13 @@ class TrainResult:
     watchlist_date: str
 
 
+def simulation_day_count(settings: Settings, debug: bool) -> int:
+    """Sessions replayed per stock. A debug run stays on the latest day."""
+    if debug:
+        return 1
+    return max(1, int(settings.simulation_days_per_stock))
+
+
 def run_trainer(
     *,
     debug: bool = False,
@@ -60,10 +67,7 @@ def run_trainer(
     if not catalog:
         raise RuntimeError("no cached bars and quotes")
     days = sorted({day for days_for_symbol in catalog.values() for day in days_for_symbol})
-    if debug:
-        days = days[-1:]
-    else:
-        days = days[-10:]
+    days = days[-simulation_day_count(settings, debug):]
     stats_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
     stats = _execution_stats(stats_path) if stats_path.exists() else {}
     screened = _screen_cached(cache, catalog, days[-1], settings, stats)

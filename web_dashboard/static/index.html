@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Deal Machine</title>
   <script src="https://cdn.tailwindcss.com"></script>
-  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>
 </head>
 <body class="bg-slate-950 text-slate-100 min-h-screen">
   <section id="login-screen" class="min-h-screen flex items-center justify-center p-4">
@@ -32,6 +32,7 @@
     <button class="tab bg-slate-800 px-3 py-1 rounded" data-tab="monitor" title="Today's watchlist, trades, profit, and risk limits.">Live monitor</button>
     <button class="tab px-3 py-1 rounded" data-tab="chart" title="Candles, bid, ask, entry, exit, and the stepped stop for one trade. Prices are US dollars.">Chart inspector</button>
     <button class="tab px-3 py-1 rounded" data-tab="dna" title="Target DNA, risk limits, and the paper or live switch.">DNA + risk</button>
+    <button class="tab px-3 py-1 rounded" data-tab="strategy" title="How many cached sessions the simulator replays for each stock.">Strategy</button>
     <button class="tab px-3 py-1 rounded" data-tab="learning" title="Post-close lessons, and the button that writes one into settings.">Learning</button>
     <button class="tab px-3 py-1 rounded" data-tab="logs" title="Recent log lines, plus the git branch and tag this process is running.">Logs</button>
   </nav>
@@ -50,10 +51,10 @@
           <option value="backtest" title="Fills from the historical simulator.">backtest</option>
         </select>
         <select id="trade" class="bg-slate-900 border border-slate-700 rounded px-2 py-1" title="Trade to draw. Entry, exit, bid, ask, and the stepped stop come from the saved fill."></select>
-        <div id="frames" class="flex gap-1" title="Bar size for the candles. Auto uses the size saved with the trade. Prices are US dollars."></div>
+        <div id="frames" class="flex gap-1" title="Candle width in minutes. Prices are US dollars. Bid and ask are sampled onto those candles, not drawn once per second."></div>
       </div>
       <p id="chart-note" class="text-sm text-amber-300 mb-2" title="Why the chart is empty, or which symbol and bar size are drawn."></p>
-      <div id="tv" class="h-[480px] bg-slate-900 rounded" title="Candles and volume in US dollars, bid, ask, entry, exit, and the stepped stop."></div>
+      <div id="tv" class="h-[480px] bg-slate-900 rounded" title="Five-minute candles by default, or the width you pick. Bid, ask, entry, exit, and the stepped stop share that scale. Hover shows open, high, low, close, bid, and ask in US dollars."></div>
     </section>
     <section id="dna" class="hidden">
       <form id="settings-form" class="space-y-4 max-w-3xl" title="Every settings group. Hover a field for its unit."></form>
@@ -63,6 +64,12 @@
         <button id="optimize" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Search cached bars in the background and refresh the watchlist. It does not place an order.">Run optimizer</button>
       </div>
       <p id="job" class="text-sm text-slate-300 mt-2" title="Whether the last save, DNA job, or optimizer job is running, done, or failed."></p>
+    </section>
+    <section id="strategy" class="hidden max-w-xl">
+      <label class="block text-sm mb-2" for="sim-days" title="How many cached sessions the premarket simulator replays for each stock. A count of trading days. The default is 10, which is what the trainer uses today.">Simulation days per stock</label>
+      <input id="sim-days" type="number" min="1" step="1" class="mb-3 w-32 bg-slate-950 border border-slate-700 rounded px-2 py-1" title="Trading days replayed per stock. Saved as simulation_days_per_stock. The default is 10.">
+      <button id="save-days" type="button" class="bg-sky-700 px-3 py-2 rounded" title="Save simulation_days_per_stock. Does not switch paper or live and does not place an order.">Save</button>
+      <p id="strategy-note" class="text-sm text-slate-300 mt-2" title="Whether the simulation-day count was saved."></p>
     </section>
     <section id="learning" class="hidden">
       <div class="flex gap-2 mb-3">
@@ -79,13 +86,17 @@
   </div>
   <script>
     const tabs = document.querySelectorAll(".tab");
-    const sections = ["monitor", "chart", "dna", "learning", "logs"];
+    const sections = ["monitor", "chart", "dna", "strategy", "learning", "logs"];
     tabs.forEach((button) => button.addEventListener("click", () => show(button.dataset.tab)));
     function show(name) {
       sections.forEach((id) => document.getElementById(id).classList.toggle("hidden", id !== name));
       tabs.forEach((button) => button.classList.toggle("bg-slate-800", button.dataset.tab === name));
-      if (name === "chart") loadTrades();
+      if (name === "chart") {
+        loadTrades();
+        if (priceChart) priceChart.resize();
+      }
       if (name === "dna") loadSettings();
+      if (name === "strategy") loadStrategy();
       if (name === "learning") loadJournal();
       if (name === "logs") loadLogs();
     }
@@ -198,40 +209,135 @@
       alert(body.halted ? "Halted. Closed " + body.closed + "." : "Stop failed");
       refreshHeader();
     });
-    let chart, candleSeries, volumeSeries, bidSeries, askSeries, stopSeries;
-    function ensureChart() {
-      if (chart) return;
-      chart = LightweightCharts.createChart(document.getElementById("tv"), {
-        layout: {background: {color: "#0f172a"}, textColor: "#e2e8f0"},
-        grid: {vertLines: {color: "#1e293b"}, horzLines: {color: "#1e293b"}},
-        rightPriceScale: {borderColor: "#334155"},
-        timeScale: {borderColor: "#334155", timeVisible: true}
-      });
-      candleSeries = chart.addCandlestickSeries();
-      volumeSeries = chart.addHistogramSeries({priceFormat: {type: "volume"}, priceScaleId: "vol"});
-      chart.priceScale("vol").applyOptions({scaleMargins: {top: 0.8, bottom: 0}});
-      bidSeries = chart.addLineSeries({color: "#60a5fa", lineWidth: 1, title: "bid"});
-      askSeries = chart.addLineSeries({color: "#c084fc", lineWidth: 1, title: "ask"});
-      stopSeries = chart.addLineSeries({color: "#f59e0b", lineWidth: 2, title: "stop", lineType: 1});
-    }
-    const frames = ["auto", "1m", "3m", "5m", "10m"];
-    let frame = "auto";
+    let priceChart = null;
+    let frameChosen = false;
+    const frames = ["1m", "3m", "4m", "5m", "10m"];
+    const frameMinutes = { "1m": 1, "3m": 3, "4m": 4, "5m": 5, "10m": 10, rolling_5m: 5 };
+    let frame = "5m";
     const frameBox = document.getElementById("frames");
     const frameHints = {
-      auto: "Use the bar size saved with this trade. Prices are US dollars.",
-      "1m": "One-minute candles. Prices are US dollars.",
+      "1m": "One-minute candles. Prices are US dollars. Bid and ask use the same minutes, not one point per second.",
       "3m": "Three-minute candles. Prices are US dollars.",
-      "5m": "Five-minute candles. Prices are US dollars.",
+      "4m": "Four-minute candles. Prices are US dollars.",
+      "5m": "Five-minute candles. Prices are US dollars. This is the width when the trade was saved as 5m.",
       "10m": "Ten-minute candles. Prices are US dollars."
     };
+    function paintFrames() {
+      frameBox.querySelectorAll("button").forEach((button) => {
+        button.className = "px-2 py-1 rounded " + (button.dataset.frame === frame ? "bg-sky-700" : "bg-slate-800");
+      });
+    }
+    function toggleFor(auto) {
+      if (auto === "5m" || auto === "rolling_5m") return "5m";
+      return frames.includes(auto) ? auto : "5m";
+    }
     frames.forEach((name) => {
       const button = document.createElement("button");
       button.textContent = name;
+      button.dataset.frame = name;
       button.title = frameHints[name];
-      button.className = "px-2 py-1 rounded bg-slate-800";
-      button.addEventListener("click", () => { frame = name; draw(); });
+      button.addEventListener("click", () => {
+        frame = name;
+        frameChosen = true;
+        paintFrames();
+        draw();
+      });
       frameBox.appendChild(button);
     });
+    paintFrames();
+    function clockLabel(unix) {
+      return new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/New_York",
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23"
+      }).format(new Date(unix * 1000));
+    }
+    function alignToCandles(points, candles, minutes) {
+      const sorted = (points || []).slice().sort((a, b) => a.time - b.time);
+      const width = minutes * 60;
+      let index = 0;
+      let carry = null;
+      return candles.map((candle) => {
+        const end = candle.time + width;
+        while (index < sorted.length && sorted[index].time < end) {
+          carry = sorted[index].value;
+          index += 1;
+        }
+        return carry;
+      });
+    }
+    function moneyTip(value) {
+      if (value == null || Number.isNaN(Number(value))) return "—";
+      return Number(value).toFixed(2);
+    }
+    function renderChart(data) {
+      const host = document.getElementById("tv");
+      if (!priceChart) priceChart = echarts.init(host);
+      const candles = data.candles || [];
+      const minutes = frameMinutes[data.timeframe] || frameMinutes[frame] || 5;
+      const labels = candles.map((candle) => clockLabel(candle.time));
+      const bid = alignToCandles(data.bid, candles, minutes);
+      const ask = alignToCandles(data.ask, candles, minutes);
+      const stopByTime = {};
+      (data.stops || []).forEach((point) => { stopByTime[point.time] = point.value; });
+      const stop = candles.map((candle) => (candle.time in stopByTime ? stopByTime[candle.time] : null));
+      const marks = (data.markers || []).map((marker) => {
+        let nearest = 0;
+        candles.forEach((candle, index) => {
+          if (Math.abs(candle.time - marker.time) < Math.abs(candles[nearest].time - marker.time)) nearest = index;
+        });
+        const price = Number(String(marker.text || "").replace(/[^0-9.\-]/g, ""));
+        return {
+          name: marker.text,
+          coord: [labels[nearest], Number.isFinite(price) ? price : candles[nearest].close],
+          itemStyle: { color: marker.color || "#e2e8f0" },
+          label: { formatter: marker.text }
+        };
+      });
+      priceChart.setOption({
+        backgroundColor: "#0f172a",
+        animation: false,
+        legend: { textStyle: { color: "#e2e8f0" }, data: ["Price", "Bid", "Ask", "Stop"] },
+        tooltip: {
+          trigger: "axis",
+          axisPointer: { type: "cross" },
+          formatter: (params) => {
+            const row = Array.isArray(params) ? params : [params];
+            const index = row.length ? row[0].dataIndex : 0;
+            const candle = candles[index] || {};
+            return [
+              labels[index] || "",
+              "Open " + moneyTip(candle.open),
+              "High " + moneyTip(candle.high),
+              "Low " + moneyTip(candle.low),
+              "Close " + moneyTip(candle.close),
+              "Bid " + moneyTip(bid[index]),
+              "Ask " + moneyTip(ask[index])
+            ].join("<br>");
+          }
+        },
+        grid: { left: 56, right: 24, top: 36, bottom: 40 },
+        xAxis: { type: "category", data: labels, axisLabel: { color: "#94a3b8" } },
+        yAxis: { scale: true, axisLabel: { color: "#94a3b8" } },
+        series: [
+          {
+            name: "Price",
+            type: "candlestick",
+            barWidth: "70%",
+            data: candles.map((candle) => [candle.open, candle.close, candle.low, candle.high]),
+            itemStyle: { color: "#26a69a", color0: "#ef5350", borderColor: "#26a69a", borderColor0: "#ef5350" },
+            markPoint: { symbolSize: 42, data: marks }
+          },
+          { name: "Bid", type: "line", showSymbol: false, data: bid, lineStyle: { color: "#60a5fa", width: 1 } },
+          { name: "Ask", type: "line", showSymbol: false, data: ask, lineStyle: { color: "#c084fc", width: 1 } },
+          { name: "Stop", type: "line", step: "end", showSymbol: false, data: stop, lineStyle: { color: "#f59e0b", width: 2 } }
+        ]
+      }, true);
+      priceChart.resize();
+    }
     async function loadTrades() {
       const mode = document.getElementById("mode").value;
       const payload = await get("/api/trades?mode=" + mode);
@@ -241,26 +347,42 @@
         const option = document.createElement("option");
         option.value = row.trade_id;
         option.textContent = row.date + " " + row.symbol + " " + row.trade_id;
+        option.title = "Draw this trade with its saved candle width.";
         select.appendChild(option);
       });
+      frameChosen = false;
       if (payload.rows.length) draw();
     }
     document.getElementById("mode").addEventListener("change", loadTrades);
-    document.getElementById("trade").addEventListener("change", draw);
+    document.getElementById("trade").addEventListener("change", () => { frameChosen = false; draw(); });
     async function draw() {
       const tradeId = document.getElementById("trade").value;
       if (!tradeId) return;
-      ensureChart();
-      const data = await get("/api/chart-data?trade_id=" + encodeURIComponent(tradeId) + "&timeframe=" + frame);
-      document.getElementById("chart-note").textContent = data.note || (data.symbol + " " + data.timeframe + " (auto " + data.auto_timeframe + ")");
-      candleSeries.setData(data.candles);
-      volumeSeries.setData(data.volume);
-      bidSeries.setData(data.bid);
-      askSeries.setData(data.ask);
-      stopSeries.setData(data.stops);
-      candleSeries.setMarkers(data.markers);
-      chart.timeScale().fitContent();
+      let data = await get("/api/chart-data?trade_id=" + encodeURIComponent(tradeId) + "&timeframe=" + (frameChosen ? frame : "auto"));
+      if (!frameChosen) {
+        frame = toggleFor(data.auto_timeframe);
+        frameChosen = true;
+        paintFrames();
+        const already = data.timeframe === frame || (data.timeframe === "rolling_5m" && frame === "5m");
+        if (!already) data = await get("/api/chart-data?trade_id=" + encodeURIComponent(tradeId) + "&timeframe=" + frame);
+      }
+      document.getElementById("chart-note").textContent = data.note || (data.symbol + " " + frame + " candles (saved " + data.auto_timeframe + ")");
+      renderChart(data);
     }
+    async function loadStrategy() {
+      const settings = await get("/api/settings");
+      document.getElementById("sim-days").value = settings.simulation_days_per_stock;
+    }
+    document.getElementById("save-days").addEventListener("click", async () => {
+      const value = Number(document.getElementById("sim-days").value);
+      const response = await fetch("/api/settings", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({simulation_days_per_stock: value})
+      });
+      const body = await response.json();
+      document.getElementById("strategy-note").textContent = response.ok ? "Saved " + value + " trading days per stock." : (body.detail || "Save refused");
+    });
     const HINTS = {
       trading_environment: "paper simulates orders. live sends them to the real account. Switching to live asks twice.",
       llm_provider: "Service that writes the analyst notes. A name, not a price.",
@@ -302,6 +424,7 @@
       "simulator_physics.stop_slippage_multiplier": "Extra slippage on stops, as a multiple of the entry slippage.",
       "simulator_physics.auto_calibrate_physics": "When on, the 16:05 job rewrites latency and slippage from real fills.",
       learning_settings: "What the close may change without a person clicking apply.",
+      simulation_days_per_stock: "How many cached sessions the premarket simulator replays for each stock. A count of trading days. The default is 10.",
       "learning_settings.auto_tighten_bounds": "When on, a losing pattern tightens an optimizer bound immediately. DNA targets stay put.",
       "learning_settings.blacklist_poor_fill_symbols": "When on, a name with bad live fills is benched for several sessions.",
       "learning_settings.max_allowed_sim_vs_live_drift_pct": "Largest simulator-versus-live gap before a name is treated as unreliable, in percent."

@@ -20,11 +20,12 @@ from live_trader.engine import LiveEngine, liquidation_due, session_is_open
 from live_trader.risk_manager import RiskManager
 from live_trader.symbol_trader import SymbolTrader, TradeParams, TraderState
 from utils.logger import close_handlers
+from optimizer.daily_trainer import simulation_day_count
 from web_dashboard.app import create_app, pnl_percent
 
 ET = ZoneInfo("America/New_York")
 SETTINGS = load_settings()
-SETTINGS_HASH = "620555e7e8b027178eec3772890facc08e13f231a251e9d88cb441f7eb0978ba"
+SETTINGS_HASH = "4ccc5a66484f9e6d9ede4c1aa9ae93aebdfc3ace4239b69e67c1caca40b1d1ff"
 FRIDAY = datetime(2026, 12, 4, 10, 0, tzinfo=ET)
 FLAT_AT = datetime(2026, 12, 4, 15, 55, tzinfo=ET)
 
@@ -299,6 +300,7 @@ def test_chart_uses_the_snapshot_timeframe_and_stepped_stop(tmp_path: Path):
     assert payload["timeframe"] == "5m"
     assert payload["auto_timeframe"] == "5m"
     assert payload["candles"]
+    assert len(payload["candles"]) < 6
     assert payload["bid"] and payload["ask"]
     assert [point["value"] for point in payload["stops"]][:1] == [9.5]
     assert payload["stops"][-1]["value"] == 10.4
@@ -343,3 +345,27 @@ def test_pnl_percent_is_blank_without_qty_and_controls_have_titles(tmp_path: Pat
     assert page.count("title=") >= 30
     assert 'title="Dashboard password' in page
     assert 'title="Market-close open positions' in page
+
+
+def test_simulation_days_default_to_ten_and_chart_uses_echarts(tmp_path: Path):
+    from datetime import date as date_cls
+
+    assert simulation_day_count(SETTINGS, debug=False) == 10
+    assert simulation_day_count(SETTINGS, debug=True) == 1
+    span = [date_cls(2026, 12, day) for day in range(1, 13)]
+    assert len(span[-simulation_day_count(SETTINGS, False):]) == 10
+    client = _client(tmp_path, {}, lambda: None)
+    body = client.get("/api/settings").json()
+    assert body["simulation_days_per_stock"] == 10
+    saved = client.post("/api/settings", json={"simulation_days_per_stock": 7})
+    assert saved.status_code == 200
+    assert load_settings(tmp_path / "settings.yaml").simulation_days_per_stock == 7
+    assert load_settings(tmp_path / "settings.yaml").trading_environment == "paper"
+    page = client.get("/").text
+    assert "echarts@5.5.1" in page
+    assert "lightweight-charts" not in page
+    assert "Strategy" in page
+    for label in ("1m", "3m", "4m", "5m", "10m"):
+        assert label in page
+    digest = hashlib.sha256(Path("config/settings.yaml").read_bytes()).hexdigest()
+    assert digest == SETTINGS_HASH
