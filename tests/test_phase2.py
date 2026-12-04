@@ -21,6 +21,7 @@ from data_engine.screener import (
     UNIVERSE_CAP,
     load_liquid_universe,
     make_screener_client,
+    pick_stocks,
     rank_metrics,
     screen,
 )
@@ -145,6 +146,36 @@ def test_resample_quotes_is_deterministic_last_in_second():
     assert out["spread_pct"].iloc[0] == pytest.approx((10.2 - 10.0) / 10.1 * 100)
     again = resample_quotes_1s(frame.iloc[::-1].reset_index(drop=True))
     assert again["bid"].tolist() == out["bid"].tolist()
+
+
+def test_empty_quote_chunk_keeps_timestamps_datelike(tmp_path: Path):
+    """A quiet 5-minute window is an object column and used to break .dt on the next chunk."""
+
+    class GapThenQuotes(StubMarket):
+        def get_stock_quotes(self, request):
+            self.quote_calls += 1
+            if self.quote_calls == 1:
+                return {request.symbol_or_symbols: []}
+            return super().get_stock_quotes(request)
+
+    market = GapThenQuotes()
+    engine = _downloader(tmp_path, market)
+    start = datetime(2026, 12, 3, 14, 30, tzinfo=timezone.utc)
+    session = Session(date(2026, 12, 3), start, start + timedelta(minutes=6))
+    engine.ensure(["INV"], [session])
+    rows = pick_stocks(
+        load_settings(),
+        engine.cache_dir,
+        symbols=["INV"],
+        sessions=[session],
+        downloader=engine,
+    )
+    assert rows[0]["symbol"] == "INV"
+    assert rows[0]["similarity"] is not None
+    assert rows[0]["adr_pct"] is not None
+    assert rows[0]["spread_pct"] is not None
+    assert rows[0]["dollar_volume"] is not None
+    assert rows[0]["price"] is not None
 
 
 def test_incremental_cache_partial_refetch_and_purge(tmp_path):

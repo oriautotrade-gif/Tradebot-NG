@@ -60,6 +60,9 @@ def resample_quotes_1s(frame: pd.DataFrame) -> pd.DataFrame:
     if frame.empty:
         return pd.DataFrame(columns=QUOTE_COLUMNS)
     ordered = frame.sort_values("timestamp", kind="mergesort")
+    # An empty quote chunk is an object column. Concatenating it with real
+    # timestamps drops the datetime dtype, and .dt then raises.
+    ordered = ordered.assign(timestamp=pd.to_datetime(ordered["timestamp"], utc=True))
     seconds = ordered["timestamp"].dt.floor("s")
     last = ordered.assign(_second=seconds).groupby("_second", sort=True).tail(1)
     bid = last["bid"].astype(float)
