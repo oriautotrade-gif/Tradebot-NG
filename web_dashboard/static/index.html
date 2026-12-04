@@ -66,9 +66,15 @@
       <div class="mt-4 flex gap-2">
         <button id="save" type="button" class="bg-sky-700 px-3 py-2 rounded" title="Save these settings. Switching to live asks twice, then restarts the trading engine. Live is refused when the live keys are empty.">Save settings</button>
         <button id="calibrate" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Recompute DNA targets from the reference symbols. This downloads market data and rewrites the DNA profile. It does not place an order.">Calibrate DNA</button>
+        <button id="pick" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Score every screener candidate against the locked DNA. Failed names stay in the table. Uses the cache when it already covers the simulation days, and does not run the optimizer or place an order.">Pick stocks</button>
         <button id="optimize" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Search cached bars in the background and refresh the watchlist. It does not place an order.">Run optimizer</button>
       </div>
       <p id="job" class="text-sm text-slate-300 mt-2" title="Whether the last save, DNA job, or optimizer job is running, done, or failed."></p>
+      <div class="mt-4 bg-slate-900 rounded p-3 overflow-x-auto" title="Every screener candidate after Pick stocks, including names that failed the DNA floors.">
+        <h2 class="font-semibold mb-2" title="Similarity from 0 to 100, pass or fail, and the measured ADR, ATR, spread, dollar volume, and price next to the locked DNA floors.">Stock pick</h2>
+        <p id="pick-status" class="text-sm text-slate-300 mb-2" title="Running, done, or failed for the stock-pick job in this dashboard process."></p>
+        <div id="pick-table" class="text-sm text-slate-300 overflow-x-auto" title="Symbol, similarity, pass or fail, and each measurement versus its DNA floor. Failed rows stay visible."></div>
+      </div>
       <div class="mt-4 bg-slate-900 rounded p-3 overflow-x-auto" title="Latest optimizer run. Fills in when a manual run finishes.">
         <h2 class="font-semibold mb-2" title="Profit for each stock on each simulated day, plus the parameters chosen for that run.">Optimizer results</h2>
         <p data-optimizer-status class="text-sm text-slate-300 mb-2" title="Running, done, or failed for the optimizer job in this dashboard process."></p>
@@ -605,6 +611,90 @@
       }
     }
     document.getElementById("calibrate").addEventListener("click", () => track("/api/dna/calibrate"));
+    document.getElementById("pick").addEventListener("click", async () => {
+      await track("/api/dna/pick");
+      loadPick();
+    });
+    function renderPick(rows) {
+      const box = document.getElementById("pick-table");
+      box.innerHTML = "";
+      if (!rows.length) {
+        box.textContent = "No stock pick yet";
+        return;
+      }
+      const columns = [
+        ["Symbol", "Ticker the screener considered."],
+        ["Similarity", "0 to 100. Closer to the locked DNA scores higher."],
+        ["Result", "pass cleared the DNA floors. fail missed at least one and stays in the list."],
+        ["ADR", "Average daily range in percent, versus the DNA target."],
+        ["ATR", "5-minute ATR in percent, versus the DNA target."],
+        ["Spread", "Average spread in percent, versus the maximum DNA allows."],
+        ["Dollar volume", "Median dollar volume, versus the DNA minimum."],
+        ["Price", "Last price in US dollars, versus the DNA price range."]
+      ];
+      const table = document.createElement("table");
+      table.className = "w-full text-left";
+      table.title = "Every candidate, including failures, with measurements next to the locked DNA floors.";
+      const head = document.createElement("tr");
+      columns.forEach(([name, hint]) => {
+        const cell = document.createElement("th");
+        cell.className = "pr-3 font-medium whitespace-nowrap";
+        cell.textContent = name;
+        cell.title = hint;
+        head.appendChild(cell);
+      });
+      table.appendChild(head);
+      rows.forEach((row) => {
+        const line = document.createElement("tr");
+        const failed = row.status !== "pass";
+        if (failed) line.className = "text-amber-200";
+        const reason = (row.fail_reasons || []).join(", ");
+        const values = [
+          [row.symbol, "Ticker."],
+          [row.similarity == null ? "" : Number(row.similarity).toFixed(1), "Similarity from 0 to 100."],
+          [row.status || (row.passed ? "pass" : "fail"), failed ? "Failed: " + (reason || "DNA floor") : "Passed the DNA floors."],
+          [versus(row.adr_pct, row.adr_target, 2, "%"), "ADR percent versus the DNA target."],
+          [versus(row.atr_5m_pct, row.atr_target, 2, "%"), "5-minute ATR percent versus the DNA target."],
+          [versus(row.spread_pct, row.spread_cap, 4, "%"), "Spread percent versus the maximum."],
+          [volumeVersus(row.dollar_volume, row.dollar_volume_floor), "Dollar volume versus the minimum."],
+          [priceVersus(row), "Last price versus the DNA minimum and maximum."]
+        ];
+        values.forEach(([text, hint]) => {
+          const cell = document.createElement("td");
+          cell.className = "pr-3 whitespace-nowrap";
+          cell.textContent = text == null ? "" : text;
+          cell.title = hint;
+          line.appendChild(cell);
+        });
+        table.appendChild(line);
+      });
+      box.appendChild(table);
+    }
+    function versus(actual, floor, digits, suffix) {
+      if (actual == null || floor == null) return "";
+      return Number(actual).toFixed(digits) + suffix + " vs " + Number(floor).toFixed(digits) + suffix;
+    }
+    function volumeVersus(actual, floor) {
+      if (actual == null || floor == null) return "";
+      const format = (value) => Number(value).toLocaleString("en-US", {maximumFractionDigits: 0});
+      return format(actual) + " vs min " + format(floor);
+    }
+    function priceVersus(row) {
+      if (row.price == null || row.price_min == null || row.price_max == null) return "";
+      return Number(row.price).toFixed(2) + " vs " + Number(row.price_min).toFixed(2) + "–" + Number(row.price_max).toFixed(2);
+    }
+    async function loadPick() {
+      try {
+        const payload = await get("/api/dna/pick");
+        const status = payload.job
+          ? payload.job.kind + " " + payload.job.state + (payload.job.error ? " " + payload.job.error : "")
+          : "";
+        document.getElementById("pick-status").textContent = status;
+        renderPick(payload.rows || []);
+      } catch (err) {
+        return;
+      }
+    }
     document.getElementById("optimize").addEventListener("click", async () => {
       await track("/api/optimizer");
       loadOptimizerResults();
@@ -682,6 +772,7 @@
       document.getElementById("app").classList.remove("hidden");
       show("monitor");
       refreshHeader();
+      loadPick();
       if (!window._dashTimer) window._dashTimer = setInterval(refreshHeader, 5000);
     }
     startApp();

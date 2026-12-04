@@ -56,6 +56,7 @@ def create_app(
     app.state.log_dir = Path(log_dir) if log_dir is not None else LOG_DIR
     app.state.jobs = {}
     app.state.job_lock = threading.Lock()
+    app.state.pick_rows = []
     app.state.sessions = set()
 
     @app.middleware("http")
@@ -130,6 +131,15 @@ def create_app(
     def dna_calibrate():
         job_id = _start_job(app, "dna", lambda: _run_dna(app.state.settings_path))
         return {"job_id": job_id, "state": "running"}
+
+    @app.post("/api/dna/pick")
+    def dna_pick():
+        job_id = _start_job(app, "pick", lambda: _run_pick(app))
+        return {"job_id": job_id, "state": "running"}
+
+    @app.get("/api/dna/pick")
+    def dna_pick_result():
+        return {"job": _latest_job(app, "pick"), "rows": list(app.state.pick_rows)}
 
     @app.post("/api/optimizer")
     def start_optimizer():
@@ -278,6 +288,34 @@ def _run_dna(settings_path: Path) -> dict:
 
     result = calibrate(settings_path)
     return {"symbols": list(result.profile.calibrated_from_symbols)}
+
+
+def _run_pick(app: FastAPI) -> dict:
+    from data_engine.screener import pick_stocks
+
+    settings = load_settings(app.state.settings_path)
+    cache = _first_cache(app.state.cache_dirs)
+    rows = pick_stocks(
+        settings,
+        cache,
+        universe_loader=lambda: _liquid_universe(app, cache),
+        db_path=app.state.db_path,
+    )
+    app.state.pick_rows = rows
+    return {"rows": rows}
+
+
+def _liquid_universe(app: FastAPI, cache: Path) -> list[str]:
+    """Most-actives names only. Bar and quote files stay on disk when the cache already covers the window."""
+    from data_engine.downloader import DataDownloader
+    from data_engine.screener import load_liquid_universe, make_screener_client
+
+    engine = DataDownloader(
+        cache_dir=cache,
+        settings_path=app.state.settings_path,
+        log_dir=app.state.log_dir,
+    )
+    return load_liquid_universe(engine.trading_client, make_screener_client(engine))
 
 
 def _run_optimizer(app: FastAPI) -> dict:

@@ -435,3 +435,25 @@ def test_optimizer_results_group_the_latest_backtest(tmp_path: Path):
     assert "Optimizer results" in page
     assert "Open buffer" in page
     assert "Stop delay" in page
+
+
+def test_pick_stocks_route_accepts_post(tmp_path: Path, monkeypatch):
+    import data_engine.screener as screener
+
+    monkeypatch.setattr(
+        screener,
+        "pick_stocks",
+        lambda *args, **kwargs: [
+            {"symbol": "BE", "status": "pass", "passed": True, "similarity": 80.0},
+            {"symbol": "NBIS", "status": "fail", "passed": False, "similarity": 20.0},
+        ],
+    )
+    client = _client(tmp_path, {}, lambda: None)
+    started = client.post("/api/dna/pick")
+    assert started.status_code == 200
+    body = started.json()
+    assert body["state"] == "running"
+    assert body["job_id"]
+    page = client.get("/").text
+    assert "Pick stocks" in page
+    assert "/api/dna/pick" in page

@@ -6,7 +6,9 @@ import math
 import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime
+from pathlib import Path
 
+import pandas as pd
 from zoneinfo import ZoneInfo
 
 from alpaca.data.enums import MostActivesBy
@@ -87,6 +89,7 @@ def screen(
             downloader._secret,
         )
         universe = load_liquid_universe(downloader.trading_client, client)
+        universe = candidate_pool(universe, settings.reference_symbols)
     stats = _execution_stats(db_path)
     as_of = today or _today(settings)
     profile = settings.target_dna_profile
@@ -133,6 +136,226 @@ def rank_metrics(
         )
     hits.sort(key=lambda hit: (-hit.similarity_score, hit.symbol))
     return hits[:limit]
+
+
+@dataclass(frozen=True)
+class CandidateAssessment:
+    symbol: str
+    similarity_score: float | None
+    passed: bool
+    reasons: tuple[str, ...]
+    metrics: SymbolWindowMetrics | None = None
+
+
+def assess_metrics(
+    rows: list[SymbolWindowMetrics],
+    profile: TargetDnaProfile,
+    stats: dict[str, tuple[float | None, date | None]] | None = None,
+    *,
+    today: date | None = None,
+) -> list[CandidateAssessment]:
+    """Score every measured name. Failures stay in the list, marked with the floor they missed."""
+    execution = stats or {}
+    as_of = today or datetime.now(timezone_for(None)).date()
+    assessed: list[CandidateAssessment] = []
+    for row in rows:
+        reasons: list[str] = []
+        if _blacklisted(execution.get(row.symbol), as_of):
+            reasons.append("blacklist")
+        if row.average_spread_pct > profile.max_spread_pct:
+            reasons.append("spread")
+        if row.median_dollar_volume < profile.min_dollar_volume:
+            reasons.append("dollar_volume")
+        if not (profile.min_stock_price <= row.last_price <= profile.max_stock_price):
+            reasons.append("price")
+        distance = _distance(row, profile)
+        base = 100.0 * (1.0 - distance)
+        adjustment = _reliability_adjustment(execution.get(row.symbol))
+        score = min(100.0, max(0.0, base + adjustment))
+        assessed.append(
+            CandidateAssessment(
+                symbol=row.symbol,
+                similarity_score=round(score, 4),
+                passed=not reasons,
+                reasons=tuple(reasons),
+                metrics=row,
+            )
+        )
+    assessed.sort(key=lambda row: (not row.passed, -(row.similarity_score or 0.0), row.symbol))
+    return assessed
+
+
+def pick_stocks(
+    settings: Settings,
+    cache_dir: Path,
+    *,
+    symbols: list[str] | None = None,
+    universe_loader=None,
+    downloader=None,
+    sessions: list[Session] | None = None,
+    stats: dict[str, tuple[float | None, date | None]] | None = None,
+    db_path: Path | None = None,
+    today: date | None = None,
+) -> list[dict]:
+    """Score candidates against the locked DNA. No optimizer search.
+
+    When the cache already holds `simulation_days_per_stock` sessions, covered
+    names are read from disk. Missing names are marked failed and are not given
+    a longer SIP download. A short cache may fetch only that many sessions.
+    """
+    profile = settings.target_dna_profile
+    day_count = max(1, int(settings.simulation_days_per_stock))
+    catalog = _paired_days(Path(cache_dir))
+    distinct = sorted({day for days in catalog.values() for day in days})
+    cache_covers = len(distinct) >= day_count
+    names = _pick_names(symbols, universe_loader, catalog, settings.reference_symbols)
+    execution = stats
+    if execution is None and db_path is not None and Path(db_path).exists():
+        try:
+            execution = _execution_stats(db_path)
+        except sqlite3.Error:
+            execution = {}
+    execution = execution or {}
+    measured: list[SymbolWindowMetrics] = []
+    missing: list[str] = []
+    as_of = today or (distinct[-1] if distinct else _today(settings))
+    window = _resolve_window(day_count, cache_covers, distinct, sessions, downloader)
+    for symbol in names:
+        have = catalog.get(symbol, set())
+        if len(have) >= day_count:
+            use = sorted(have)[-day_count:]
+            try:
+                measured.append(_measure_cached(Path(cache_dir), symbol, use))
+            except (OSError, ValueError, KeyError):
+                missing.append(symbol)
+            continue
+        if cache_covers or window is None or downloader is None:
+            missing.append(symbol)
+            continue
+        needed = [session for session in window if session.day not in have]
+        if needed:
+            downloader.ensure([symbol], needed)
+        try:
+            measured.append(_measure_cached(Path(cache_dir), symbol, [session.day for session in window]))
+        except (OSError, ValueError, KeyError):
+            missing.append(symbol)
+    rows = [_assessment_row(row, profile) for row in assess_metrics(measured, profile, execution, today=as_of)]
+    for symbol in missing:
+        rows.append(_empty_row(symbol, profile, ("cache",)))
+    return rows
+
+
+def candidate_pool(actives: list[str], reference_symbols: list[str]) -> list[str]:
+    """Most-actives first, then every locked DNA reference that was not already listed."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for symbol in list(actives) + list(reference_symbols):
+        name = str(symbol).strip().upper()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        ordered.append(name)
+    return ordered
+
+
+def _pick_names(
+    symbols: list[str] | None,
+    universe_loader,
+    catalog: dict[str, set[date]],
+    reference_symbols: list[str],
+) -> list[str]:
+    if symbols is not None:
+        return [symbol.upper() for symbol in symbols]
+    actives: list[str] = []
+    if universe_loader is not None:
+        try:
+            actives = [str(symbol).upper() for symbol in universe_loader() if symbol]
+        except Exception:
+            actives = []
+    names = candidate_pool(actives, reference_symbols)
+    return names or sorted(catalog)
+
+
+def _resolve_window(day_count: int, cache_covers: bool, distinct: list[date], sessions, downloader):
+    """Sessions to fetch when the cache is short. Never longer than `day_count`."""
+    if cache_covers:
+        return None
+    if sessions is not None:
+        return list(sessions)[-day_count:]
+    if downloader is None:
+        return None
+    return list(downloader.recent_sessions(day_count))[-day_count:]
+
+
+def _assessment_row(row: CandidateAssessment, profile: TargetDnaProfile) -> dict:
+    payload = _empty_row(row.symbol, profile, row.reasons)
+    payload["similarity"] = row.similarity_score
+    payload["passed"] = row.passed
+    payload["status"] = "pass" if row.passed else "fail"
+    metrics = row.metrics
+    if metrics is None:
+        return payload
+    payload.update(
+        {
+            "adr_pct": metrics.adr_pct,
+            "atr_5m_pct": metrics.atr_5m_pct,
+            "spread_pct": metrics.average_spread_pct,
+            "dollar_volume": metrics.median_dollar_volume,
+            "price": metrics.last_price,
+        }
+    )
+    return payload
+
+
+def _empty_row(symbol: str, profile: TargetDnaProfile, reasons: tuple[str, ...]) -> dict:
+    return {
+        "symbol": symbol,
+        "similarity": None,
+        "passed": False,
+        "status": "fail",
+        "fail_reasons": list(reasons),
+        "adr_pct": None,
+        "adr_target": profile.target_adr_pct,
+        "atr_5m_pct": None,
+        "atr_target": profile.target_intraday_5m_atr_pct,
+        "spread_pct": None,
+        "spread_cap": profile.max_spread_pct,
+        "dollar_volume": None,
+        "dollar_volume_floor": profile.min_dollar_volume,
+        "price": None,
+        "price_min": profile.min_stock_price,
+        "price_max": profile.max_stock_price,
+    }
+
+
+def _paired_days(cache: Path) -> dict[str, set[date]]:
+    found: dict[str, set[date]] = {}
+    if not cache.exists():
+        return found
+    for folder in cache.iterdir():
+        if not folder.is_dir():
+            continue
+        days: set[date] = set()
+        for bars in folder.glob("*_bars.parquet"):
+            try:
+                day = date.fromisoformat(bars.name[:10])
+            except ValueError:
+                continue
+            if (folder / f"{day.isoformat()}_quotes_1s.parquet").exists():
+                days.add(day)
+        if days:
+            found[folder.name.upper()] = days
+    return found
+
+
+def _measure_cached(cache: Path, symbol: str, days: list[date]) -> SymbolWindowMetrics:
+    bars = []
+    quotes = []
+    folder = cache / symbol
+    for day in days:
+        bars.append(pd.read_parquet(folder / f"{day.isoformat()}_bars.parquet"))
+        quotes.append(pd.read_parquet(folder / f"{day.isoformat()}_quotes_1s.parquet"))
+    return metrics_for_symbol(symbol, bars, quotes)
 
 
 def timezone_for(name: str | None):

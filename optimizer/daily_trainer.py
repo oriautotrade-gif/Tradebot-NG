@@ -19,7 +19,7 @@ import pandas as pd
 from config.config_manager import DEFAULT_SETTINGS_PATH, Settings, load_settings
 from data_engine.downloader import DEFAULT_CACHE_DIR
 from data_engine.metrics import metrics_for_symbol
-from data_engine.screener import _execution_stats, rank_metrics, selection_payload
+from data_engine.screener import _execution_stats, candidate_pool, rank_metrics, selection_payload
 from db.database import DEFAULT_DB_PATH, connect
 from optimizer.ai_analyst import Candidate, analyze, params_look_overfit
 from optimizer.simulator import SimParams, SimPhysics, persist_backtest, simulate_symbol
@@ -74,7 +74,12 @@ def run_trainer(
     days = all_days[-simulation_day_count(settings, debug):]
     stats_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
     stats = _execution_stats(stats_path) if stats_path.exists() else {}
-    screened = _screen_cached(cache, catalog, screen_window, settings, stats, required=days)
+    # Premarket scores most-actives plus DNA references. A reference that misses a
+    # floor stays out of this passer list, so it is not forced into the final four.
+    pool = None if debug else candidate_pool(_most_actives(log_dir), settings.reference_symbols)
+    screened = _screen_cached(
+        cache, catalog, screen_window, settings, stats, required=days, symbols=pool
+    )
     if not screened:
         raise RuntimeError("no cached symbol passed the DNA guardrails")
     search_symbols = [hit.symbol for hit in screened[: DEBUG_SYMBOLS if debug else len(screened)]]
@@ -228,6 +233,25 @@ def _suggest(trial: optuna.Trial, settings: Settings) -> SimParams:
     )
 
 
+def _most_actives(log_dir: Path | None) -> list[str]:
+    """Liquid names for the premarket pool. A failure leaves the DNA references in place."""
+    try:
+        from data_engine.downloader import DataDownloader
+        from data_engine.screener import load_liquid_universe, make_screener_client
+
+        engine = DataDownloader(log_dir=log_dir)
+        return load_liquid_universe(engine.trading_client, make_screener_client(engine))
+    except Exception as exc:
+        emit_log(
+            "optimizer",
+            "WARNING",
+            "most actives unavailable",
+            context={"error": type(exc).__name__},
+            log_dir=log_dir,
+        )
+        return []
+
+
 def _screen_cached(
     cache: Path,
     catalog: dict[str, set[date]],
@@ -235,12 +259,16 @@ def _screen_cached(
     settings: Settings,
     stats: dict,
     required: list[date] | None = None,
+    symbols: list[str] | None = None,
 ):
     """Score cached names on the DNA window. `required` is the days that will be replayed."""
     needed = set(required if required is not None else window)
+    allowed = None if symbols is None else {symbol.upper() for symbol in symbols}
     as_of = window[-1] if window else date.today()
     rows = []
     for symbol, symbol_days in sorted(catalog.items()):
+        if allowed is not None and symbol.upper() not in allowed:
+            continue
         if needed and not (symbol_days & needed):
             continue
         present = [day for day in window if day in symbol_days]

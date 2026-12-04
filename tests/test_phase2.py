@@ -233,10 +233,25 @@ def test_screener_guardrails_blacklist_and_top_10():
     assert 0 <= boosted[0].similarity_score <= 100
 
 
-def test_screener_does_not_read_reference_symbols():
-    source = inspect.getsource(screen) + inspect.getsource(load_liquid_universe)
-    assert "reference_symbols" not in source
+def test_pool_adds_dna_names_missing_from_most_actives():
+    from data_engine.screener import assess_metrics, candidate_pool
+
+    assert candidate_pool(["AAA", "BBB"], ["BE", "aaa"]) == ["AAA", "BBB", "BE"]
+    assert "reference_symbols" not in inspect.getsource(load_liquid_universe)
     assert UNIVERSE_CAP == 20
+    today = date(2026, 12, 4)
+    profile = Settings().target_dna_profile
+    rows = [_row("AAA"), _row("BE", spread=0.5)]
+    scored = assess_metrics(rows, profile, today=today)
+    assert {row.symbol for row in scored} == {"AAA", "BE"}
+    failed = next(row for row in scored if row.symbol == "BE")
+    assert failed.passed is False
+    assert "spread" in failed.reasons
+    assert 0 <= failed.similarity_score <= 100
+    assert [hit.symbol for hit in rank_metrics(rows, profile, today=today)] == ["AAA"]
+    from data_engine.screener import _pick_names
+
+    assert _pick_names(None, lambda: ["AAA"], {}, ["BE"]) == ["AAA", "BE"]
 
 
 def test_calibrator_writes_a_temp_copy_only(tmp_path):
