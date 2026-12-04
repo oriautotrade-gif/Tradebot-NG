@@ -19,7 +19,7 @@ import pandas as pd
 from config.config_manager import DEFAULT_SETTINGS_PATH, Settings, load_settings
 from data_engine.downloader import DEFAULT_CACHE_DIR
 from data_engine.metrics import metrics_for_symbol
-from data_engine.screener import _execution_stats, rank_metrics
+from data_engine.screener import _execution_stats, rank_metrics, selection_payload
 from db.database import DEFAULT_DB_PATH, connect
 from optimizer.ai_analyst import Candidate, analyze, params_look_overfit
 from optimizer.simulator import SimParams, SimPhysics, persist_backtest, simulate_symbol
@@ -278,11 +278,12 @@ def _save_watchlist(db_path, day: date, symbols, screened, scores, params, revie
     try:
         for symbol in symbols:
             hit = by_symbol[symbol]
-            reason = {
-                "text": review.reasons.get(symbol, review.ai_verdict),
-                "source": review.source,
-                "breakdown": hit.breakdown,
-            }
+            reason = selection_payload(
+                hit,
+                settings.target_dna_profile,
+                review.reasons.get(symbol, review.ai_verdict),
+                review.source,
+            )
             conn.execute(
                 """
                 INSERT OR REPLACE INTO daily_watchlist (

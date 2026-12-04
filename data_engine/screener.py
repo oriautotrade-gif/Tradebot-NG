@@ -188,6 +188,38 @@ def _blacklisted(stat: tuple[float | None, date | None] | None, today: date) -> 
     return stat[1] > today
 
 
+def explain_selection(hit: ScreenHit, profile: TargetDnaProfile) -> str:
+    """Plain reason a name cleared the hard DNA filters. Numbers come from the hit."""
+    row = hit.metrics
+    return (
+        f"{hit.symbol} passed the DNA filters because the spread {row.average_spread_pct:.4f}% "
+        f"is inside the {profile.max_spread_pct:.4f}% cap, dollar volume {row.median_dollar_volume:,.0f} "
+        f"clears the {profile.min_dollar_volume:,.0f} minimum, and the price {row.last_price:.2f} "
+        f"sits between {profile.min_stock_price:.2f} and {profile.max_stock_price:.2f}. "
+        f"ADR is {row.adr_pct:.2f}% against the {profile.target_adr_pct:.2f}% target and "
+        f"5-minute ATR is {row.atr_5m_pct:.2f}% against the {profile.target_intraday_5m_atr_pct:.2f}% target. "
+        f"Similarity is {hit.similarity_score:.1f}."
+    )
+
+
+def selection_payload(hit: ScreenHit, profile: TargetDnaProfile, text: str, source: str) -> dict:
+    """JSON stored on daily_watchlist so the EOD report can quote the DNA numbers."""
+    row = hit.metrics
+    return {
+        "text": text,
+        "source": source,
+        "breakdown": hit.breakdown,
+        "why": explain_selection(hit, profile),
+        "metrics": {
+            "adr_pct": row.adr_pct,
+            "atr_5m_pct": row.atr_5m_pct,
+            "spread_pct": row.average_spread_pct,
+            "dollar_volume": row.median_dollar_volume,
+            "price": row.last_price,
+        },
+    }
+
+
 def _breakdown(row: SymbolWindowMetrics, profile: TargetDnaProfile, score: float, adjustment: float) -> str:
     sign = "+" if adjustment >= 0 else ""
     return (

@@ -1,12 +1,15 @@
-"""After 16:10 ET, chart the day's trades and build the SMTP report.
+"""After 16:10 ET, chart the day's trades and send the report.
 
-Tests pass an SMTP factory. This module does not open a connection by itself.
+Resend is used when RESEND_API_KEY is set. Tests pass an SMTP factory for the
+fallback. This module does not open a broker connection and does not download bars.
 """
 
 from __future__ import annotations
 
 import base64
+import json
 import math
+import re
 from datetime import datetime, time
 from email.message import EmailMessage
 from pathlib import Path
@@ -20,8 +23,83 @@ from config.config_manager import Settings
 RESEND_URL = "https://api.resend.com/emails"
 DEFAULT_FROM = "onboarding@resend.dev"
 PROJECT_ENV = Path(__file__).resolve().parent.parent / ".env"
+INTERACTIVE_NAME = "interactive-report.html"
+CHART_CDN = "https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"
 
 EOD_CLOCK = time(16, 10)
+
+_BREAKDOWN_FIELDS = (
+    ("adr_pct", re.compile(r"ADR\s+([0-9.]+)%")),
+    ("atr_5m_pct", re.compile(r"5m ATR\s+([0-9.]+)%")),
+    ("spread_pct", re.compile(r"spread\s+([0-9.]+)%")),
+    ("dollar_volume", re.compile(r"dollar volume\s+([0-9,]+)")),
+    ("price", re.compile(r"price\s+([0-9.]+)")),
+)
+
+_CHART_SCRIPT = """
+(function () {
+  if (typeof LightweightCharts === "undefined") return;
+  var specs = __SPECS__;
+  specs.forEach(function (spec) {
+    var el = document.getElementById(spec.id);
+    var legend = document.getElementById("legend-" + spec.id);
+    if (!el) return;
+    var chart = LightweightCharts.createChart(el, {
+      width: el.clientWidth || 900,
+      height: 440,
+      layout: { background: { color: "#0f172a" }, textColor: "#e2e8f0" },
+      grid: { vertLines: { color: "#1e293b" }, horzLines: { color: "#1e293b" } },
+      crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+      rightPriceScale: { borderColor: "#334155" },
+      timeScale: { borderColor: "#334155", timeVisible: true, secondsVisible: false },
+      handleScroll: true,
+      handleScale: true
+    });
+    var candles = chart.addCandlestickSeries({
+      upColor: "#15803d",
+      downColor: "#b91c1c",
+      borderUpColor: "#15803d",
+      borderDownColor: "#b91c1c",
+      wickUpColor: "#15803d",
+      wickDownColor: "#b91c1c"
+    });
+    candles.setData(spec.candles);
+    candles.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: 0.28 } });
+    if (spec.markers && spec.markers.length) candles.setMarkers(spec.markers);
+    var volume = chart.addHistogramSeries({
+      priceFormat: { type: "volume" },
+      priceScaleId: "volume"
+    });
+    volume.priceScale().applyOptions({ scaleMargins: { top: 0.78, bottom: 0 } });
+    volume.setData(spec.volume);
+    var stop = chart.addLineSeries({
+      color: "#f59e0b",
+      lineWidth: 2,
+      title: "trailing stop",
+      priceLineVisible: false,
+      lastValueVisible: true
+    });
+    if (spec.stops && spec.stops.length) stop.setData(spec.stops);
+    chart.subscribeCrosshairMove(function (param) {
+      if (!legend) return;
+      if (!param || !param.time || !param.seriesData) {
+        legend.textContent = "hover a candle";
+        return;
+      }
+      var bar = param.seriesData.get(candles);
+      var stopBar = param.seriesData.get(stop);
+      if (!bar) {
+        legend.textContent = "hover a candle";
+        return;
+      }
+      var text = "O " + bar.open + "  H " + bar.high + "  L " + bar.low + "  C " + bar.close;
+      if (stopBar && stopBar.value !== undefined) text += "  stop " + stopBar.value;
+      legend.textContent = text;
+    });
+    chart.timeScale().fitContent();
+  });
+})();
+"""
 
 
 def eod_ready(now: datetime, timezone_name: str = "America/New_York") -> bool:
@@ -30,12 +108,14 @@ def eod_ready(now: datetime, timezone_name: str = "America/New_York") -> bool:
 
 
 def render_trade_png(bars, trade: dict, path: Path) -> Path:
-    """Candle chart with entry, exit, and the stepped stop. One file per trade."""
+    """Candles, volume, entry, exit, and the trailing stop, with a readable legend."""
     import matplotlib
 
     matplotlib.use("Agg", force=True)
+    import matplotlib.pyplot as plt
     import mplfinance as mpf
     import pandas as pd
+    from matplotlib.lines import Line2D
 
     frame = bars.copy()
     frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True)
@@ -47,20 +127,42 @@ def render_trade_png(bars, trade: dict, path: Path) -> Path:
     exit_ = _series(size, _nearest(ohlc.index, trade.get("exit_time")), trade.get("exit_price"))
     stop = _stepped(ohlc.index, trade.get("stops") or [(ohlc.index[0], trade["entry_price"])])
     plots = [
-        mpf.make_addplot(entry, type="scatter", marker="^", color="green"),
-        mpf.make_addplot(exit_, type="scatter", marker="v", color="red"),
-        mpf.make_addplot(stop, color="darkorange"),
+        mpf.make_addplot(entry, type="scatter", marker="^", markersize=90, color="green"),
+        mpf.make_addplot(exit_, type="scatter", marker="v", markersize=90, color="red"),
+        mpf.make_addplot(stop, color="darkorange", width=1.8),
     ]
+    title = (
+        f"{trade.get('symbol', '')}   entry {_price_label(trade.get('entry_price'))}"
+        f"   exit {_price_label(trade.get('exit_price'))}"
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
-    mpf.plot(
+    fig, axes = mpf.plot(
         ohlc,
         type="candle",
         style="charles",
+        volume=True,
+        ylabel="Price",
+        ylabel_lower="Volume",
+        title=title,
         addplot=plots,
-        savefig=str(path),
+        returnfig=True,
+        figsize=(10, 6.2),
         warn_too_much_data=size + 1,
-        figsize=(8, 4),
+        datetime_format="%H:%M",
     )
+    price_ax = axes[0]
+    price_ax.legend(
+        handles=[
+            Line2D([0], [0], marker="^", color="none", markerfacecolor="green", markersize=9, label="entry"),
+            Line2D([0], [0], marker="v", color="none", markerfacecolor="red", markersize=9, label="exit"),
+            Line2D([0], [0], color="darkorange", lw=2, label="trailing stop"),
+        ],
+        loc="upper left",
+        framealpha=0.92,
+        fontsize=8,
+    )
+    fig.savefig(path, dpi=120, bbox_inches="tight")
+    plt.close(fig)
     return path
 
 
@@ -100,26 +202,88 @@ def journal_lessons(conn, day) -> list[str]:
     return [str(row["ai_postmortem_summary"]) for row in rows if row["ai_postmortem_summary"]]
 
 
-def build_html(day, watchlist: list[dict], audit: list[dict], health: dict, lessons: list[str]) -> str:
-    rows = "".join(
-        f"<tr><td>{_esc(item['symbol'])}</td><td>{_esc(item.get('similarity_score'))}</td>"
-        f"<td>{_esc(item.get('allocated_capital'))}</td></tr>"
-        for item in watchlist
-    )
+def build_html(
+    day,
+    watchlist: list[dict],
+    audit: list[dict],
+    health: dict,
+    lessons: list[str],
+    trades: list[dict] | None = None,
+    images: list[Path] | None = None,
+) -> str:
+    shown = [_enrich(dict(item)) for item in watchlist]
+    rows = "".join(_watchlist_row(item) for item in shown)
     audit_rows = "".join(
         f"<tr><td>{_esc(item['symbol'])}</td><td>{_esc(item['mode'])}</td><td>{_esc(item['pnl_usd'])}</td></tr>"
         for item in audit
     )
     lesson_items = "".join(f"<li>{_esc(lesson)}</li>" for lesson in lessons) or "<li>none</li>"
+    parts = [
+        f"<h1>EOD {day.isoformat()}</h1>",
+        _trade_section(trades),
+        "<h2>Watchlist</h2>",
+        "<table><tr><th>Symbol</th><th>Similarity</th><th>Capital</th><th>ADR</th>"
+        "<th>5m ATR</th><th>Spread</th><th>Dollar volume</th><th>Price</th><th>Why it passed</th></tr>"
+        f"{rows}</table>",
+    ]
+    if images is not None:
+        parts.append("<h2>Charts</h2>")
+        parts.append(_image_html(images))
+    parts.extend(
+        [
+            "<h2>Reality audit</h2>",
+            f"<table><tr><th>Symbol</th><th>Mode</th><th>PnL</th></tr>{audit_rows}</table>",
+            "<h2>Log health</h2>",
+            f"<p>broker errors {health['broker_errors']}; stalls {health['stalls']}</p>",
+            f"<h2>Lessons</h2><ul>{lesson_items}</ul>",
+        ]
+    )
+    return "".join(parts)
+
+
+def build_interactive_html(
+    day,
+    watchlist: list[dict],
+    audit: list[dict],
+    health: dict,
+    lessons: list[str],
+    trades: list[dict] | None,
+    bars_by_symbol: dict,
+    chart_trades: list[dict],
+) -> str:
+    """One browser file. Charts come from a CDN so this process does not load Plotly."""
+    fragment = build_html(day, watchlist, audit, health, lessons, trades=trades, images=None)
+    specs = _chart_specs(bars_by_symbol, chart_trades)
+    blocks = []
+    for spec in specs:
+        blocks.append(
+            f"<h3>{_esc(spec['symbol'])}</h3>"
+            f'<div id="{_esc(spec["id"])}" class="interactive-chart"></div>'
+            f'<div id="legend-{_esc(spec["id"])}" class="ohlc-legend">hover a candle</div>'
+        )
+    if not blocks:
+        blocks.append("<p>No candle data was stored for an interactive chart.</p>")
+    payload = json.dumps(specs, separators=(",", ":")).replace("<", "\\u003c")
+    script = _CHART_SCRIPT.replace("__SPECS__", payload)
+    chart_html = "".join(blocks)
     return (
-        f"<h1>EOD {day.isoformat()}</h1>"
-        "<h2>Watchlist</h2>"
-        f"<table><tr><th>Symbol</th><th>Similarity</th><th>Capital</th></tr>{rows}</table>"
-        "<h2>Reality audit</h2>"
-        f"<table><tr><th>Symbol</th><th>Mode</th><th>PnL</th></tr>{audit_rows}</table>"
-        "<h2>Log health</h2>"
-        f"<p>broker errors {health['broker_errors']}; stalls {health['stalls']}</p>"
-        f"<h2>Lessons</h2><ul>{lesson_items}</ul>"
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        f"<title>EOD {day.isoformat()}</title>"
+        f"<script src=\"{CHART_CDN}\"></script>"
+        "<style>"
+        "body{font-family:sans-serif;margin:24px;color:#0f172a;background:#f8fafc;}"
+        "table{border-collapse:collapse;margin-bottom:16px;}"
+        "td,th{border:1px solid #cbd5e1;padding:4px 8px;vertical-align:top;text-align:left;}"
+        ".interactive-chart{height:440px;margin:8px 0 4px;}"
+        ".ohlc-legend{font-family:ui-monospace,monospace;min-height:1.4em;margin:0 0 28px;color:#334155;}"
+        "</style></head><body>"
+        f"{fragment}"
+        "<h2>Interactive charts</h2>"
+        "<p>Open this file in a browser. Scroll to zoom, drag to pan, and hover for the crosshair, "
+        "OHLC, and the trailing stop. Mail apps block this script, so the email itself keeps the PNG charts.</p>"
+        f"{chart_html}"
+        f"<script>{script}</script>"
+        "</body></html>"
     )
 
 
@@ -132,17 +296,18 @@ def send_report(
     subject: str = "Trading bot end of day",
     environ: dict | None = None,
     http_client: httpx.Client | None = None,
+    extra_files: list[Path] | None = None,
 ) -> dict:
     """Resend on port 443 when the key is set. SMTP is only the fallback."""
     env = _mail_env(environ)
     api_key = str(env.get("RESEND_API_KEY") or "").strip()
     if api_key:
-        return _send_via_resend(html, images, smtp_config, subject, env, api_key, http_client)
-    _send_via_smtp(html, images, smtp_config, smtp_factory, subject)
+        return _send_via_resend(html, images, smtp_config, subject, env, api_key, http_client, extra_files)
+    _send_via_smtp(html, images, smtp_config, smtp_factory, subject, extra_files)
     return {"ok": True, "provider": "smtp", "status_code": None, "message_id": ""}
 
 
-def _send_via_resend(html, images, smtp_config, subject, env, api_key, http_client) -> dict:
+def _send_via_resend(html, images, smtp_config, subject, env, api_key, http_client, extra_files) -> dict:
     sender = _resend_sender(env, str(smtp_config.get("user") or "").strip())
     payload = {
         "from": sender,
@@ -157,6 +322,13 @@ def _send_via_resend(html, images, smtp_config, subject, env, api_key, http_clie
                 "filename": image.name,
                 "content": base64.b64encode(image.read_bytes()).decode("ascii"),
                 "content_id": image.stem,
+            }
+        )
+    for extra in extra_files or []:
+        attachments.append(
+            {
+                "filename": extra.name,
+                "content": base64.b64encode(extra.read_bytes()).decode("ascii"),
             }
         )
     if attachments:
@@ -182,7 +354,7 @@ def _send_via_resend(html, images, smtp_config, subject, env, api_key, http_clie
     }
 
 
-def _send_via_smtp(html, images, smtp_config, smtp_factory, subject) -> None:
+def _send_via_smtp(html, images, smtp_config, smtp_factory, subject, extra_files) -> None:
     """Hand the message to the injected SMTP factory. The password is not logged."""
     message = EmailMessage()
     message["Subject"] = subject
@@ -192,6 +364,10 @@ def _send_via_smtp(html, images, smtp_config, smtp_factory, subject) -> None:
     message.add_alternative(html, subtype="html")
     for image in images:
         message.add_attachment(image.read_bytes(), maintype="image", subtype="png", filename=image.name)
+    for extra in extra_files or []:
+        subtype = "html" if extra.suffix.lower() == ".html" else "octet-stream"
+        maintype = "text" if subtype == "html" else "application"
+        message.add_attachment(extra.read_bytes(), maintype=maintype, subtype=subtype, filename=extra.name)
     smtp = smtp_factory(smtp_config["host"], int(smtp_config["port"]))
     try:
         user = smtp_config.get("user") or ""
@@ -224,13 +400,24 @@ def deliver_eod(
 ) -> str | None:
     if not eod_ready(now, settings.trading_hours.timezone):
         return None
+    chart_dir.mkdir(parents=True, exist_ok=True)
     images = []
     for trade in trades:
         bars = bars_by_symbol.get(trade["symbol"])
         if bars is None or getattr(bars, "empty", False):
             continue
         images.append(render_trade_png(bars, trade, chart_dir / f"{trade['symbol']}-{trade['trade_id']}.png"))
-    html = build_html(day, watchlist, reality_audit(conn, day), log_health(log_text), journal_lessons(conn, day))
+    selected = _merge_watchlist(_watchlist_from_db(conn, day), watchlist)
+    closed = _closed_trades(conn, day)
+    audit = reality_audit(conn, day)
+    health = log_health(log_text)
+    lessons = journal_lessons(conn, day)
+    html = build_html(day, selected, audit, health, lessons, trades=closed, images=images)
+    interactive = chart_dir / INTERACTIVE_NAME
+    interactive.write_text(
+        build_interactive_html(day, selected, audit, health, lessons, closed, bars_by_symbol, trades),
+        encoding="utf-8",
+    )
     send_report(
         html,
         images,
@@ -239,6 +426,7 @@ def deliver_eod(
         subject=subject,
         environ=environ,
         http_client=http_client,
+        extra_files=[interactive],
     )
     return html
 
@@ -265,6 +453,319 @@ def _recipients(value) -> list[str]:
     if isinstance(value, str):
         return [part.strip() for part in value.split(",") if part.strip()]
     return [str(part).strip() for part in value if str(part).strip()]
+
+
+def _watchlist_from_db(conn, day) -> list[dict]:
+    rows = conn.execute(
+        """
+        SELECT symbol, similarity_score, allocated_capital, selection_reason_json
+        FROM daily_watchlist
+        WHERE date = ?
+        ORDER BY similarity_score DESC
+        """,
+        (day.isoformat(),),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def _merge_watchlist(stored: list[dict], selected: list[dict]) -> list[dict]:
+    by_symbol = {row["symbol"]: row for row in stored}
+    if not selected:
+        return stored
+    merged = []
+    for item in selected:
+        base = dict(by_symbol.get(item.get("symbol"), {}))
+        for key, value in item.items():
+            if value is None:
+                continue
+            base[key] = value
+        if item.get("symbol") in by_symbol and "selection_reason_json" not in item:
+            base["selection_reason_json"] = by_symbol[item["symbol"]].get("selection_reason_json")
+        base.setdefault("symbol", item.get("symbol"))
+        merged.append(base)
+    return merged
+
+
+def _closed_trades(conn, day) -> list[dict]:
+    rows = conn.execute(
+        """
+        SELECT trade_id, symbol, mode, side, qty, entry_price, exit_price, pnl_usd
+        FROM trades
+        WHERE date = ? AND exit_time IS NOT NULL
+        ORDER BY symbol, trade_id
+        """,
+        (day.isoformat(),),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def _trade_section(trades: list[dict] | None) -> str:
+    if trades is None:
+        return ""
+    if not trades:
+        return "<h2>Closed trades</h2><p>none</p>"
+    rows = "".join(_trade_row(trade) for trade in trades)
+    return (
+        "<h2>Closed trades</h2>"
+        "<table><tr><th>Symbol</th><th>Mode</th><th>Side</th><th>Qty</th><th>Entry</th>"
+        f"<th>Exit</th><th>PnL $</th><th>PnL %</th></tr>{rows}</table>"
+        f"<p>{_esc(_day_line(trades))}</p>"
+    )
+
+
+def _trade_row(trade: dict) -> str:
+    money, percent = _pnl_parts(trade)
+    qty = trade.get("qty")
+    qty_text = "qty missing" if qty is None else _esc(qty)
+    return (
+        f"<tr><td>{_esc(trade.get('symbol'))}</td><td>{_esc(trade.get('mode'))}</td>"
+        f"<td>{_esc(trade.get('side'))}</td><td>{qty_text}</td>"
+        f"<td>{_esc(_price_label(trade.get('entry_price')))}</td>"
+        f"<td>{_esc(_price_label(trade.get('exit_price')))}</td>"
+        f"<td>{_esc(money)}</td><td>{_esc(percent)}</td></tr>"
+    )
+
+
+def _pnl_parts(trade: dict) -> tuple[str, str]:
+    pnl = trade.get("pnl_usd")
+    money = "not stored" if pnl is None else _money(pnl)
+    qty = trade.get("qty")
+    entry = trade.get("entry_price")
+    if qty is None:
+        return money, "qty missing"
+    if entry is None:
+        return money, "entry price missing"
+    notional = float(entry) * float(qty)
+    if notional == 0 or pnl is None:
+        return money, "not stored"
+    return money, _pct(float(pnl) / notional * 100.0)
+
+
+def _day_line(trades: list[dict]) -> str:
+    book = [trade for trade in trades if str(trade.get("mode") or "") in {"paper", "live"}]
+    if not book:
+        return "Day PnL was not computed because no paper or live trade closed."
+    if any(trade.get("pnl_usd") is None for trade in book):
+        return "Day dollar PnL was not computed because a closed trade has no pnl_usd."
+    total = sum(float(trade["pnl_usd"]) for trade in book)
+    missing = [str(trade.get("symbol") or "unknown") for trade in book if trade.get("qty") is None]
+    if missing:
+        return (
+            f"Day PnL {_money(total)}. "
+            f"Day percent was not computed because qty is missing for {', '.join(missing)}."
+        )
+    missing_entry = [str(trade.get("symbol") or "unknown") for trade in book if trade.get("entry_price") is None]
+    if missing_entry:
+        return (
+            f"Day PnL {_money(total)}. "
+            f"Day percent was not computed because entry price is missing for {', '.join(missing_entry)}."
+        )
+    notional = sum(float(trade["entry_price"]) * float(trade["qty"]) for trade in book)
+    if notional == 0:
+        return f"Day PnL {_money(total)}. Day percent was not computed because entry notional is zero."
+    percent = total / notional * 100.0
+    return (
+        f"Day PnL {_money(total)} ({_pct(percent)}). "
+        "Percent is trade PnL divided by entry notional (price x qty)."
+    )
+
+
+def _watchlist_row(item: dict) -> str:
+    metrics = item.get("metrics") or {}
+    return (
+        f"<tr><td>{_esc(item.get('symbol'))}</td>"
+        f"<td>{_esc(_similarity(item.get('similarity_score')))}</td>"
+        f"<td>{_esc(_capital(item.get('allocated_capital')))}</td>"
+        f"<td>{_esc(_metric(metrics, 'adr_pct', 2, '%'))}</td>"
+        f"<td>{_esc(_metric(metrics, 'atr_5m_pct', 2, '%'))}</td>"
+        f"<td>{_esc(_metric(metrics, 'spread_pct', 4, '%'))}</td>"
+        f"<td>{_esc(_metric(metrics, 'dollar_volume', 0, '', commas=True))}</td>"
+        f"<td>{_esc(_metric(metrics, 'price', 2, '', commas=True))}</td>"
+        f"<td>{_esc(item.get('why'))}</td></tr>"
+    )
+
+
+def _image_html(images: list[Path]) -> str:
+    if not images:
+        return "<p>No trade charts for this session.</p>"
+    parts = []
+    for image in images:
+        alt = f"{image.stem} candles, volume, entry, exit, and trailing stop"
+        parts.append(f'<p><img src="cid:{_esc(image.stem)}" alt="{_esc(alt)}"></p>')
+    parts.append(
+        "<p>PNG charts in this email show candles, volume, the entry, the exit, and the trailing stop. "
+        "The attached interactive-report.html opens in a browser for zoom, pan, and hover.</p>"
+    )
+    return "".join(parts)
+
+
+def _enrich(item: dict) -> dict:
+    parsed = _reason(item.get("selection_reason_json"))
+    metrics = {}
+    if isinstance(item.get("metrics"), dict):
+        metrics.update(item["metrics"])
+    stored = parsed.get("metrics")
+    if isinstance(stored, dict):
+        for key, value in stored.items():
+            metrics.setdefault(key, value)
+    if not _metrics_present(metrics) and parsed.get("breakdown"):
+        metrics.update(_parse_breakdown(str(parsed["breakdown"])))
+    why = item.get("why") or parsed.get("why") or _why_from_metrics(item.get("symbol"), metrics)
+    item["metrics"] = metrics
+    item["why"] = why
+    return item
+
+
+def _reason(raw) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            loaded = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+        return loaded if isinstance(loaded, dict) else {}
+    return {}
+
+
+def _parse_breakdown(text: str) -> dict:
+    found = {}
+    for key, pattern in _BREAKDOWN_FIELDS:
+        match = pattern.search(text)
+        if match:
+            found[key] = float(match.group(1).replace(",", ""))
+    return found
+
+
+def _metrics_present(metrics: dict) -> bool:
+    return any(metrics.get(key) is not None for key, _pattern in _BREAKDOWN_FIELDS)
+
+
+def _why_from_metrics(symbol, metrics: dict) -> str:
+    name = symbol or "This name"
+    if not _metrics_present(metrics):
+        return f"{name}: DNA metrics were not stored."
+    return (
+        f"{name} passed the DNA filters. "
+        f"ADR {_metric(metrics, 'adr_pct', 2, '%')}, "
+        f"5-minute ATR {_metric(metrics, 'atr_5m_pct', 2, '%')}, "
+        f"spread {_metric(metrics, 'spread_pct', 4, '%')}, "
+        f"dollar volume {_metric(metrics, 'dollar_volume', 0, '', commas=True)}, "
+        f"price {_metric(metrics, 'price', 2, '', commas=True)}."
+    )
+
+
+def _chart_specs(bars_by_symbol: dict, trades: list[dict]) -> list[dict]:
+    import pandas as pd
+
+    specs = []
+    used: set[str] = set()
+    for index, trade in enumerate(trades):
+        bars = bars_by_symbol.get(trade.get("symbol"))
+        if bars is None or getattr(bars, "empty", True):
+            continue
+        frame = bars.copy()
+        frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True)
+        frame = frame.sort_values("timestamp")
+        candles = []
+        volume = []
+        seen: set[int] = set()
+        for row in frame.to_dict("records"):
+            stamp = int(_as_utc(row["timestamp"]).timestamp())
+            if stamp in seen:
+                continue
+            seen.add(stamp)
+            open_ = float(row["open"])
+            close = float(row["close"])
+            candles.append(
+                {
+                    "time": stamp,
+                    "open": open_,
+                    "high": float(row["high"]),
+                    "low": float(row["low"]),
+                    "close": close,
+                }
+            )
+            volume.append(
+                {
+                    "time": stamp,
+                    "value": float(row.get("volume") or 0),
+                    "color": "#26a69a" if close >= open_ else "#ef5350",
+                }
+            )
+        if not candles:
+            continue
+        stops = _stop_series(frame, trade)
+        markers = []
+        if trade.get("entry_time") is not None and trade.get("entry_price") is not None:
+            markers.append(
+                {
+                    "time": _snap(candles, trade["entry_time"]),
+                    "position": "belowBar",
+                    "color": "#15803d",
+                    "shape": "arrowUp",
+                    "text": f"Entry {float(trade['entry_price']):.2f}",
+                }
+            )
+        if trade.get("exit_time") is not None and trade.get("exit_price") is not None:
+            markers.append(
+                {
+                    "time": _snap(candles, trade["exit_time"]),
+                    "position": "aboveBar",
+                    "color": "#b91c1c",
+                    "shape": "arrowDown",
+                    "text": f"Exit {float(trade['exit_price']):.2f}",
+                }
+            )
+        markers.sort(key=lambda item: item["time"])
+        specs.append(
+            {
+                "id": _chart_id(trade, index, used),
+                "symbol": str(trade.get("symbol") or ""),
+                "candles": candles,
+                "volume": volume,
+                "stops": stops,
+                "markers": markers,
+            }
+        )
+    return specs
+
+
+def _stop_series(frame, trade: dict) -> list[dict]:
+    points = trade.get("stops")
+    if not points:
+        if trade.get("entry_price") is None:
+            return []
+        points = [(frame["timestamp"].iloc[0], trade["entry_price"])]
+    values = _stepped(frame["timestamp"], points)
+    stops = []
+    for stamp, value in zip(frame["timestamp"], values):
+        if isinstance(value, float) and math.isnan(value):
+            continue
+        unix = int(_as_utc(stamp).timestamp())
+        if stops and stops[-1]["time"] == unix:
+            stops[-1]["value"] = float(value)
+            continue
+        stops.append({"time": unix, "value": float(value)})
+    return stops
+
+
+def _chart_id(trade: dict, index: int, used: set[str]) -> str:
+    raw = str(trade.get("trade_id") or trade.get("symbol") or index)
+    cleaned = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in raw)
+    base = f"chart-{cleaned or index}"
+    candidate = base
+    suffix = 2
+    while candidate in used:
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+    used.add(candidate)
+    return candidate
+
+
+def _snap(candles: list[dict], stamp) -> int:
+    target = int(_as_utc(stamp).timestamp())
+    return min((row["time"] for row in candles), key=lambda item: abs(item - target))
 
 
 def _series(size: int, index: int | None, price) -> list[float]:
@@ -309,6 +810,49 @@ def _as_utc(value):
     if stamp.tzinfo is None:
         stamp = stamp.tz_localize("UTC")
     return stamp.tz_convert("UTC")
+
+
+def _money(value: float) -> str:
+    number = float(value)
+    sign = "+" if number > 0 else "-" if number < 0 else ""
+    return f"{sign}${abs(number):,.2f}"
+
+
+def _pct(value: float) -> str:
+    number = float(value)
+    sign = "+" if number > 0 else "-" if number < 0 else ""
+    return f"{sign}{abs(number):.2f}%"
+
+
+def _price_label(value) -> str:
+    if value is None:
+        return "not stored"
+    return f"{float(value):,.2f}"
+
+
+def _similarity(value) -> str:
+    if value is None:
+        return "not stored"
+    return f"{float(value):.2f}"
+
+
+def _capital(value) -> str:
+    if value is None:
+        return "not stored"
+    return f"${float(value):,.0f}"
+
+
+def _metric(metrics: dict, key: str, digits: int, suffix: str, commas: bool = False) -> str:
+    if key not in metrics or metrics[key] is None:
+        return "not stored"
+    number = float(metrics[key])
+    if commas and digits == 0:
+        text = f"{number:,.0f}"
+    elif commas:
+        text = f"{number:,.{digits}f}"
+    else:
+        text = f"{number:.{digits}f}"
+    return text + suffix
 
 
 def _esc(value) -> str:

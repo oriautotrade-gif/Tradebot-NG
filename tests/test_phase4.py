@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -464,6 +465,150 @@ def test_resend_is_used_when_the_key_is_set(tmp_path: Path):
     assert result["ok"] is True
     assert result["provider"] == "resend"
     assert result["status_code"] == 200
+
+
+def test_resend_email_includes_pnl_percent_explanation_and_chart(tmp_path: Path):
+    conn = connect(tmp_path / "rich.db")
+    reason = {
+        "text": "score",
+        "source": "quantitative",
+        "why": "NVDA passed the DNA filters because the spread is inside the cap.",
+        "metrics": {
+            "adr_pct": 4.14,
+            "atr_5m_pct": 0.36,
+            "spread_pct": 0.0151,
+            "dollar_volume": 36158970896,
+            "price": 150.66,
+        },
+    }
+    try:
+        conn.execute(
+            """
+            INSERT INTO daily_watchlist (
+                date, symbol, similarity_score, allocated_capital, selection_reason_json
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            ("2026-12-04", "NVDA", 76.94, 100000, json.dumps(reason)),
+        )
+        conn.execute(
+            """
+            INSERT INTO trades (
+                trade_id, mode, date, symbol, side, entry_time, entry_price, exit_time, exit_price,
+                qty, pnl_usd
+            ) VALUES ('NVDA-1', 'paper', '2026-12-04', 'NVDA', 'long', ?, 180.25, ?, 181.10, 50, 42.50)
+            """,
+            (DAY.isoformat(), (DAY + timedelta(minutes=5)).isoformat()),
+        )
+        conn.execute(
+            """
+            INSERT INTO trades (
+                trade_id, mode, date, symbol, side, entry_time, entry_price, exit_time, exit_price,
+                qty, pnl_usd
+            ) VALUES ('INTC-1', 'paper', '2026-12-04', 'INTC', 'long', ?, 42.10, ?, 41.70, NULL, -80)
+            """,
+            (DAY.isoformat(), (DAY + timedelta(minutes=5)).isoformat()),
+        )
+        rows = load_watchlist(conn, DAY.date(), SETTINGS)
+        bars = _candles()
+        trade = {
+            "trade_id": "NVDA-1",
+            "symbol": "NVDA",
+            "entry_time": DAY,
+            "entry_price": 180.25,
+            "exit_time": DAY + timedelta(minutes=5),
+            "exit_price": 181.10,
+            "stops": [(DAY, 179.8), (DAY + timedelta(minutes=3), 180.4)],
+        }
+        captured = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured["body"] = json.loads(request.content)
+            return httpx.Response(200, json={"id": "msg_test"})
+
+        class Boom:
+            def __init__(self, host, port):
+                raise AssertionError("SMTP was used")
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            html = deliver_eod(
+                now=datetime(2026, 12, 4, 16, 11, tzinfo=ET),
+                day=DAY.date(),
+                conn=conn,
+                bars_by_symbol={"NVDA": bars},
+                trades=[trade],
+                watchlist=rows,
+                log_text="[WATCHDOG_STALL] once",
+                chart_dir=tmp_path / "charts",
+                smtp_config=_smtp(),
+                smtp_factory=Boom,
+                settings=SETTINGS,
+                subject="[SAMPLE] Trading bot end of day",
+                environ={
+                    "RESEND_API_KEY": "re_test_key",
+                    "RESEND_FROM": "Breakout Bot <onboarding@resend.dev>",
+                },
+                http_client=client,
+            )
+    finally:
+        conn.close()
+    assert html is not None
+    body = captured["body"]
+    assert "0.47%" in body["html"]
+    assert "passed the DNA filters" in body["html"]
+    assert "qty missing" in body["html"]
+    assert "4.14%" in body["html"]
+    assert 'src="cid:' in body["html"]
+    html_files = [item for item in body["attachments"] if item["filename"].endswith(".html")]
+    assert len(html_files) == 1
+    assert "content_id" not in html_files[0]
+    decoded = base64.b64decode(html_files[0]["content"]).decode("utf-8")
+    assert 'class="interactive-chart"' in decoded
+    assert "lightweight-charts" in decoded
+    assert "subscribeCrosshairMove" in decoded
+    assert "0.47%" in decoded
+    assert "passed the DNA filters" in decoded
+    pngs = [item for item in body["attachments"] if item["filename"].endswith(".png")]
+    assert pngs and pngs[0]["content_id"] and pngs[0]["content"]
+    fallback = build_html(
+        DAY.date(),
+        [
+            {
+                "symbol": "INTC",
+                "similarity_score": 75.56,
+                "allocated_capital": 100000,
+                "selection_reason_json": json.dumps(
+                    {
+                        "breakdown": (
+                            "INTC similarity 75.6 | ADR 4.84% vs 4.00% | "
+                            "5m ATR 0.50% vs 0.45% | spread 0.0201% vs max 0.0800% | "
+                            "dollar volume 6,031,185,614 vs min 500,000,000 | price 63.18 in [15.00, 1000.00]"
+                        )
+                    }
+                ),
+            }
+        ],
+        [],
+        {"broker_errors": 0, "stalls": 0},
+        [],
+    )
+    assert "4.84%" in fallback
+    assert "6,031,185,614" in fallback
+    assert "passed the DNA filters" in fallback
+    from data_engine.metrics import SymbolWindowMetrics
+    from data_engine.screener import ScreenHit, selection_payload
+
+    hit = ScreenHit(
+        "NVDA",
+        76.94,
+        "NVDA similarity 76.9",
+        SymbolWindowMetrics("NVDA", 4.14, 0.36, 36158970896, 0.0151, 150.0, 151.0, 150.66),
+    )
+    payload = selection_payload(hit, SETTINGS.target_dna_profile, "score", "quantitative")
+    assert payload["source"] == "quantitative"
+    assert payload["breakdown"] == "NVDA similarity 76.9"
+    assert payload["metrics"]["spread_pct"] == 0.0151
+    assert "passed the DNA filters" in payload["why"]
+    close_handlers()
 
 
 def test_watchdog_timer_thresholds():
