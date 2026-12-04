@@ -1,0 +1,246 @@
+"""Watchlist streams, heartbeat watchdog, and the paper/live switch.
+
+`connect_broker` is the only place that builds Alpaca clients. Tests pass their
+own factories and never open a socket. `run` is not called from tests.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from datetime import datetime, time
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from alpaca.data.enums import DataFeed
+from alpaca.data.live.stock import StockDataStream
+from alpaca.trading.client import TradingClient
+from alpaca.trading.stream import TradingStream
+
+from config.config_manager import Settings
+from live_trader.risk_manager import RiskManager
+from live_trader.symbol_trader import SymbolTrader, TradeParams, params_from_json
+from utils.logger import emit_log
+
+PAPER_KEY = "ALPACA_PAPER_API_KEY"
+PAPER_SECRET = "ALPACA_PAPER_SECRET_KEY"
+LIVE_KEY = "ALPACA_LIVE_API_KEY"
+LIVE_SECRET = "ALPACA_LIVE_SECRET_KEY"
+
+
+class LiveKeysMissing(RuntimeError):
+    """Live mode was selected and the live key pair is empty."""
+
+
+class HeartbeatWatchdog:
+    """Pulse every 60s in the session. A silent socket longer than 60s is a stall."""
+
+    def __init__(self, pulse_sec: float = 60.0, stall_sec: float = 60.0) -> None:
+        self.pulse_sec = pulse_sec
+        self.stall_sec = stall_sec
+        self.started: datetime | None = None
+        self.last_pulse: datetime | None = None
+        self.last_tick: datetime | None = None
+
+    def note_tick(self, now: datetime) -> None:
+        self.last_tick = now
+
+    def mark_pulse(self, now: datetime) -> None:
+        self.last_pulse = now
+
+    def pulse_due(self, now: datetime, market_open: bool) -> bool:
+        if not market_open:
+            return False
+        if self.started is None:
+            self.started = now
+            return False
+        anchor = self.last_pulse or self.started
+        return (now - anchor).total_seconds() >= self.pulse_sec
+
+    def stalled(self, now: datetime, market_open: bool) -> bool:
+        if not market_open or self.last_tick is None:
+            return False
+        return (now - self.last_tick).total_seconds() > self.stall_sec
+
+
+def in_market_hours(now: datetime, settings: Settings) -> bool:
+    zone = ZoneInfo(settings.trading_hours.timezone)
+    local = now.astimezone(zone)
+    start = _clock(settings.trading_hours.start)
+    end = _clock(settings.trading_hours.end)
+    return start <= local.time() < end
+
+
+def connect_broker(
+    settings: Settings,
+    environ: dict,
+    *,
+    client_cls=TradingClient,
+    data_cls=StockDataStream,
+    trade_cls=TradingStream,
+):
+    """Build the trading client and the two websockets. Refuses an empty live pair."""
+    key_name, secret_name = (LIVE_KEY, LIVE_SECRET) if settings.trading_environment == "live" else (PAPER_KEY, PAPER_SECRET)
+    key = str(environ.get(key_name) or "").strip()
+    secret = str(environ.get(secret_name) or "").strip()
+    if settings.trading_environment == "live" and (not key or not secret):
+        raise LiveKeysMissing("live keys are empty")
+    if not key or not secret:
+        raise LiveKeysMissing("paper keys are empty")
+    paper = settings.trading_environment == "paper"
+    client = client_cls(api_key=key, secret_key=secret, paper=paper)
+    data_stream = data_cls(api_key=key, secret_key=secret, feed=DataFeed.SIP)
+    trade_stream = trade_cls(api_key=key, secret_key=secret, paper=paper)
+    return client, data_stream, trade_stream
+
+
+def load_watchlist(conn, day, settings: Settings) -> list[dict]:
+    rows = conn.execute(
+        """
+        SELECT symbol, optimized_params_json, similarity_score, allocated_capital
+        FROM daily_watchlist
+        WHERE date = ?
+        ORDER BY similarity_score DESC
+        LIMIT ?
+        """,
+        (day.isoformat(), settings.max_daily_stocks),
+    ).fetchall()
+    loaded = []
+    for row in rows:
+        loaded.append(
+            {
+                "symbol": row["symbol"],
+                "params": params_from_json(row["optimized_params_json"]),
+                "similarity_score": row["similarity_score"],
+                "allocated_capital": row["allocated_capital"],
+            }
+        )
+    return loaded
+
+
+class LiveEngine:
+    def __init__(
+        self,
+        settings: Settings,
+        risk: RiskManager,
+        traders: list[SymbolTrader],
+        data_stream,
+        trade_stream,
+        *,
+        data_factory,
+        trade_factory,
+        log_dir: Path | None = None,
+        symbols: list[str] | None = None,
+        watchdog: HeartbeatWatchdog | None = None,
+    ) -> None:
+        self.settings = settings
+        self.risk = risk
+        self.traders = traders
+        self.by_symbol = {trader.symbol: trader for trader in traders}
+        self.data_stream = data_stream
+        self.trade_stream = trade_stream
+        self.data_factory = data_factory
+        self.trade_factory = trade_factory
+        self.log_dir = log_dir
+        self.symbols = symbols if symbols is not None else [trader.symbol for trader in traders]
+        self.watchdog = watchdog or HeartbeatWatchdog()
+        self.reconnect_count = 0
+
+    def subscribe(self) -> None:
+        if not self.symbols:
+            return
+        self.data_stream.subscribe_quotes(self.on_quote, *self.symbols)
+        self.data_stream.subscribe_bars(self.on_bar, *self.symbols)
+        self.trade_stream.subscribe_trade_updates(self.on_trade_update)
+
+    def on_quote(self, quote) -> None:
+        symbol = str(getattr(quote, "symbol", "")).upper()
+        now = getattr(quote, "timestamp", None)
+        if now is not None:
+            self.watchdog.note_tick(now)
+        trader = self.by_symbol.get(symbol)
+        if trader is None or now is None:
+            return
+        trader.on_quote(float(quote.bid), float(quote.ask), now)
+
+    def on_bar(self, bar) -> None:
+        now = getattr(bar, "timestamp", None)
+        if now is not None:
+            self.watchdog.note_tick(now)
+        trader = self.by_symbol.get(str(getattr(bar, "symbol", "")).upper())
+        if trader is not None and trader.day_open <= 0:
+            trader.day_open = float(getattr(bar, "open", 0.0) or 0.0)
+
+    def on_trade_update(self, update) -> None:
+        now = getattr(update, "timestamp", None)
+        if now is not None:
+            self.watchdog.note_tick(now)
+
+    def note_tick(self, now: datetime) -> None:
+        self.watchdog.note_tick(now)
+
+    def poll(self, now: datetime) -> None:
+        market = in_market_hours(now, self.settings)
+        if self.watchdog.pulse_due(now, market):
+            emit_log("live_trader", "INFO", "health pulse", log_dir=self.log_dir)
+            self.watchdog.mark_pulse(now)
+        if self.watchdog.stalled(now, market):
+            emit_log(
+                "live_trader",
+                "WARNING",
+                "[WATCHDOG_STALL] no market ticks",
+                event_type="watchdog_stall",
+                log_dir=self.log_dir,
+            )
+            self.reconnect()
+            self.watchdog.note_tick(now)
+
+    def reconnect(self) -> None:
+        for stream in (self.data_stream, self.trade_stream):
+            stop = getattr(stream, "stop", None)
+            if stop is not None:
+                stop()
+        self.data_stream = self.data_factory()
+        self.trade_stream = self.trade_factory()
+        self.subscribe()
+        self._launch(self.data_stream)
+        self._launch(self.trade_stream)
+        self.reconnect_count += 1
+
+    def _launch(self, stream) -> None:
+        runner = getattr(stream, "run", None)
+        if runner is None:
+            return
+        threading.Thread(target=runner, name="market-stream", daemon=True).start()
+
+    def apply_equity(self, equity: float, now: datetime) -> None:
+        snapshot = self.risk.mark(equity)
+        if not snapshot.flatten:
+            return
+        for trader in self.traders:
+            trader.flatten(trader.bid, trader.ask, now, snapshot.reason)
+            if snapshot.halt_entries:
+                trader.halt()
+
+
+def build_traders(rows: list[dict], settings: Settings, risk: RiskManager, client, db_path, log_dir) -> list[SymbolTrader]:
+    traders = []
+    for row in rows:
+        params = row["params"] if isinstance(row["params"], TradeParams) else params_from_json(json.dumps(row["params"]))
+        traders.append(
+            SymbolTrader(
+                row["symbol"],
+                settings,
+                risk,
+                client,
+                params,
+                db_path=db_path,
+                log_dir=log_dir,
+            )
+        )
+    return traders
+
+
+def _clock(value: str) -> time:
+    hour, minute = value.split(":")
+    return time(int(hour), int(minute))

@@ -1,0 +1,456 @@
+"""Live engine with a mocked broker. No sockets and no real orders."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import pytest
+from alpaca.data.enums import DataFeed
+from alpaca.trading.enums import OrderSide, TimeInForce
+from alpaca.trading.requests import LimitOrderRequest, MarketOrderRequest, ReplaceOrderRequest, StopOrderRequest
+
+from config.config_manager import load_settings
+from db.database import connect
+from live_trader.engine import HeartbeatWatchdog, LiveEngine, LiveKeysMissing, connect_broker, in_market_hours, load_watchlist
+from live_trader.eod_reporter import build_html, deliver_eod, eod_ready, render_trade_png
+from live_trader.risk_manager import RiskManager
+from live_trader.symbol_trader import SymbolTrader, TradeParams, submit_order
+from utils.logger import close_handlers
+
+ET = ZoneInfo("America/New_York")
+DAY = datetime(2026, 12, 4, 10, 0, tzinfo=ET)
+SETTINGS = load_settings()
+
+
+class Broker:
+    def __init__(self) -> None:
+        self.submitted = []
+        self.replaced = []
+        self.cancelled = []
+        self._n = 0
+
+    def submit_order(self, request):
+        self._n += 1
+        self.submitted.append(request)
+        return SimpleNamespace(id=f"00000000-0000-0000-0000-{self._n:012d}")
+
+    def replace_order_by_id(self, order_id, order_data):
+        self.replaced.append((order_id, order_data))
+        return SimpleNamespace(id=order_id)
+
+    def cancel_order_by_id(self, order_id):
+        self.cancelled.append(order_id)
+
+
+class Stream:
+    def __init__(self) -> None:
+        self.quotes = ()
+        self.bars = ()
+        self.updates = None
+        self.stopped = False
+
+    def subscribe_quotes(self, handler, *symbols):
+        self.quotes = symbols
+
+    def subscribe_bars(self, handler, *symbols):
+        self.bars = symbols
+
+    def subscribe_trade_updates(self, handler):
+        self.updates = handler
+
+    def stop(self):
+        self.stopped = True
+
+
+def _trader(tmp_path: Path, risk: RiskManager | None = None, **params) -> tuple[SymbolTrader, Broker, RiskManager]:
+    broker = Broker()
+    manager = risk or RiskManager(SETTINGS, 100_000)
+    trader = SymbolTrader(
+        "NVDA",
+        SETTINGS,
+        manager,
+        broker,
+        TradeParams(**params),
+        db_path=tmp_path / "phase4.db",
+        log_dir=tmp_path,
+    )
+    return trader, broker, manager
+
+
+def test_orders_are_market_and_stop_market_only(tmp_path: Path):
+    trader, broker, _risk = _trader(tmp_path, initial_stop_offset_pct=0.30)
+    assert trader.request_entry("long", 100.0, 100.02, 100.0, 100_000, DAY)
+    trader.on_entry_fill(100.05, 100.0, 100.02, DAY)
+    assert [type(order) for order in broker.submitted] == [MarketOrderRequest, StopOrderRequest]
+    assert all(order.time_in_force == TimeInForce.DAY for order in broker.submitted)
+    assert broker.submitted[0].side == OrderSide.BUY
+    assert broker.submitted[1].side == OrderSide.SELL
+    limited = LimitOrderRequest(
+        symbol="NVDA",
+        qty=1,
+        side=OrderSide.BUY,
+        time_in_force=TimeInForce.DAY,
+        limit_price=100,
+    )
+    with pytest.raises(TypeError):
+        submit_order(broker, limited, "NVDA", "nope", tmp_path)
+    source = "\n".join(path.read_text(encoding="utf-8") for path in Path("live_trader").glob("*.py"))
+    assert "LimitOrderRequest" not in source
+    assert "StopLimitOrderRequest" not in source
+    close_handlers()
+
+
+def test_trailing_replace_is_async_and_trades_are_persisted(tmp_path: Path):
+    trader, broker, _risk = _trader(tmp_path, initial_stop_offset_pct=0.30, trailing_step_pct=0.20, stop_update_delay_sec=0)
+
+    async def scenario():
+        trader.request_entry("long", 100.0, 100.02, 100.0, 100_000, DAY)
+        trader.on_entry_fill(100.0, 100.0, 100.02, DAY)
+        trader.on_quote(100.25, 100.27, DAY)
+        assert broker.replaced == []
+        await trader._stop_task
+
+    asyncio.run(scenario())
+    order_id, replacement = broker.replaced[0]
+    assert order_id == trader.stop_order_id
+    assert isinstance(replacement, ReplaceOrderRequest)
+    assert replacement.stop_price == 100.0
+    assert replacement.limit_price is None
+    conn = connect(tmp_path / "phase4.db")
+    try:
+        trade = conn.execute("SELECT mode, symbol FROM trades").fetchone()
+        events = [row["event_type"] for row in conn.execute("SELECT event_type FROM trade_events ORDER BY id")]
+    finally:
+        conn.close()
+    assert trade["mode"] == "paper"
+    assert trade["symbol"] == "NVDA"
+    assert events[:2] == ["entry", "stop_set"]
+    assert "stop_update" in events
+    text = (tmp_path / "orders.log").read_text(encoding="utf-8")
+    assert "market entry" in text
+    assert "stop updated" in text
+    close_handlers()
+
+
+def test_spread_and_overextension_block_entry(tmp_path: Path):
+    trader, broker, _risk = _trader(tmp_path, overextension_pct=5.0)
+    assert trader.request_entry("long", 100.0, 100.20, 100.0, 100_000, DAY) is False
+    assert trader.request_entry("long", 106.0, 106.02, 100.0, 100_000, DAY) is False
+    assert broker.submitted == []
+    assert trader.state.value == "IDLE"
+    close_handlers()
+
+
+def test_concurrency_cap_gives_the_one_slot_full_capital(tmp_path: Path):
+    risk = RiskManager(SETTINGS, 100_000)
+    first, broker, _risk = _trader(tmp_path, risk=risk)
+    second = SymbolTrader("INTC", SETTINGS, risk, broker, TradeParams(), db_path=tmp_path / "phase4.db", log_dir=tmp_path)
+    assert SETTINGS.max_concurrent_positions == 1
+    assert first.request_entry("long", 100.0, 100.0, 100.0, 100_000, DAY)
+    assert first.qty * 100.0 == 100_000
+    assert second.request_entry("long", 50.0, 50.0, 50.0, 100_000, DAY) is False
+    assert second.state.value == "IDLE"
+    capped = RiskManager(SETTINGS, 100_000)
+    capped.trades_today = SETTINGS.max_trades_per_day
+    denied, quiet_day, _risk = _trader(tmp_path / "capped", risk=capped)
+    assert denied.request_entry("long", 100.0, 100.0, 100.0, 100_000, DAY) is False
+    assert quiet_day.submitted == []
+    tiny = RiskManager(SETTINGS, 100_000)
+    blocked, quiet, _risk = _trader(tmp_path / "tiny", risk=tiny)
+    assert blocked.request_entry("long", 100.0, 100.0, 100.0, 1_000, DAY) is False
+    assert quiet.submitted == []
+    close_handlers()
+
+
+def test_profit_target_flattens_and_locks_entries(tmp_path: Path):
+    risk = RiskManager(SETTINGS, 100_000)
+    held, broker, _risk = _trader(tmp_path, risk=risk)
+    other = SymbolTrader("INTC", SETTINGS, risk, broker, TradeParams(), db_path=tmp_path / "phase4.db", log_dir=tmp_path)
+    held.request_entry("long", 100.0, 100.0, 100.0, 100_000, DAY)
+    held.on_entry_fill(100.0, 100.0, 100.0, DAY)
+    engine = LiveEngine(
+        SETTINGS,
+        risk,
+        [held, other],
+        Stream(),
+        Stream(),
+        data_factory=Stream,
+        trade_factory=Stream,
+        log_dir=tmp_path,
+    )
+    engine.apply_equity(102_000, DAY)
+    assert risk.entries_halted is True
+    assert risk.trading_halted is False
+    assert held.state.value == "EXITING"
+    assert type(broker.submitted[-1]) is MarketOrderRequest
+    assert broker.submitted[-1].side == OrderSide.SELL
+    assert other.state.value == "HALTED"
+    assert other.request_entry("long", 50.0, 50.0, 50.0, 100_000, DAY) is False
+    loss = RiskManager(SETTINGS, 100_000)
+    snapshot = loss.mark(98_500)
+    assert snapshot.halt_trading is True
+    assert snapshot.flatten is True
+    assert snapshot.reason == "max_daily_loss"
+    close_handlers()
+
+
+def test_watchdog_stall_reconnects_during_market_hours(tmp_path: Path):
+    created = []
+
+    def factory():
+        stream = Stream()
+        created.append(stream)
+        return stream
+
+    data = Stream()
+    trades = Stream()
+    engine = LiveEngine(
+        SETTINGS,
+        RiskManager(SETTINGS, 100_000),
+        [],
+        data,
+        trades,
+        data_factory=factory,
+        trade_factory=factory,
+        log_dir=tmp_path,
+        symbols=["NVDA", "INTC"],
+    )
+    engine.subscribe()
+    assert data.quotes == ("NVDA", "INTC")
+    assert data.bars == ("NVDA", "INTC")
+    assert trades.updates is not None
+    start = DAY
+    assert in_market_hours(start, SETTINGS) is True
+    engine.note_tick(start)
+    engine.poll(start)
+    engine.poll(start + timedelta(seconds=61))
+    alerts = (tmp_path / "errors_and_alerts.log").read_text(encoding="utf-8")
+    assert "[WATCHDOG_STALL]" in alerts
+    assert "watchdog_stall" in alerts
+    assert engine.reconnect_count == 1
+    assert data.stopped is True
+    assert trades.stopped is True
+    assert created[-2].quotes == ("NVDA", "INTC")
+    evening = datetime(2026, 12, 4, 20, 0, tzinfo=ET)
+    quiet = LiveEngine(
+        SETTINGS,
+        RiskManager(SETTINGS, 100_000),
+        [],
+        Stream(),
+        Stream(),
+        data_factory=factory,
+        trade_factory=factory,
+        log_dir=tmp_path / "night",
+        symbols=["NVDA"],
+    )
+    quiet.note_tick(evening - timedelta(minutes=5))
+    quiet.poll(evening)
+    assert quiet.reconnect_count == 0
+    pulse = (tmp_path / "live_trader.log").read_text(encoding="utf-8")
+    assert "health pulse" in pulse
+    close_handlers()
+
+
+def test_paper_live_switch_refuses_empty_live_keys():
+    class Recorder:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            Recorder.built.append(kwargs)
+
+    Recorder.built = []
+    paper = SETTINGS.model_copy(update={"trading_environment": "paper"})
+    connect_broker(
+        paper,
+        {"ALPACA_PAPER_API_KEY": "paper-key", "ALPACA_PAPER_SECRET_KEY": "paper-secret"},
+        client_cls=Recorder,
+        data_cls=Recorder,
+        trade_cls=Recorder,
+    )
+    assert Recorder.built[0]["paper"] is True
+    assert Recorder.built[1]["feed"] == DataFeed.SIP
+    assert Recorder.built[2]["paper"] is True
+
+    class Boom:
+        def __init__(self, **kwargs):
+            raise AssertionError("broker client was constructed")
+
+    live = SETTINGS.model_copy(update={"trading_environment": "live"})
+    with pytest.raises(LiveKeysMissing, match="live keys are empty"):
+        connect_broker(
+            live,
+            {"ALPACA_LIVE_API_KEY": "", "ALPACA_LIVE_SECRET_KEY": "   "},
+            client_cls=Boom,
+            data_cls=Boom,
+            trade_cls=Boom,
+        )
+    Recorder.built.clear()
+    connect_broker(
+        live,
+        {"ALPACA_LIVE_API_KEY": "live-key", "ALPACA_LIVE_SECRET_KEY": "live-secret"},
+        client_cls=Recorder,
+        data_cls=Recorder,
+        trade_cls=Recorder,
+    )
+    assert Recorder.built[0]["paper"] is False
+    assert Recorder.built[2]["paper"] is False
+
+
+def test_watchlist_is_capped_and_eod_report_is_mocked(tmp_path: Path):
+    conn = connect(tmp_path / "eod.db")
+    try:
+        for offset, symbol in enumerate(["NVDA", "INTC", "AMD", "META", "TSLA"]):
+            conn.execute(
+                """
+                INSERT INTO daily_watchlist (
+                    date, symbol, similarity_score, allocated_capital, optimized_params_json
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                ("2026-12-04", symbol, 90 - offset, 100000, json.dumps({"overextension_pct": 3})),
+            )
+        conn.execute(
+            """
+            INSERT INTO trades (
+                trade_id, mode, date, symbol, side, entry_time, entry_price, exit_time, exit_price,
+                qty, pnl_usd, pnl_pct
+            ) VALUES ('NVDA-1', 'paper', '2026-12-04', 'NVDA', 'long', ?, 100, ?, 101, 10, 10, 1)
+            """,
+            (DAY.isoformat(), (DAY + timedelta(minutes=5)).isoformat()),
+        )
+        conn.execute(
+            """
+            INSERT INTO trades (
+                trade_id, mode, date, symbol, side, entry_time, entry_price, exit_time, exit_price,
+                qty, pnl_usd, pnl_pct
+            ) VALUES ('NVDA-bt', 'backtest', '2026-12-04', 'NVDA', 'long', ?, 100, ?, 102, 10, 20, 2)
+            """,
+            (DAY.isoformat(), (DAY + timedelta(minutes=5)).isoformat()),
+        )
+        conn.execute(
+            """
+            INSERT INTO learning_journal (date, mode, ai_postmortem_summary)
+            VALUES ('2026-12-04', 'paper', 'keep the stop wider')
+            """
+        )
+        rows = load_watchlist(conn, DAY.date(), SETTINGS)
+        assert [row["symbol"] for row in rows] == ["NVDA", "INTC", "AMD", "META"]
+        assert len(rows) == SETTINGS.max_daily_stocks
+        bars = _candles()
+        trade = {
+            "trade_id": "NVDA-1",
+            "symbol": "NVDA",
+            "entry_time": DAY,
+            "entry_price": 100.0,
+            "exit_time": DAY + timedelta(minutes=5),
+            "exit_price": 101.0,
+            "stops": [(DAY, 99.5), (DAY + timedelta(minutes=3), 100.2)],
+        }
+        chart = render_trade_png(bars, trade, tmp_path / "charts" / "NVDA-1.png")
+        assert chart.read_bytes().startswith(b"\x89PNG")
+
+        class Mail:
+            sent = []
+            logins = []
+
+            def __init__(self, host, port):
+                self.host = host
+                self.port = port
+
+            def login(self, user, password):
+                Mail.logins.append((user, password))
+
+            def send_message(self, message):
+                Mail.sent.append(message)
+
+            def quit(self):
+                return None
+
+        early = datetime(2026, 12, 4, 16, 9, tzinfo=ET)
+        assert eod_ready(early) is False
+        skipped = deliver_eod(
+            now=early,
+            day=DAY.date(),
+            conn=conn,
+            bars_by_symbol={"NVDA": bars},
+            trades=[trade],
+            watchlist=rows,
+            log_text="[WATCHDOG_STALL] once\nbroker rejected order",
+            chart_dir=tmp_path / "charts",
+            smtp_config=_smtp(),
+            smtp_factory=Mail,
+            settings=SETTINGS,
+        )
+        assert skipped is None
+        assert Mail.sent == []
+        html = deliver_eod(
+            now=datetime(2026, 12, 4, 16, 11, tzinfo=ET),
+            day=DAY.date(),
+            conn=conn,
+            bars_by_symbol={"NVDA": bars},
+            trades=[trade],
+            watchlist=rows,
+            log_text="[WATCHDOG_STALL] once\nbroker rejected order",
+            chart_dir=tmp_path / "charts",
+            smtp_config=_smtp(),
+            smtp_factory=Mail,
+            settings=SETTINGS,
+        )
+    finally:
+        conn.close()
+    assert html is not None
+    assert "Reality audit" in html
+    assert "Log health" in html
+    assert "keep the stop wider" in html
+    assert "NVDA" in html
+    assert "stalls 2" in html or "stalls 1" in html
+    assert len(Mail.sent) == 1
+    assert Mail.logins == [("report@example.com", "test-pass")]
+    payload = Mail.sent[0].as_string()
+    assert "NVDA-1.png" in payload
+    assert "test-pass" not in html
+    preview = build_html(DAY.date(), rows, [], {"broker_errors": 0, "stalls": 0}, [])
+    assert "Watchlist" in preview
+    close_handlers()
+
+
+def test_watchdog_timer_thresholds():
+    watchdog = HeartbeatWatchdog()
+    start = DAY
+    assert watchdog.pulse_due(start, True) is False
+    assert watchdog.pulse_due(start + timedelta(seconds=60), True) is True
+    watchdog.note_tick(start)
+    assert watchdog.stalled(start + timedelta(seconds=60), True) is False
+    assert watchdog.stalled(start + timedelta(seconds=61), True) is True
+    assert watchdog.stalled(start + timedelta(seconds=120), False) is False
+
+
+def _candles() -> pd.DataFrame:
+    rows = []
+    for minute in range(12):
+        price = 100 + minute * 0.1
+        rows.append(
+            {
+                "timestamp": DAY + timedelta(minutes=minute),
+                "open": price,
+                "high": price + 0.2,
+                "low": price - 0.2,
+                "close": price + 0.05,
+                "volume": 1_000,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _smtp() -> dict:
+    return {
+        "host": "smtp.example.com",
+        "port": 587,
+        "user": "report@example.com",
+        "password": "test-pass",
+        "recipient": "ori@example.com",
+    }

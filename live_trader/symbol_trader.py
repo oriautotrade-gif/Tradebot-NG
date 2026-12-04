@@ -1,0 +1,396 @@
+"""One symbol: market entry, stop-market protection, delayed trailing replace."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime
+from enum import Enum
+from pathlib import Path
+
+from alpaca.trading.enums import OrderSide, TimeInForce
+from alpaca.trading.requests import MarketOrderRequest, ReplaceOrderRequest, StopOrderRequest
+
+from db.database import connect
+from live_trader.risk_manager import RiskManager
+from utils.logger import emit_log
+
+
+class TraderState(str, Enum):
+    IDLE = "IDLE"
+    ENTERING = "ENTERING"
+    IN_POSITION = "IN_POSITION"
+    EXITING = "EXITING"
+    COOLDOWN = "COOLDOWN"
+    HALTED = "HALTED"
+
+
+@dataclass(frozen=True)
+class TradeParams:
+    timeframe: str = "5m"
+    open_buffer_mins: int = 5
+    overextension_pct: float = 5.0
+    min_rvol: float = 0.8
+    initial_stop_offset_pct: float = 0.30
+    trailing_step_pct: float = 0.20
+    stop_update_delay_sec: int = 2
+
+
+def params_from_json(payload: str | None) -> TradeParams:
+    raw = json.loads(payload or "{}")
+    known = TradeParams.__dataclass_fields__
+    return TradeParams(**{key: raw[key] for key in known if key in raw})
+
+
+def spread_pct(bid: float, ask: float) -> float:
+    mid = (bid + ask) / 2.0
+    if mid <= 0 or ask < bid:
+        return math.inf
+    return (ask - bid) / mid * 100.0
+
+
+def move_exceeds(bid: float, ask: float, day_open: float, limit_pct: float, swing: float | None = None) -> bool:
+    mid = (bid + ask) / 2.0
+    if day_open > 0 and abs(mid - day_open) / day_open * 100.0 > limit_pct:
+        return True
+    if swing is not None and swing > 0 and abs(mid - swing) / swing * 100.0 > limit_pct:
+        return True
+    return False
+
+
+def submit_order(client, request, symbol: str, message: str, log_dir: Path | None):
+    """Market and stop-market only. Limit and stop-limit never leave this process."""
+    if type(request) not in (MarketOrderRequest, StopOrderRequest):
+        raise TypeError("only market and stop-market orders are allowed")
+    if request.time_in_force != TimeInForce.DAY:
+        raise ValueError("time_in_force must be DAY")
+    started = time.perf_counter()
+    try:
+        order = client.submit_order(request)
+    except Exception as exc:
+        emit_log(
+            "orders",
+            "ERROR",
+            "broker rejected order",
+            symbol=symbol,
+            event_type="broker_api_rejection",
+            context={"error": type(exc).__name__},
+            log_dir=log_dir,
+        )
+        raise
+    latency_ms = (time.perf_counter() - started) * 1000.0
+    emit_log("orders", "INFO", message, symbol=symbol, latency_ms=latency_ms, log_dir=log_dir)
+    return order
+
+
+class SymbolTrader:
+    def __init__(
+        self,
+        symbol: str,
+        settings,
+        risk: RiskManager,
+        client,
+        params: TradeParams,
+        *,
+        db_path: Path | None = None,
+        log_dir: Path | None = None,
+        max_spread_pct: float | None = None,
+    ) -> None:
+        self.symbol = symbol.upper()
+        self.settings = settings
+        self.risk = risk
+        self.client = client
+        self.params = params
+        self.db_path = db_path
+        self.log_dir = log_dir
+        self.max_spread_pct = (
+            settings.target_dna_profile.max_spread_pct if max_spread_pct is None else max_spread_pct
+        )
+        self.mode = settings.trading_environment
+        self.state = TraderState.IDLE
+        self.side: str | None = None
+        self.qty = 0.0
+        self.entry_price = 0.0
+        self.entry_bid = 0.0
+        self.entry_ask = 0.0
+        self.entry_time: datetime | None = None
+        self.stop_price = 0.0
+        self.stop_order_id: str | None = None
+        self.trade_id: str | None = None
+        self.extreme = 0.0
+        self.steps_armed = 0
+        self.pending_stop: float | None = None
+        self._stop_task = None
+        self._bg_loop: asyncio.AbstractEventLoop | None = None
+        self.bid = 0.0
+        self.ask = 0.0
+        self.day_open = 0.0
+
+    def request_entry(
+        self,
+        side: str,
+        bid: float,
+        ask: float,
+        day_open: float,
+        available_capital: float,
+        now: datetime,
+        swing: float | None = None,
+    ) -> bool:
+        self.bid = bid
+        self.ask = ask
+        self.day_open = day_open
+        if self.state != TraderState.IDLE:
+            return False
+        if side not in ("long", "short"):
+            raise ValueError("side must be long or short")
+        if spread_pct(bid, ask) > self.max_spread_pct:
+            self._signal("entry rejected", {"reason": "spread"})
+            return False
+        if move_exceeds(bid, ask, day_open, self.params.overextension_pct, swing):
+            self._signal("entry rejected", {"reason": "overextension"})
+            return False
+        plan = self.risk.plan_entry(ask if side == "long" else bid, available_capital)
+        if not plan.allowed:
+            self._signal("entry rejected", {"reason": plan.reason})
+            return False
+        order_side = OrderSide.BUY if side == "long" else OrderSide.SELL
+        request = MarketOrderRequest(
+            symbol=self.symbol,
+            qty=plan.qty,
+            side=order_side,
+            time_in_force=TimeInForce.DAY,
+        )
+        submit_order(self.client, request, self.symbol, "market entry", self.log_dir)
+        self.risk.note_open()
+        self.state = TraderState.ENTERING
+        self.side = side
+        self.qty = plan.qty
+        self._signal("entry signal", {"side": side, "qty": plan.qty})
+        return True
+
+    def on_entry_fill(self, price: float, bid: float, ask: float, now: datetime) -> None:
+        if self.state != TraderState.ENTERING or self.side is None:
+            return
+        offset = self.params.initial_stop_offset_pct / 100.0
+        if self.side == "long":
+            stop = round(bid * (1.0 - offset), 2)
+            exit_side = OrderSide.SELL
+        else:
+            stop = round(ask * (1.0 + offset), 2)
+            exit_side = OrderSide.BUY
+        request = StopOrderRequest(
+            symbol=self.symbol,
+            qty=self.qty,
+            side=exit_side,
+            time_in_force=TimeInForce.DAY,
+            stop_price=stop,
+        )
+        order = submit_order(self.client, request, self.symbol, "stop submitted", self.log_dir)
+        self.stop_order_id = str(order.id)
+        self.stop_price = stop
+        self.entry_price = price
+        self.entry_bid = bid
+        self.entry_ask = ask
+        self.entry_time = now
+        self.extreme = bid if self.side == "long" else ask
+        self.steps_armed = 0
+        self.trade_id = f"{self.symbol}-{now.date().isoformat()}-{uuid.uuid4().hex[:8]}"
+        self.state = TraderState.IN_POSITION
+        self._insert_trade(now)
+        self._event(now, "entry", price, bid, ask, None, self.side)
+        self._event(now, "stop_set", stop, bid, ask, stop, "initial stop")
+        emit_log("orders", "INFO", "entry fill", symbol=self.symbol, log_dir=self.log_dir)
+
+    def on_quote(self, bid: float, ask: float, now: datetime) -> None:
+        self.bid = bid
+        self.ask = ask
+        if self.state != TraderState.IN_POSITION or self.entry_price <= 0:
+            return
+        step = self.params.trailing_step_pct / 100.0
+        if step <= 0:
+            return
+        if self.side == "long":
+            self.extreme = max(self.extreme, bid)
+            gain = self.extreme / self.entry_price - 1.0
+        else:
+            self.extreme = min(self.extreme, ask)
+            gain = (self.entry_price / self.extreme - 1.0) if self.extreme > 0 else 0.0
+        steps = int(gain / step)
+        if steps <= self.steps_armed:
+            return
+        self.steps_armed = steps
+        moved = (steps - 1) * step
+        if self.side == "long":
+            proposed = round(self.entry_price * (1.0 + moved), 2)
+            improves = proposed > self.stop_price
+        else:
+            proposed = round(self.entry_price * (1.0 - moved), 2)
+            improves = proposed < self.stop_price
+        if not improves:
+            return
+        self.pending_stop = proposed
+        self._schedule_stop()
+
+    def _schedule_stop(self) -> None:
+        if self._stop_task is not None and not self._stop_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = self._background_loop()
+            self._stop_task = asyncio.run_coroutine_threadsafe(self._apply_stop_later(), loop)
+            return
+        self._stop_task = loop.create_task(self._apply_stop_later())
+
+    def _background_loop(self) -> asyncio.AbstractEventLoop:
+        if self._bg_loop is not None:
+            return self._bg_loop
+        loop = asyncio.new_event_loop()
+        threading.Thread(target=loop.run_forever, name=f"stop-{self.symbol}", daemon=True).start()
+        self._bg_loop = loop
+        return loop
+
+    async def _apply_stop_later(self) -> None:
+        delay = self.params.stop_update_delay_sec
+        if delay > 0:
+            await asyncio.sleep(delay)
+        if self.state != TraderState.IN_POSITION or self.pending_stop is None or self.risk.trading_halted:
+            return
+        new_stop = self.pending_stop
+        replacement = ReplaceOrderRequest(stop_price=new_stop, time_in_force=TimeInForce.DAY)
+        started = time.perf_counter()
+        self.client.replace_order_by_id(self.stop_order_id, replacement)
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        self.stop_price = new_stop
+        self.pending_stop = None
+        emit_log(
+            "orders",
+            "INFO",
+            "stop updated",
+            symbol=self.symbol,
+            latency_ms=latency_ms,
+            log_dir=self.log_dir,
+        )
+        self._event(datetime.now().astimezone(), "stop_update", new_stop, self.bid, self.ask, new_stop, "trailing stop")
+
+    def flatten(self, bid: float, ask: float, now: datetime, reason: str) -> bool:
+        if self.state not in (TraderState.ENTERING, TraderState.IN_POSITION):
+            return False
+        self.state = TraderState.EXITING
+        if self.stop_order_id is not None:
+            cancel = getattr(self.client, "cancel_order_by_id", None)
+            if cancel is not None:
+                try:
+                    cancel(self.stop_order_id)
+                except Exception as exc:
+                    emit_log(
+                        "orders",
+                        "ERROR",
+                        "broker rejected cancel",
+                        symbol=self.symbol,
+                        event_type="broker_api_rejection",
+                        context={"error": type(exc).__name__},
+                        log_dir=self.log_dir,
+                    )
+        if self.qty <= 0:
+            return False
+        exit_side = OrderSide.SELL if self.side == "long" else OrderSide.BUY
+        request = MarketOrderRequest(
+            symbol=self.symbol,
+            qty=self.qty,
+            side=exit_side,
+            time_in_force=TimeInForce.DAY,
+        )
+        submit_order(self.client, request, self.symbol, "market exit", self.log_dir)
+        self.bid = bid
+        self.ask = ask
+        self._exit_reason = reason
+        return True
+
+    def on_exit_fill(self, price: float, bid: float, ask: float, now: datetime, reason: str) -> None:
+        if self.state not in (TraderState.IN_POSITION, TraderState.EXITING) or self.trade_id is None:
+            return
+        if self.side == "long":
+            pnl_pct = (price - self.entry_price) / self.entry_price * 100.0
+        else:
+            pnl_pct = (self.entry_price - price) / self.entry_price * 100.0
+        pnl_usd = pnl_pct / 100.0 * self.entry_price * self.qty
+        self._update_exit(now, price, reason, pnl_usd, pnl_pct)
+        self._event(now, "exit", price, bid, ask, self.stop_price, reason)
+        emit_log("orders", "INFO", "exit fill", symbol=self.symbol, log_dir=self.log_dir, context={"reason": reason})
+        self.risk.note_close()
+        self.stop_order_id = None
+        self.state = TraderState.HALTED if self.risk.entries_halted else TraderState.COOLDOWN
+
+    def halt(self) -> None:
+        if self.state in (TraderState.IDLE, TraderState.COOLDOWN):
+            self.state = TraderState.HALTED
+
+    def _signal(self, message: str, context: dict) -> None:
+        emit_log("live_trader", "INFO", message, symbol=self.symbol, context=context, log_dir=self.log_dir)
+
+    def _connect(self):
+        return connect(self.db_path) if self.db_path is not None else connect()
+
+    def _insert_trade(self, now: datetime) -> None:
+        conn = self._connect()
+        try:
+            conn.execute(
+                """
+                INSERT INTO trades (
+                    trade_id, mode, date, symbol, side, entry_time, entry_price, entry_bid, entry_ask,
+                    qty, slippage_est, params_snapshot_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    self.trade_id,
+                    self.mode,
+                    now.date().isoformat(),
+                    self.symbol,
+                    self.side,
+                    now.isoformat(),
+                    self.entry_price,
+                    self.entry_bid,
+                    self.entry_ask,
+                    self.qty,
+                    abs(self.entry_price - (self.entry_ask if self.side == "long" else self.entry_bid)),
+                    json.dumps(self.params.__dict__, sort_keys=True),
+                ),
+            )
+        finally:
+            conn.close()
+
+    def _update_exit(self, now: datetime, price: float, reason: str, pnl_usd: float, pnl_pct: float) -> None:
+        conn = self._connect()
+        try:
+            conn.execute(
+                """
+                UPDATE trades
+                SET exit_time = ?, exit_price = ?, exit_reason = ?, pnl_usd = ?, pnl_pct = ?
+                WHERE trade_id = ?
+                """,
+                (now.isoformat(), price, reason, pnl_usd, pnl_pct, self.trade_id),
+            )
+        finally:
+            conn.close()
+
+    def _event(self, now, event_type, price, bid, ask, stop_price, notes) -> None:
+        if self.trade_id is None:
+            return
+        conn = self._connect()
+        try:
+            conn.execute(
+                """
+                INSERT INTO trade_events (
+                    trade_id, timestamp, event_type, price, bid, ask, stop_price, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (self.trade_id, now.isoformat(), event_type, price, bid, ask, stop_price, notes),
+            )
+        finally:
+            conn.close()
