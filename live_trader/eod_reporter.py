@@ -5,13 +5,21 @@ Tests pass an SMTP factory. This module does not open a connection by itself.
 
 from __future__ import annotations
 
+import base64
 import math
 from datetime import datetime, time
 from email.message import EmailMessage
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import httpx
+from dotenv import dotenv_values
+
 from config.config_manager import Settings
+
+RESEND_URL = "https://api.resend.com/emails"
+DEFAULT_FROM = "onboarding@resend.dev"
+PROJECT_ENV = Path(__file__).resolve().parent.parent / ".env"
 
 EOD_CLOCK = time(16, 10)
 
@@ -115,10 +123,69 @@ def build_html(day, watchlist: list[dict], audit: list[dict], health: dict, less
     )
 
 
-def send_report(html: str, images: list[Path], smtp_config: dict, smtp_factory) -> None:
+def send_report(
+    html: str,
+    images: list[Path],
+    smtp_config: dict,
+    smtp_factory,
+    *,
+    subject: str = "Trading bot end of day",
+    environ: dict | None = None,
+    http_client: httpx.Client | None = None,
+) -> dict:
+    """Resend on port 443 when the key is set. SMTP is only the fallback."""
+    env = _mail_env(environ)
+    api_key = str(env.get("RESEND_API_KEY") or "").strip()
+    if api_key:
+        return _send_via_resend(html, images, smtp_config, subject, env, api_key, http_client)
+    _send_via_smtp(html, images, smtp_config, smtp_factory, subject)
+    return {"ok": True, "provider": "smtp", "status_code": None, "message_id": ""}
+
+
+def _send_via_resend(html, images, smtp_config, subject, env, api_key, http_client) -> dict:
+    sender = _resend_sender(env, str(smtp_config.get("user") or "").strip())
+    payload = {
+        "from": sender,
+        "to": _recipients(smtp_config.get("recipient")),
+        "subject": subject,
+        "html": html,
+    }
+    attachments = []
+    for image in images:
+        attachments.append(
+            {
+                "filename": image.name,
+                "content": base64.b64encode(image.read_bytes()).decode("ascii"),
+                "content_id": image.stem,
+            }
+        )
+    if attachments:
+        payload["attachments"] = attachments
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    if http_client is None:
+        with httpx.Client(timeout=60.0) as client:
+            response = client.post(RESEND_URL, headers=headers, json=payload)
+    else:
+        response = http_client.post(RESEND_URL, headers=headers, json=payload)
+    if response.status_code >= 300:
+        raise RuntimeError(f"Resend error {response.status_code}")
+    message_id = ""
+    try:
+        message_id = str((response.json() or {}).get("id") or "")
+    except (ValueError, TypeError):
+        message_id = ""
+    return {
+        "ok": True,
+        "provider": "resend",
+        "status_code": response.status_code,
+        "message_id": message_id,
+    }
+
+
+def _send_via_smtp(html, images, smtp_config, smtp_factory, subject) -> None:
     """Hand the message to the injected SMTP factory. The password is not logged."""
     message = EmailMessage()
-    message["Subject"] = "Trading bot end of day"
+    message["Subject"] = subject
     message["From"] = smtp_config.get("user") or "trading-bot@localhost"
     message["To"] = smtp_config["recipient"]
     message.set_content("End of day report")
@@ -151,6 +218,9 @@ def deliver_eod(
     smtp_config: dict,
     smtp_factory,
     settings: Settings,
+    subject: str = "Trading bot end of day",
+    environ: dict | None = None,
+    http_client: httpx.Client | None = None,
 ) -> str | None:
     if not eod_ready(now, settings.trading_hours.timezone):
         return None
@@ -161,8 +231,40 @@ def deliver_eod(
             continue
         images.append(render_trade_png(bars, trade, chart_dir / f"{trade['symbol']}-{trade['trade_id']}.png"))
     html = build_html(day, watchlist, reality_audit(conn, day), log_health(log_text), journal_lessons(conn, day))
-    send_report(html, images, smtp_config, smtp_factory)
+    send_report(
+        html,
+        images,
+        smtp_config,
+        smtp_factory,
+        subject=subject,
+        environ=environ,
+        http_client=http_client,
+    )
     return html
+
+
+def _mail_env(environ: dict | None) -> dict:
+    if environ is not None:
+        return environ
+    loaded = dotenv_values(PROJECT_ENV)
+    return {key: value or "" for key, value in loaded.items()}
+
+
+def _resend_sender(env: dict, smtp_user: str) -> str:
+    configured = str(env.get("RESEND_FROM") or "").strip()
+    if configured:
+        return configured
+    if smtp_user:
+        return smtp_user
+    return DEFAULT_FROM
+
+
+def _recipients(value) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [part.strip() for part in value.split(",") if part.strip()]
+    return [str(part).strip() for part in value if str(part).strip()]
 
 
 def _series(size: int, index: int | None, price) -> list[float]:

@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
+import httpx
 import pandas as pd
 import pytest
 from alpaca.data.enums import DataFeed
@@ -18,7 +19,7 @@ from alpaca.trading.requests import LimitOrderRequest, MarketOrderRequest, Repla
 from config.config_manager import load_settings
 from db.database import connect
 from live_trader.engine import HeartbeatWatchdog, LiveEngine, LiveKeysMissing, connect_broker, in_market_hours, load_watchlist
-from live_trader.eod_reporter import build_html, deliver_eod, eod_ready, render_trade_png
+from live_trader.eod_reporter import RESEND_URL, build_html, deliver_eod, eod_ready, render_trade_png, send_report
 from live_trader.risk_manager import RiskManager
 from live_trader.symbol_trader import SymbolTrader, TradeParams, submit_order
 from utils.logger import close_handlers
@@ -384,6 +385,7 @@ def test_watchlist_is_capped_and_eod_report_is_mocked(tmp_path: Path):
             smtp_config=_smtp(),
             smtp_factory=Mail,
             settings=SETTINGS,
+            environ={},
         )
         assert skipped is None
         assert Mail.sent == []
@@ -399,6 +401,7 @@ def test_watchlist_is_capped_and_eod_report_is_mocked(tmp_path: Path):
             smtp_config=_smtp(),
             smtp_factory=Mail,
             settings=SETTINGS,
+            environ={},
         )
     finally:
         conn.close()
@@ -416,6 +419,51 @@ def test_watchlist_is_capped_and_eod_report_is_mocked(tmp_path: Path):
     preview = build_html(DAY.date(), rows, [], {"broker_errors": 0, "stalls": 0}, [])
     assert "Watchlist" in preview
     close_handlers()
+
+
+def test_resend_is_used_when_the_key_is_set(tmp_path: Path):
+    chart = tmp_path / "NVDA.png"
+    chart.write_bytes(
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0P\x0f\x00\x04\x85\x01\x80\x84\xa9\x8c!\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["auth"] = request.headers["Authorization"]
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"id": "msg_test"})
+
+    class Boom:
+        def __init__(self, host, port):
+            raise AssertionError("SMTP was used")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = send_report(
+            "<h1>EOD</h1>",
+            [chart],
+            {"user": "smtp-user", "recipient": "trader@example.com"},
+            Boom,
+            subject="[SAMPLE] Trading bot end of day",
+            environ={
+                "RESEND_API_KEY": "re_test_key",
+                "RESEND_FROM": "Breakout Bot <onboarding@resend.dev>",
+            },
+            http_client=client,
+        )
+    assert captured["url"] == RESEND_URL
+    assert captured["auth"] == "Bearer re_test_key"
+    body = captured["body"]
+    assert body["from"] == "Breakout Bot <onboarding@resend.dev>"
+    assert body["to"] == ["trader@example.com"]
+    assert body["subject"].startswith("[SAMPLE]")
+    assert body["html"] == "<h1>EOD</h1>"
+    assert body["attachments"][0]["filename"] == "NVDA.png"
+    assert body["attachments"][0]["content_id"] == "NVDA"
+    assert body["attachments"][0]["content"]
+    assert result["ok"] is True
+    assert result["provider"] == "resend"
+    assert result["status_code"] == 200
 
 
 def test_watchdog_timer_thresholds():
