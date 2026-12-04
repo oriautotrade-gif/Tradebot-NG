@@ -835,9 +835,9 @@ def _aligned_bid_ask(stamps, quotes):
     right = quotes.loc[:, ["timestamp", "bid", "ask"]].dropna(subset=["bid", "ask"]).copy()
     if right.empty:
         return None
-    right["timestamp"] = right["timestamp"].map(_as_utc)
+    right["timestamp"] = pd.to_datetime(right["timestamp"], utc=True).astype("datetime64[ns, UTC]")
     right = right.sort_values("timestamp")
-    left = pd.DataFrame({"timestamp": [_as_utc(stamp) for stamp in stamps]})
+    left = pd.DataFrame({"timestamp": pd.to_datetime(list(stamps), utc=True).astype("datetime64[ns, UTC]")})
     left["_order"] = range(len(left))
     merged = pd.merge_asof(
         left.sort_values("timestamp"),

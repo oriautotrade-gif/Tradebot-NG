@@ -616,6 +616,7 @@ def test_bid_and_ask_lines_and_named_missing_quotes(tmp_path: Path):
     try:
         bars = _candles()
         quotes = bars.loc[:, ["timestamp"]].copy()
+        quotes["timestamp"] = quotes["timestamp"].astype("datetime64[us, UTC]")
         quotes["bid"] = 101.11
         quotes["ask"] = 101.22
         nvda = {
