@@ -13,7 +13,7 @@ import pandas as pd
 from config.config_manager import load_settings
 from db.database import connect
 from optimizer.ai_analyst import Candidate, analyze, params_look_overfit
-from optimizer.daily_trainer import DEBUG_TRIALS, run_trainer
+from optimizer.daily_trainer import DEBUG_TRIALS, run_trainer, walk_candidates
 from optimizer.simulator import SimParams, SimPhysics, persist_backtest, simulate_symbol
 from utils.logger import close_handlers
 
@@ -250,6 +250,21 @@ def test_event_risk_is_removed_and_bounds_are_flagged():
     )
 
 
+def test_walk_keeps_going_until_enough_names_clear():
+    seen: list[str] = []
+
+    def evaluate(symbol: str) -> dict:
+        seen.append(symbol)
+        pnl = {"A": 0.1, "B": 0.8, "C": None, "D": 0.5, "E": 9.0}[symbol]
+        return {"pct": pnl, "pnl_usd": pnl, "params": {"timeframe": "5m"}}
+
+    kept, walk = walk_candidates(["A", "B", "C", "D", "E"], 2, evaluate)
+    assert kept == ["B", "D"]
+    assert [step["symbol"] for step in walk] == ["A", "B", "C", "D"]
+    assert [step["kept"] for step in walk] == [False, True, False, True]
+    assert seen == ["A", "B", "C", "D"]
+
+
 def test_debug_trainer_uses_a_tiny_cached_search(tmp_path: Path):
     cache = tmp_path / "cache"
     _write_symbol(cache, "AAA", adr_high=104.0)
@@ -266,22 +281,25 @@ def test_debug_trainer_uses_a_tiny_cached_search(tmp_path: Path):
     assert DEBUG_TRIALS == 3
     assert result.trials == 2
     assert result.days == 1
-    assert result.symbols == ["AAA", "BBB"]
+    assert {step["symbol"] for step in result.walk} == {"AAA", "BBB"}
+    assert result.symbols == [step["symbol"] for step in result.walk if step["kept"]]
     conn = connect(tmp_path / "trainer.db")
     try:
         rows = conn.execute(
             "SELECT symbol, allocated_capital, ai_verdict, selection_reason_json FROM daily_watchlist ORDER BY symbol"
         ).fetchall()
-        trades = conn.execute("SELECT mode FROM trades").fetchall()
+        trades = conn.execute("SELECT mode, params_snapshot_json FROM trades").fetchall()
     finally:
         conn.close()
-    assert [row["symbol"] for row in rows] == ["AAA", "BBB"]
-    assert rows[0]["allocated_capital"] == 100_000.0
-    assert rows[0]["ai_verdict"] == "cached rank"
-    reason = json.loads(rows[0]["selection_reason_json"])
-    assert reason["source"] == "quantitative"
+    assert [row["symbol"] for row in rows] == sorted(result.symbols)
+    if rows:
+        assert rows[0]["allocated_capital"] == 100_000.0
+        assert rows[0]["ai_verdict"] == "cached rank"
+        reason = json.loads(rows[0]["selection_reason_json"])
+        assert reason["source"] == "quantitative"
     assert trades
     assert {row["mode"] for row in trades} == {"backtest"}
+    assert all(json.loads(row["params_snapshot_json"]).get("walk_rank") for row in trades)
 
 
 def test_debug_trainer_screens_the_multi_day_dna_window(tmp_path: Path):
@@ -298,8 +316,10 @@ def test_debug_trainer_screens_the_multi_day_dna_window(tmp_path: Path):
         analyst=_fake_analyst,
     )
     close_handlers()
-    assert result.symbols == ["BE"]
     assert result.days == 1
+    assert result.trials == 1
+    assert [step["symbol"] for step in result.walk] == ["BE"]
+    assert result.symbols == (["BE"] if result.walk[0]["kept"] else [])
 
 
 def _write_volume_day(cache: Path, symbol: str, day: date, bar_volume: float) -> None:

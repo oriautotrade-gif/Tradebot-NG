@@ -290,44 +290,52 @@ def _run_dna(settings_path: Path) -> dict:
     return {"symbols": list(result.profile.calibrated_from_symbols)}
 
 
-def _run_pick(app: FastAPI) -> dict:
-    from data_engine.screener import pick_stocks
-
-    settings = load_settings(app.state.settings_path)
-    cache = _first_cache(app.state.cache_dirs)
-    rows = pick_stocks(
-        settings,
-        cache,
-        universe_loader=lambda: _liquid_universe(app, cache),
-        db_path=app.state.db_path,
-    )
-    app.state.pick_rows = rows
-    return {"rows": rows}
-
-
-def _liquid_universe(app: FastAPI, cache: Path) -> list[str]:
-    """Most-actives names only. Bar and quote files stay on disk when the cache already covers the window."""
+def _market_engine(app: FastAPI, cache: Path):
     from data_engine.downloader import DataDownloader
-    from data_engine.screener import load_liquid_universe, make_screener_client
 
-    engine = DataDownloader(
+    return DataDownloader(
         cache_dir=cache,
         settings_path=app.state.settings_path,
         log_dir=app.state.log_dir,
     )
-    return load_liquid_universe(engine.trading_client, make_screener_client(engine))
+
+
+def _run_pick(app: FastAPI) -> dict:
+    from data_engine.screener import load_liquid_universe, make_screener_client, pick_stocks
+
+    settings = load_settings(app.state.settings_path)
+    cache = _first_cache(app.state.cache_dirs)
+    engine = _market_engine(app, cache)
+    rows = pick_stocks(
+        settings,
+        cache,
+        universe_loader=lambda: load_liquid_universe(engine.trading_client, make_screener_client(engine)),
+        downloader=engine,
+        db_path=app.state.db_path,
+    )
+    app.state.pick_rows = rows
+    return {"rows": rows, "selected": [row["symbol"] for row in rows if row.get("selected")]}
 
 
 def _run_optimizer(app: FastAPI) -> dict:
     from optimizer.daily_trainer import run_trainer
 
+    cache = _first_cache(app.state.cache_dirs)
+    rows = _run_pick(app)["rows"]
+    order = [row["symbol"] for row in rows if row.get("similarity") is not None]
     result = run_trainer(
         debug=True,
+        symbols=order,
         settings_path=app.state.settings_path,
+        cache_dir=cache,
         db_path=app.state.db_path,
         log_dir=app.state.log_dir,
     )
-    return {"symbols": list(result.symbols), "watchlist_date": result.watchlist_date}
+    kept = set(result.symbols)
+    for row in rows:
+        row["selected"] = row["symbol"] in kept
+    app.state.pick_rows = rows
+    return {"symbols": list(result.symbols), "watchlist_date": result.watchlist_date, "walk": result.walk}
 
 
 def _run_learning(app: FastAPI, day: date) -> dict:
@@ -440,8 +448,54 @@ def _latest_job(app: FastAPI, kind: str) -> dict | None:
     return {"id": job["id"], "kind": job["kind"], "state": job["state"], "error": job["error"]}
 
 
+def _walk_rows(chosen: list[tuple]) -> list[dict]:
+    """Results in walk order, including names whose best profit missed 0.5%."""
+    grouped: dict[tuple[int, str, str], dict] = {}
+    order: list[tuple[int, str, str]] = []
+    for row, snapshot in chosen:
+        rank = int(snapshot.get("walk_rank") or 0)
+        key = (rank, str(row["date"]), str(row["symbol"]))
+        bucket = grouped.get(key)
+        if bucket is None:
+            bucket = {"rows": [], "params": snapshot}
+            grouped[key] = bucket
+            order.append(key)
+        bucket["rows"].append(row)
+    order.sort()
+    table = []
+    for key in order:
+        bucket = grouped[key]
+        dollars = 0.0
+        notional = 0.0
+        missing = False
+        saw_pnl = False
+        for row in bucket["rows"]:
+            if row["pnl_usd"] is not None:
+                dollars += float(row["pnl_usd"])
+                saw_pnl = True
+            if row["entry_price"] is None or row["qty"] is None:
+                missing = True
+                continue
+            notional += float(row["entry_price"]) * float(row["qty"])
+        percent = None if missing or notional == 0 or not saw_pnl else dollars / notional * 100.0
+        params = bucket["params"] if isinstance(bucket["params"], dict) else {}
+        item = {
+            "date": key[1],
+            "symbol": key[2],
+            "pnl_usd": dollars if saw_pnl else None,
+            "pnl_pct": percent,
+            "kept": bool(params.get("kept")),
+            "walk_rank": key[0],
+        }
+        for field in _RESULT_FIELDS:
+            item[field] = params.get(field)
+        table.append(item)
+    return table
+
+
 def _optimizer_rows(db_path: Path) -> list[dict]:
-    """One row per stock per simulated day from the latest backtest parameter set."""
+    """One row per stock per simulated day, only for names that cleared 0.5%."""
+    from optimizer.daily_trainer import clears_traded_pnl
     if not db_path.exists():
         return []
     conn = connect(db_path)
@@ -460,15 +514,41 @@ def _optimizer_rows(db_path: Path) -> list[dict]:
     finally:
         conn.close()
     parsed = [(row, _load_json(row["params_snapshot_json"])) for row in trades]
+    walked = [(row, snapshot) for row, snapshot in parsed if snapshot.get("walk_rank") is not None]
+    if walked:
+        latest = max(str(snapshot.get("walk_id") or "") for _row, snapshot in walked)
+        chosen = [(row, snapshot) for row, snapshot in walked if str(snapshot.get("walk_id") or "") == latest]
+        return _walk_rows(chosen)
     target = _load_json(watch["optimized_params_json"]) if watch is not None else None
     chosen = [(row, snapshot) for row, snapshot in parsed if target and _same_params(snapshot, target)]
     if not chosen and parsed:
         target = parsed[-1][1]
         chosen = [(row, snapshot) for row, snapshot in parsed if _same_params(snapshot, target)]
+    symbol_dollars: dict[str, float] = {}
+    symbol_notional: dict[str, float] = {}
+    symbol_blocked: set[str] = set()
+    for row, _snapshot in chosen:
+        symbol = str(row["symbol"])
+        if row["pnl_usd"] is None or row["entry_price"] is None or row["qty"] is None:
+            symbol_blocked.add(symbol)
+            continue
+        symbol_dollars[symbol] = symbol_dollars.get(symbol, 0.0) + float(row["pnl_usd"])
+        symbol_notional[symbol] = symbol_notional.get(symbol, 0.0) + float(row["entry_price"]) * float(row["qty"])
+    cleared: set[str] = set()
+    for symbol, dollars in symbol_dollars.items():
+        if symbol in symbol_blocked:
+            continue
+        notional = symbol_notional.get(symbol, 0.0)
+        percent = None if notional == 0 else dollars / notional * 100.0
+        if clears_traded_pnl(percent):
+            cleared.add(symbol)
     grouped: dict[tuple[str, str], dict] = {}
     order: list[tuple[str, str]] = []
     for row, snapshot in chosen:
-        key = (str(row["date"]), str(row["symbol"]))
+        symbol = str(row["symbol"])
+        if symbol not in cleared:
+            continue
+        key = (str(row["date"]), symbol)
         bucket = grouped.get(key)
         if bucket is None:
             bucket = {"rows": [], "params": snapshot}

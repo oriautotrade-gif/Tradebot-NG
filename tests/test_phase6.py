@@ -374,7 +374,7 @@ def test_simulation_days_default_to_ten_and_chart_uses_echarts(tmp_path: Path):
 def test_optimizer_results_group_the_latest_backtest(tmp_path: Path):
     import json
 
-    latest = {
+    dropped = {
         "timeframe": "5m",
         "open_buffer_mins": 8,
         "overextension_pct": 2.5,
@@ -382,39 +382,41 @@ def test_optimizer_results_group_the_latest_backtest(tmp_path: Path):
         "initial_stop_offset_pct": 0.4,
         "trailing_step_pct": 0.2,
         "stop_update_delay_sec": 5,
+        "walk_rank": 1,
+        "kept": False,
+        "walk_id": "w2",
     }
-    older = dict(latest)
+    kept = dict(dropped)
+    kept["open_buffer_mins"] = 11
+    kept["walk_rank"] = 2
+    kept["kept"] = True
+    older = dict(kept)
+    older["walk_id"] = "w1"
+    older["walk_rank"] = 1
     older["open_buffer_mins"] = 3
     day = "2026-12-03"
     conn = connect(tmp_path / "phase6.db")
     conn.execute(
         """
-        INSERT INTO daily_watchlist (date, symbol, optimized_params_json)
-        VALUES (?, 'BE', ?)
+        INSERT INTO trades (
+            trade_id, mode, date, symbol, side, entry_price, exit_time, qty, pnl_usd, params_snapshot_json
+        ) VALUES ('nbis-drop', 'backtest', ?, 'NBIS', 'long', 100, ?, 10, 2, ?)
         """,
-        (day, json.dumps(latest, sort_keys=True)),
+        (day, day + "T20:00:00+00:00", json.dumps(dropped, sort_keys=True)),
     )
     conn.execute(
         """
         INSERT INTO trades (
             trade_id, mode, date, symbol, side, entry_price, exit_time, qty, pnl_usd, params_snapshot_json
-        ) VALUES ('be-sized', 'backtest', ?, 'BE', 'long', 50, ?, 4, 10, ?)
+        ) VALUES ('be-keep', 'backtest', ?, 'BE', 'long', 100, ?, 10, 50, ?)
         """,
-        (day, day + "T20:00:00+00:00", json.dumps(latest, sort_keys=True)),
+        (day, day + "T20:01:00+00:00", json.dumps(kept, sort_keys=True)),
     )
     conn.execute(
         """
         INSERT INTO trades (
             trade_id, mode, date, symbol, side, entry_price, exit_time, qty, pnl_usd, params_snapshot_json
-        ) VALUES ('be-bare', 'backtest', ?, 'BE', 'long', 40, ?, NULL, 3, ?)
-        """,
-        (day, day + "T20:01:00+00:00", json.dumps(latest, sort_keys=True)),
-    )
-    conn.execute(
-        """
-        INSERT INTO trades (
-            trade_id, mode, date, symbol, side, entry_price, exit_time, qty, pnl_usd, params_snapshot_json
-        ) VALUES ('old', 'backtest', '2026-12-02', 'NBIS', 'long', 20, ?, 2, 9, ?)
+        ) VALUES ('old', 'backtest', '2026-12-02', 'AAA', 'long', 20, ?, 2, 9, ?)
         """,
         ("2026-12-02T20:00:00+00:00", json.dumps(older, sort_keys=True)),
     )
@@ -422,19 +424,21 @@ def test_optimizer_results_group_the_latest_backtest(tmp_path: Path):
     client = _client(tmp_path, {}, lambda: None)
     payload = client.get("/api/optimizer/results").json()
     assert payload["job"] is None
-    assert len(payload["rows"]) == 1
-    row = payload["rows"][0]
-    assert row["date"] == day
-    assert row["symbol"] == "BE"
-    assert row["pnl_usd"] == 13
-    assert row["pnl_pct"] is None
-    assert row["timeframe"] == "5m"
-    assert row["open_buffer_mins"] == 8
-    assert row["stop_update_delay_sec"] == 5
+    assert [row["symbol"] for row in payload["rows"]] == ["NBIS", "BE"]
+    assert payload["rows"][0]["kept"] is False
+    assert payload["rows"][0]["pnl_usd"] == 2
+    assert payload["rows"][0]["pnl_pct"] == 0.2
+    assert payload["rows"][0]["open_buffer_mins"] == 8
+    assert payload["rows"][1]["kept"] is True
+    assert payload["rows"][1]["pnl_usd"] == 50
+    assert payload["rows"][1]["pnl_pct"] == 5
+    assert payload["rows"][1]["open_buffer_mins"] == 11
+    assert payload["rows"][1]["stop_update_delay_sec"] == 5
     page = client.get("/").text
     assert "Optimizer results" in page
     assert "Open buffer" in page
     assert "Stop delay" in page
+    assert "Kept" in page
 
 
 def test_pick_stocks_route_accepts_post(tmp_path: Path, monkeypatch):

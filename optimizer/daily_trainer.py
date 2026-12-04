@@ -9,7 +9,7 @@ import argparse
 import json
 import resource
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
@@ -19,7 +19,14 @@ import pandas as pd
 from config.config_manager import DEFAULT_SETTINGS_PATH, Settings, load_settings
 from data_engine.downloader import DEFAULT_CACHE_DIR
 from data_engine.metrics import metrics_for_symbol
-from data_engine.screener import _execution_stats, candidate_pool, rank_metrics, selection_payload
+from data_engine.screener import (
+    ScreenHit,
+    _execution_stats,
+    assess_metrics,
+    pick_stocks,
+    rank_metrics,
+    selection_payload,
+)
 from db.database import DEFAULT_DB_PATH, connect
 from optimizer.ai_analyst import Candidate, analyze, params_look_overfit
 from optimizer.simulator import SimParams, SimPhysics, persist_backtest, simulate_symbol
@@ -28,6 +35,7 @@ from utils.logger import emit_log
 DEBUG_TRIALS = 3
 DEBUG_SYMBOLS = 2
 PAPER_NOTIONAL = 100_000.0
+MIN_TRADED_PNL_PCT = 0.5
 FALLBACK_CACHE = Path("/tmp/phase2_screener_cache")
 
 
@@ -40,6 +48,7 @@ class TrainResult:
     days: int
     analyst_source: str
     watchlist_date: str
+    walk: list[dict] = field(default_factory=list)
 
 
 def simulation_day_count(settings: Settings, debug: bool) -> int:
@@ -47,6 +56,37 @@ def simulation_day_count(settings: Settings, debug: bool) -> int:
     if debug:
         return 1
     return max(1, int(settings.simulation_days_per_stock))
+
+
+def clears_traded_pnl(pct: float | None) -> bool:
+    """True when profit is at least 0.5 percent of entry notional."""
+    return pct is not None and float(pct) >= MIN_TRADED_PNL_PCT
+
+
+def walk_candidates(symbols: list[str], limit: int, evaluate) -> tuple[list[str], list[dict]]:
+    """Optimize down the similarity list until `limit` names clear 0.5%, or the list ends."""
+    kept: list[str] = []
+    walk: list[dict] = []
+    for symbol in symbols:
+        if len(kept) >= limit:
+            break
+        outcome = evaluate(symbol) or {}
+        pct = outcome.get("pct")
+        ok = clears_traded_pnl(pct)
+        walk.append(
+            {
+                "symbol": symbol,
+                "rank": len(walk) + 1,
+                "kept": ok,
+                "pnl_pct": pct,
+                "pnl_usd": outcome.get("pnl_usd"),
+                "params": dict(outcome.get("params") or {}),
+                "trades": list(outcome.get("trades") or []),
+            }
+        )
+        if ok:
+            kept.append(symbol)
+    return kept, walk
 
 
 def run_trainer(
@@ -58,11 +98,29 @@ def run_trainer(
     log_dir: Path | None = None,
     trials: int | None = None,
     analyst=None,
+    symbols: list[str] | None = None,
 ) -> TrainResult:
     started = time.perf_counter()
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     settings = load_settings(settings_path or DEFAULT_SETTINGS_PATH)
     cache = Path(cache_dir) if cache_dir is not None else _resolve_cache(debug)
+    explicit = None if symbols is None else [symbol.upper() for symbol in symbols]
+    if explicit is None and not debug:
+        from data_engine.downloader import DataDownloader
+
+        engine = DataDownloader(
+            cache_dir=cache,
+            settings_path=settings_path or DEFAULT_SETTINGS_PATH,
+            log_dir=log_dir,
+        )
+        picked = pick_stocks(
+            settings,
+            cache,
+            universe_loader=lambda: _most_actives(log_dir),
+            downloader=engine,
+            db_path=Path(db_path) if db_path is not None else DEFAULT_DB_PATH,
+        )
+        explicit = [row["symbol"] for row in picked if row.get("similarity") is not None]
     catalog = _cached_days(cache)
     if not catalog:
         raise RuntimeError("no cached bars and quotes")
@@ -74,77 +132,193 @@ def run_trainer(
     days = all_days[-simulation_day_count(settings, debug):]
     stats_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
     stats = _execution_stats(stats_path) if stats_path.exists() else {}
-    # Premarket scores most-actives plus DNA references. A reference that misses a
-    # floor stays out of this passer list, so it is not forced into the final four.
-    pool = None if debug else candidate_pool(_most_actives(log_dir), settings.reference_symbols)
-    screened = _screen_cached(
-        cache, catalog, screen_window, settings, stats, required=days, symbols=pool
-    )
-    if not screened:
-        raise RuntimeError("no cached symbol passed the DNA guardrails")
-    search_symbols = [hit.symbol for hit in screened[: DEBUG_SYMBOLS if debug else len(screened)]]
+    measured = _measure_window(cache, catalog, screen_window, explicit)
+    assessed = assess_metrics(measured, settings.target_dna_profile, stats, today=screen_window[-1])
+    if explicit is None:
+        assessed.sort(key=lambda row: (-(row.similarity_score or 0.0), row.symbol))
+        order = [row.symbol for row in assessed if row.similarity_score is not None]
+    else:
+        order = list(explicit)
+    if not order:
+        raise RuntimeError("no scored symbols")
     trial_count = trials if trials is not None else (DEBUG_TRIALS if debug else 12)
-    best_params, best_value = _optimize(cache, catalog, search_symbols, days, settings, trial_count)
-    overfit = params_look_overfit(best_params, settings)
-    saved_params = _midpoint_params(settings) if overfit else best_params
-    symbol_scores = _score_symbols(cache, catalog, search_symbols, days, saved_params, settings)
-    _persist_backtests(db_path, cache, catalog, search_symbols, days, saved_params, settings)
-    headlines = {} if debug else _headlines([hit.symbol for hit in screened], log_dir)
-    candidates = [
-        Candidate(
-            symbol=hit.symbol,
-            similarity_score=hit.similarity_score,
-            breakdown=hit.breakdown,
-            reliability=_reliability(stats.get(hit.symbol)),
-            backtest_score=symbol_scores.get(hit.symbol),
-            headlines=headlines.get(hit.symbol, []),
+    walk_id = str(time.time_ns())
+
+    def evaluate(symbol: str) -> dict:
+        params, _value = _optimize(cache, catalog, [symbol], days, settings, trial_count)
+        closed = _closed_trades(cache, catalog, symbol, days, params, settings)
+        return {
+            "pct": _notional_pct(closed),
+            "pnl_usd": sum(float(trade.pnl_usd) for trade in closed),
+            "params": params,
+            "trades": closed,
+        }
+
+    keepers, walk = walk_candidates(order, settings.max_daily_stocks, evaluate)
+    _persist_walk(db_path, days[-1], walk, walk_id)
+    by_symbol = {row.symbol: row for row in assessed}
+    screened = [_hit(by_symbol[symbol]) for symbol in keepers if symbol in by_symbol]
+    keepers = [hit.symbol for hit in screened]
+    params_by_symbol = {step["symbol"]: step["params"] for step in walk if step["kept"]}
+    symbol_scores = {
+        step["symbol"]: float(step["pnl_pct"])
+        for step in walk
+        if step["kept"] and step["pnl_pct"] is not None and step["symbol"] in set(keepers)
+    }
+    public_walk = [{key: value for key, value in step.items() if key != "trades"} for step in walk]
+    if keepers:
+        headlines = {} if debug else _headlines(keepers, log_dir)
+        saved_params = params_by_symbol.get(keepers[0], {})
+        overfit = params_look_overfit(saved_params, settings) if saved_params else False
+        candidates = [
+            Candidate(
+                symbol=hit.symbol,
+                similarity_score=hit.similarity_score,
+                breakdown=hit.breakdown,
+                reliability=_reliability(stats.get(hit.symbol)),
+                backtest_score=symbol_scores.get(hit.symbol),
+                headlines=headlines.get(hit.symbol, []),
+            )
+            for hit in screened
+        ]
+        review = analyst(
+            candidates,
+            {
+                "best_value": symbol_scores.get(keepers[0], 0.0),
+                "trials": trial_count,
+                "params": saved_params,
+                "overfit": overfit,
+            },
+            settings,
+            log_dir=log_dir,
+        ) if analyst else analyze(
+            candidates,
+            {
+                "best_value": symbol_scores.get(keepers[0], 0.0),
+                "trials": trial_count,
+                "params": saved_params,
+                "overfit": overfit,
+            },
+            settings,
+            log_dir=log_dir,
         )
-        for hit in screened
-    ]
-    review = analyst(
-        candidates,
-        {
-            "best_value": best_value,
-            "trials": trial_count,
-            "params": saved_params,
-            "overfit": overfit,
-        },
-        settings,
-        log_dir=log_dir,
-    ) if analyst else analyze(
-        candidates,
-        {
-            "best_value": best_value,
-            "trials": trial_count,
-            "params": saved_params,
-            "overfit": overfit,
-        },
-        settings,
-        log_dir=log_dir,
-    )
-    chosen = [symbol for symbol in review.selected if symbol in {hit.symbol for hit in screened}]
-    chosen = chosen[: settings.max_daily_stocks]
-    _save_watchlist(
-        db_path,
-        days[-1],
-        chosen,
-        screened,
-        symbol_scores,
-        saved_params,
-        review,
-        settings,
-    )
+        _save_watchlist(
+            db_path,
+            days[-1],
+            keepers,
+            screened,
+            symbol_scores,
+            saved_params,
+            review,
+            settings,
+            params_by_symbol=params_by_symbol,
+        )
+        analyst_source = review.source
+    else:
+        analyst_source = "quantitative"
     runtime = time.perf_counter() - started
     peak_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return TrainResult(
-        symbols=chosen,
+        symbols=keepers,
         runtime_sec=runtime,
         peak_rss_mb=peak_kb / 1024.0,
         trials=trial_count,
         days=len(days),
-        analyst_source=review.source,
+        analyst_source=analyst_source,
         watchlist_date=days[-1].isoformat(),
+        walk=public_walk,
     )
+
+
+def _measure_window(cache: Path, catalog: dict[str, set[date]], window: list[date], symbols: list[str] | None):
+    allowed = None if symbols is None else {symbol.upper() for symbol in symbols}
+    rows = []
+    for symbol, symbol_days in sorted(catalog.items()):
+        if allowed is not None and symbol.upper() not in allowed:
+            continue
+        present = [day for day in window if day in symbol_days]
+        if not present:
+            continue
+        try:
+            bars = []
+            quotes = []
+            for day in present:
+                bar, quote = _read_pair(cache, symbol, day)
+                bars.append(bar)
+                quotes.append(quote)
+            rows.append(metrics_for_symbol(symbol, bars, quotes))
+        except (OSError, ValueError, KeyError):
+            continue
+    return rows
+
+
+def _hit(row) -> ScreenHit:
+    reason = ",".join(row.reasons) if row.reasons else "pass"
+    return ScreenHit(row.symbol, float(row.similarity_score), reason, row.metrics)
+
+
+def _closed_trades(cache, catalog, symbol: str, days, params_dict, settings: Settings):
+    physics = SimPhysics.from_settings(settings)
+    params = SimParams(**params_dict)
+    loaded = _load_pairs(cache, catalog, [symbol], days)
+    closed = []
+    for day in days:
+        pair = loaded.get((symbol, day))
+        if pair is None:
+            continue
+        closed.extend(
+            trade
+            for trade in simulate_symbol(pair[0], pair[1], params, physics, settings, symbol, day)
+            if trade.exit_time is not None
+        )
+    return closed
+
+
+def _persist_walk(db_path, day: date, walk: list[dict], walk_id: str) -> None:
+    conn = connect(db_path) if db_path is not None else connect()
+    try:
+        for step in walk:
+            snapshot = dict(step["params"])
+            snapshot["walk_rank"] = step["rank"]
+            snapshot["kept"] = bool(step["kept"])
+            snapshot["walk_id"] = walk_id
+            trades = list(step.get("trades") or [])
+            if trades:
+                for trade in trades:
+                    trade.params_snapshot = dict(snapshot)
+                persist_backtest(conn, trades)
+                continue
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO trades (
+                    trade_id, mode, date, symbol, side, exit_time, pnl_usd, params_snapshot_json
+                ) VALUES (?, 'backtest', ?, ?, 'long', ?, 0, ?)
+                """,
+                (
+                    f"{step['symbol']}-{day.isoformat()}-walk",
+                    day.isoformat(),
+                    step["symbol"],
+                    f"{day.isoformat()}T00:00:00+00:00",
+                    json.dumps(snapshot, sort_keys=True),
+                ),
+            )
+    finally:
+        conn.close()
+
+
+def _notional_pct(trades) -> float | None:
+    dollars = 0.0
+    notional = 0.0
+    if not trades:
+        return None
+    for trade in trades:
+        if trade.entry_price is None or trade.qty is None:
+            return None
+        notional += float(trade.entry_price) * float(trade.qty)
+        dollars += float(trade.pnl_usd)
+    if notional == 0:
+        return None
+    return dollars / notional * 100.0
 
 
 def _optimize(cache: Path, catalog: dict[str, set[date]], symbols: list[str], days: list[date], settings: Settings, trials: int):
@@ -165,37 +339,6 @@ def _optimize(cache: Path, catalog: dict[str, set[date]], symbols: list[str], da
     study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=7))
     study.optimize(objective, n_trials=trials, n_jobs=1, show_progress_bar=False)
     return dict(study.best_params), float(study.best_value)
-
-
-def _score_symbols(cache, catalog, symbols, days, params_dict, settings: Settings) -> dict[str, float]:
-    physics = SimPhysics.from_settings(settings)
-    params = SimParams(**params_dict)
-    loaded = _load_pairs(cache, catalog, symbols, days)
-    scores: dict[str, float] = {}
-    for symbol in symbols:
-        pnls = []
-        for day in days:
-            pair = loaded.get((symbol, day))
-            if pair is None:
-                continue
-            trades = simulate_symbol(pair[0], pair[1], params, physics, settings, symbol, day)
-            if trades:
-                pnls.extend(trade.pnl_pct for trade in trades)
-        scores[symbol] = float(sum(pnls) / len(pnls)) if pnls else 0.0
-    return scores
-
-
-def _persist_backtests(db_path, cache, catalog, symbols, days, params_dict, settings: Settings) -> None:
-    physics = SimPhysics.from_settings(settings)
-    params = SimParams(**params_dict)
-    loaded = _load_pairs(cache, catalog, symbols, days)
-    conn = connect(db_path) if db_path is not None else connect()
-    try:
-        for (symbol, day), (bars, quotes) in loaded.items():
-            trades = simulate_symbol(bars, quotes, params, physics, settings, symbol, day)
-            persist_backtest(conn, trades)
-    finally:
-        conn.close()
 
 
 def _load_pairs(cache: Path, catalog: dict[str, set[date]], symbols: list[str], days: list[date]):
@@ -325,7 +468,17 @@ def _headlines(symbols: list[str], log_dir: Path | None) -> dict[str, list[str]]
         return {}
 
 
-def _save_watchlist(db_path, day: date, symbols, screened, scores, params, review, settings: Settings) -> None:
+def _save_watchlist(
+    db_path,
+    day: date,
+    symbols,
+    screened,
+    scores,
+    params,
+    review,
+    settings: Settings,
+    params_by_symbol: dict | None = None,
+) -> None:
     allocated = _allocation(settings)
     by_symbol = {hit.symbol: hit for hit in screened}
     conn = connect(db_path) if db_path is not None else connect()
@@ -353,7 +506,7 @@ def _save_watchlist(db_path, day: date, symbols, screened, scores, params, revie
                     review.ai_verdict,
                     allocated,
                     json.dumps(reason, sort_keys=True),
-                    json.dumps(params, sort_keys=True),
+                    json.dumps((params_by_symbol or {}).get(symbol, params), sort_keys=True),
                 ),
             )
     finally:

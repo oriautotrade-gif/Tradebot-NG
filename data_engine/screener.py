@@ -185,6 +185,22 @@ def assess_metrics(
     return assessed
 
 
+def select_for_trading(rows: list[dict], limit: int | None = None) -> list[dict]:
+    """Rank every scored name by similarity. The optimizer walks this order."""
+    del limit
+    ranked = sorted(
+        rows,
+        key=lambda row: (
+            row.get("similarity") is None,
+            -(float(row["similarity"]) if row.get("similarity") is not None else 0.0),
+            str(row.get("symbol") or ""),
+        ),
+    )
+    for row in ranked:
+        row.setdefault("selected", False)
+    return ranked
+
+
 def pick_stocks(
     settings: Settings,
     cache_dir: Path,
@@ -197,17 +213,17 @@ def pick_stocks(
     db_path: Path | None = None,
     today: date | None = None,
 ) -> list[dict]:
-    """Score candidates against the locked DNA. No optimizer search.
+    """Score every most-active name and every DNA reference. No optimizer search.
 
-    When the cache already holds `simulation_days_per_stock` sessions, covered
-    names are read from disk. Missing names are marked failed and are not given
-    a longer SIP download. A short cache may fetch only that many sessions.
+    A name that already has `simulation_days_per_stock` cached sessions is read
+    from disk. Any other name is fetched for that many sessions only, not a
+    longer history. Rows are ranked by similarity. The optimizer walks that
+    order and keeps a name only when its own best profit clears 0.5%.
     """
     profile = settings.target_dna_profile
     day_count = max(1, int(settings.simulation_days_per_stock))
     catalog = _paired_days(Path(cache_dir))
     distinct = sorted({day for days in catalog.values() for day in days})
-    cache_covers = len(distinct) >= day_count
     names = _pick_names(symbols, universe_loader, catalog, settings.reference_symbols)
     execution = stats
     if execution is None and db_path is not None and Path(db_path).exists():
@@ -219,30 +235,34 @@ def pick_stocks(
     measured: list[SymbolWindowMetrics] = []
     missing: list[str] = []
     as_of = today or (distinct[-1] if distinct else _today(settings))
-    window = _resolve_window(day_count, cache_covers, distinct, sessions, downloader)
+    window: list[Session] | None = None if sessions is None else list(sessions)[-day_count:]
     for symbol in names:
         have = catalog.get(symbol, set())
         if len(have) >= day_count:
             use = sorted(have)[-day_count:]
             try:
                 measured.append(_measure_cached(Path(cache_dir), symbol, use))
+                as_of = use[-1]
             except (OSError, ValueError, KeyError):
                 missing.append(symbol)
             continue
-        if cache_covers or window is None or downloader is None:
+        if window is None and downloader is not None:
+            window = list(downloader.recent_sessions(day_count))[-day_count:]
+        if window is None:
             missing.append(symbol)
             continue
         needed = [session for session in window if session.day not in have]
-        if needed:
-            downloader.ensure([symbol], needed)
         try:
+            if needed:
+                downloader.ensure([symbol], needed)
             measured.append(_measure_cached(Path(cache_dir), symbol, [session.day for session in window]))
-        except (OSError, ValueError, KeyError):
+            as_of = window[-1].day
+        except (OSError, ValueError, KeyError, RuntimeError):
             missing.append(symbol)
     rows = [_assessment_row(row, profile) for row in assess_metrics(measured, profile, execution, today=as_of)]
     for symbol in missing:
         rows.append(_empty_row(symbol, profile, ("cache",)))
-    return rows
+    return select_for_trading(rows, max(1, int(settings.max_daily_stocks)))
 
 
 def candidate_pool(actives: list[str], reference_symbols: list[str]) -> list[str]:
@@ -274,17 +294,6 @@ def _pick_names(
             actives = []
     names = candidate_pool(actives, reference_symbols)
     return names or sorted(catalog)
-
-
-def _resolve_window(day_count: int, cache_covers: bool, distinct: list[date], sessions, downloader):
-    """Sessions to fetch when the cache is short. Never longer than `day_count`."""
-    if cache_covers:
-        return None
-    if sessions is not None:
-        return list(sessions)[-day_count:]
-    if downloader is None:
-        return None
-    return list(downloader.recent_sessions(day_count))[-day_count:]
 
 
 def _assessment_row(row: CandidateAssessment, profile: TargetDnaProfile) -> dict:
@@ -325,6 +334,7 @@ def _empty_row(symbol: str, profile: TargetDnaProfile, reasons: tuple[str, ...])
         "price": None,
         "price_min": profile.min_stock_price,
         "price_max": profile.max_stock_price,
+        "selected": False,
     }
 
 
