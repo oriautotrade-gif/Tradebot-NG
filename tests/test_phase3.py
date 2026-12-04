@@ -1,0 +1,317 @@
+"""Simulator, cloud analyst, and the debug trainer. No orders."""
+
+from __future__ import annotations
+
+import json
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import httpx
+import pandas as pd
+
+from config.config_manager import load_settings
+from db.database import connect
+from optimizer.ai_analyst import Candidate, analyze, params_look_overfit
+from optimizer.daily_trainer import DEBUG_TRIALS, run_trainer
+from optimizer.simulator import SimParams, SimPhysics, persist_backtest, simulate_symbol
+from utils.logger import close_handlers
+
+ET = ZoneInfo("America/New_York")
+DAY = date(2026, 12, 3)
+SETTINGS = load_settings()
+
+
+def _et(hour: int, minute: int, second: int = 0) -> datetime:
+    return datetime(DAY.year, DAY.month, DAY.day, hour, minute, second, tzinfo=ET)
+
+
+def _bars(specs: list[tuple[int, float, float, float, float, float]]) -> pd.DataFrame:
+    rows = []
+    for offset, open_, high, low, close, volume in specs:
+        rows.append(
+            {
+                "timestamp": _et(9, 30) + timedelta(minutes=offset),
+                "open": open_,
+                "high": high,
+                "low": low,
+                "close": close,
+                "volume": volume,
+                "vwap": close,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _quotes(specs: list[tuple[int, int, float, float]]) -> pd.DataFrame:
+    rows = []
+    for offset, second, bid, ask in specs:
+        mid = (bid + ask) / 2.0
+        rows.append(
+            {
+                "timestamp": _et(9, 30) + timedelta(minutes=offset, seconds=second),
+                "bid": bid,
+                "ask": ask,
+                "bid_size": 100,
+                "ask_size": 100,
+                "mid_price": mid,
+                "spread_pct": (ask - bid) / mid * 100.0,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _params(**overrides) -> SimParams:
+    values = dict(
+        timeframe="5m",
+        open_buffer_mins=5,
+        overextension_pct=5.0,
+        min_rvol=0.8,
+        initial_stop_offset_pct=0.5,
+        trailing_step_pct=0.10,
+        stop_update_delay_sec=2,
+    )
+    values.update(overrides)
+    return SimParams(**values)
+
+
+def _physics(**overrides) -> SimPhysics:
+    values = dict(measured_latency_ms=1000, measured_slippage_pct=0.02, stop_slippage_multiplier=1.2)
+    values.update(overrides)
+    return SimPhysics(**values)
+
+
+def _session_bars() -> pd.DataFrame:
+    specs = []
+    for offset in range(5):
+        specs.append((offset, 100.0, 100.2, 99.8, 100.0, 1000.0))
+    for offset in range(5, 10):
+        specs.append((offset, 100.0, 101.0, 99.5, 100.5, 1000.0))
+    return _bars(specs)
+
+
+def test_long_breakout_fills_ask_plus_slippage_and_stops_on_bid():
+    quotes = _quotes(
+        [
+            (5, 0, 100.40, 100.45),
+            (5, 1, 100.40, 100.45),
+            (6, 0, 99.00, 99.10),
+            (6, 1, 99.00, 99.10),
+        ]
+    )
+    trades = simulate_symbol(_session_bars(), quotes, _params(), _physics(), SETTINGS, "NVDA", DAY)
+    assert len(trades) == 1
+    trade = trades[0]
+    assert trade.side == "long"
+    assert trade.exit_reason == "stop"
+    assert abs(trade.entry_price - 100.45 * 1.0002) < 1e-6
+    assert abs(trade.entry_bid - 100.40) < 1e-9
+    assert abs(trade.exit_price - 99.0 * (1 - 0.0002 * 1.2)) < 1e-6
+    assert pd.Timestamp(trade.entry_time) == pd.Timestamp(_et(9, 35, 1))
+    kinds = [event.event_type for event in trade.events]
+    assert kinds[0] == "entry"
+    assert "stop_set" in kinds
+    assert kinds[-1] == "exit"
+
+
+def test_short_breakout_fills_bid_minus_slippage():
+    quotes = _quotes(
+        [
+            (5, 0, 99.45, 99.50),
+            (5, 1, 99.45, 99.50),
+            (6, 0, 100.10, 100.20),
+            (6, 1, 100.10, 100.20),
+        ]
+    )
+    trades = simulate_symbol(_session_bars(), quotes, _params(), _physics(), SETTINGS, "NVDA", DAY)
+    assert len(trades) == 1
+    trade = trades[0]
+    assert trade.side == "short"
+    assert abs(trade.entry_price - 99.45 * (1 - 0.0002)) < 1e-6
+    assert abs(trade.exit_price - 100.20 * (1 + 0.0002 * 1.2)) < 1e-6
+    assert trade.exit_reason == "stop"
+
+
+def test_open_buffer_and_overextension_block_entries():
+    quotes = _quotes([(5, 0, 100.40, 100.45), (5, 1, 100.40, 100.45)])
+    assert simulate_symbol(_session_bars(), quotes, _params(open_buffer_mins=20), _physics(), SETTINGS, "NVDA", DAY) == []
+    blocked = simulate_symbol(
+        _session_bars(), quotes, _params(overextension_pct=0.2), _physics(), SETTINGS, "NVDA", DAY
+    )
+    assert blocked == []
+
+
+def test_trailing_stop_waits_for_the_update_delay():
+    quotes = _quotes(
+        [
+            (5, 0, 100.40, 100.41),
+            (5, 1, 100.55, 100.56),
+            (5, 2, 100.55, 100.56),
+            (5, 3, 100.55, 100.56),
+        ]
+    )
+    trades = simulate_symbol(
+        _session_bars(),
+        quotes,
+        _params(),
+        _physics(measured_latency_ms=0),
+        SETTINGS,
+        "NVDA",
+        DAY,
+    )
+    assert len(trades) == 1
+    updates = [event for event in trades[0].events if event.event_type == "stop_update"]
+    assert len(updates) == 1
+    assert pd.Timestamp(updates[0].timestamp) == pd.Timestamp(_et(9, 35, 3))
+    assert abs(updates[0].stop_price - (100.41 * 1.0002)) < 1e-6
+
+
+def test_backtest_rows_record_every_stop_move(tmp_path: Path):
+    quotes = _quotes([(5, 0, 100.40, 100.45), (5, 1, 100.40, 100.45), (6, 0, 99.00, 99.10), (6, 1, 99.00, 99.10)])
+    trades = simulate_symbol(_session_bars(), quotes, _params(), _physics(), SETTINGS, "NVDA", DAY)
+    conn = connect(tmp_path / "phase3.db")
+    try:
+        persist_backtest(conn, trades)
+        row = conn.execute("SELECT mode, symbol, side FROM trades").fetchone()
+        assert row["mode"] == "backtest"
+        assert row["symbol"] == "NVDA"
+        events = conn.execute(
+            "SELECT event_type FROM trade_events WHERE trade_id = ? ORDER BY id",
+            (trades[0].trade_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    assert [event["event_type"] for event in events] == ["entry", "stop_set", "exit"]
+
+
+def test_analyst_uses_openrouter_model_and_falls_back(tmp_path: Path):
+    env = tmp_path / ".env"
+    env.write_text("OPENROUTER_API_KEY=unit-test-key\n", encoding="utf-8")
+    candidates = [
+        Candidate("AAA", 90.0, "aaa", backtest_score=1.0),
+        Candidate("BBB", 80.0, "bbb", backtest_score=2.0),
+        Candidate("CCC", 70.0, "ccc", headlines=["CCC reports earnings after the close"]),
+    ]
+
+    def ok(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == "Bearer unit-test-key"
+        body = json.loads(request.content)
+        assert body["model"] == SETTINGS.llm_model
+        payload = {
+            "selected": ["BBB", "AAA", "CCC"],
+            "ai_verdict": "two names",
+            "reasons": {"BBB": "cleaner", "AAA": "liquid"},
+        }
+        return httpx.Response(200, json={"choices": [{"message": {"content": "```json\n" + json.dumps(payload) + "\n```"}}]})
+
+    with httpx.Client(transport=httpx.MockTransport(ok)) as client:
+        result = analyze(candidates, {"trials": 3}, SETTINGS, env_path=env, log_dir=tmp_path, client=client, max_symbols=4)
+    close_handlers()
+    assert result.source == "openrouter"
+    assert result.selected == ["BBB", "AAA"]
+    assert result.ai_verdict == "two names"
+    assert (tmp_path / "optimizer.log").exists()
+
+    def fail(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"error": "down"})
+
+    with httpx.Client(transport=httpx.MockTransport(fail)) as client:
+        fallback = analyze(candidates, {"trials": 3}, SETTINGS, env_path=env, log_dir=tmp_path, client=client)
+    close_handlers()
+    assert fallback.source == "quantitative"
+    assert fallback.selected == ["AAA", "BBB"]
+    assert "CCC" not in fallback.selected
+
+
+def test_event_risk_is_removed_and_bounds_are_flagged():
+    disabled = SETTINGS.model_copy(update={"llm_enabled": False})
+    risky = [Candidate("AAA", 99.0, "aaa", headlines=["FDA decision due Friday"])]
+    empty = analyze(risky, {}, disabled)
+    assert empty.selected == []
+    edge = {
+        "open_buffer_mins": 5,
+        "overextension_pct": 1.5,
+        "min_rvol": 0.8,
+        "initial_stop_offset_pct": 0.15,
+        "trailing_step_pct": 0.10,
+        "stop_update_delay_sec": 2,
+    }
+    assert params_look_overfit(edge, SETTINGS)
+    assert not params_look_overfit(
+        {
+            "open_buffer_mins": 12,
+            "overextension_pct": 3.0,
+            "min_rvol": 1.4,
+            "initial_stop_offset_pct": 0.3,
+            "trailing_step_pct": 0.2,
+            "stop_update_delay_sec": 6,
+        },
+        SETTINGS,
+    )
+
+
+def test_debug_trainer_uses_a_tiny_cached_search(tmp_path: Path):
+    cache = tmp_path / "cache"
+    _write_symbol(cache, "AAA", adr_high=104.0)
+    _write_symbol(cache, "BBB", adr_high=108.0)
+    result = run_trainer(
+        debug=True,
+        cache_dir=cache,
+        db_path=tmp_path / "trainer.db",
+        log_dir=tmp_path / "logs",
+        trials=2,
+        analyst=_fake_analyst,
+    )
+    close_handlers()
+    assert DEBUG_TRIALS == 3
+    assert result.trials == 2
+    assert result.days == 1
+    assert result.symbols == ["AAA", "BBB"]
+    conn = connect(tmp_path / "trainer.db")
+    try:
+        rows = conn.execute(
+            "SELECT symbol, allocated_capital, ai_verdict, selection_reason_json FROM daily_watchlist ORDER BY symbol"
+        ).fetchall()
+        trades = conn.execute("SELECT mode FROM trades").fetchall()
+    finally:
+        conn.close()
+    assert [row["symbol"] for row in rows] == ["AAA", "BBB"]
+    assert rows[0]["allocated_capital"] == 100_000.0
+    assert rows[0]["ai_verdict"] == "cached rank"
+    reason = json.loads(rows[0]["selection_reason_json"])
+    assert reason["source"] == "quantitative"
+    assert trades
+    assert {row["mode"] for row in trades} == {"backtest"}
+
+
+def _fake_analyst(candidates, optuna_metrics, settings, log_dir=None):
+    from optimizer.ai_analyst import AnalystResult
+
+    selected = [row.symbol for row in sorted(candidates, key=lambda row: -row.similarity_score)]
+    selected = selected[: settings.max_daily_stocks]
+    return AnalystResult(selected, "cached rank", {symbol: "score" for symbol in selected}, "quantitative", 0.0)
+
+
+def _write_symbol(cache: Path, symbol: str, adr_high: float) -> None:
+    folder = cache / symbol
+    folder.mkdir(parents=True)
+    bars = []
+    quotes = []
+    volumes: list[float] = []
+    for offset in range(30):
+        high = adr_high if offset == 0 else 100.2
+        low = 99.8
+        close = 100.0
+        if offset < 3:
+            volume = 1_000.0
+        else:
+            volume = float(pd.Series(volumes).median() * 3.0)
+        volumes.append(volume)
+        bars.append((offset, 100.0, high, low, close, volume * 20_000.0))
+        if offset < 6:
+            bid, ask = 100.00, 100.02
+        else:
+            bid, ask = 100.50, 100.52
+        quotes.append((offset, 0, bid, ask))
+    _bars(bars).to_parquet(folder / f"{DAY.isoformat()}_bars.parquet")
+    _quotes(quotes).to_parquet(folder / f"{DAY.isoformat()}_quotes_1s.parquet")
