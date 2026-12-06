@@ -93,6 +93,11 @@ def analyze(
             return AnalystResult(chosen, "quantitative", {symbol: "api error" for symbol in chosen}, "quantitative", latency_ms)
         body = response.json()
         content = body["choices"][0]["message"]["content"]
+        if not isinstance(content, str) or not content.strip():
+            _log("WARNING", "openrouter model text missing", latency_ms, log_dir, {"status": response.status_code})
+            chosen = _quantitative(eligible, limit)
+            missing = "model text was missing"
+            return AnalystResult(chosen, missing, {symbol: missing for symbol in chosen}, "quantitative", latency_ms)
         parsed = _parse_content(content)
         selected = [symbol for symbol in parsed.get("selected", []) if symbol in {row.symbol for row in eligible}]
         selected = selected[:limit]

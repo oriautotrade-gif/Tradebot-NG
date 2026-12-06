@@ -398,6 +398,33 @@ def test_learning_waits_until_1605(tmp_path: Path):
     close_handlers()
 
 
+def test_eod_wait_sleeps_with_the_time_module(monkeypatch):
+    import time as real_time
+
+    from learning_engine import session
+
+    assert session.time_module.sleep is real_time.sleep
+    slept: list[float] = []
+    moments = [
+        datetime(2026, 12, 4, 16, 5, tzinfo=ET),
+        datetime(2026, 12, 4, 16, 10, tzinfo=ET),
+    ]
+
+    class Clock:
+        def __init__(self) -> None:
+            self.index = 0
+
+        def now(self, _tz=None):
+            moment = moments[min(self.index, len(moments) - 1)]
+            self.index += 1
+            return moment
+
+    monkeypatch.setattr(session.time_module, "sleep", lambda seconds: slept.append(seconds))
+    monkeypatch.setattr(session, "datetime", Clock())
+    session._wait_until(session.time(16, 10))
+    assert slept == [15]
+
+
 def test_learning_engine_does_not_construct_a_broker():
     source = "\n".join(path.read_text(encoding="utf-8") for path in Path("learning_engine").glob("*.py"))
     assert "TradingClient" not in source

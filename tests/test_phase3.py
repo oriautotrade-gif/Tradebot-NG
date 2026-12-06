@@ -222,6 +222,18 @@ def test_analyst_uses_openrouter_model_and_falls_back(tmp_path: Path):
     assert fallback.selected == ["AAA", "BBB"]
     assert "CCC" not in fallback.selected
 
+    def missing(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": None}}]})
+
+    with httpx.Client(transport=httpx.MockTransport(missing)) as client:
+        blank = analyze(candidates, {"trials": 3}, SETTINGS, env_path=env, log_dir=tmp_path, client=client)
+    close_handlers()
+    assert blank.source == "quantitative"
+    assert blank.selected == ["AAA", "BBB"]
+    assert blank.ai_verdict == "model text was missing"
+    assert blank.reasons == {"AAA": "model text was missing", "BBB": "model text was missing"}
+    assert "openrouter model text missing" in (tmp_path / "optimizer.log").read_text(encoding="utf-8")
+
 
 def test_event_risk_is_removed_and_bounds_are_flagged():
     disabled = SETTINGS.model_copy(update={"llm_enabled": False})
@@ -263,6 +275,52 @@ def test_walk_keeps_going_until_enough_names_clear():
     assert [step["symbol"] for step in walk] == ["A", "B", "C", "D"]
     assert [step["kept"] for step in walk] == [False, True, False, True]
     assert seen == ["A", "B", "C", "D"]
+
+
+def test_missing_model_text_still_saves_the_watchlist(tmp_path: Path, monkeypatch):
+    env = tmp_path / ".env"
+    env.write_text("OPENROUTER_API_KEY=unit-test-key\n", encoding="utf-8")
+
+    def missing(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": "  "}}]})
+
+    def walk(order, _limit, _evaluate):
+        symbol = order[0]
+        return [symbol], [{"symbol": symbol, "kept": True, "rank": 1, "pnl_pct": 1.0, "params": {"timeframe": "5m"}}]
+
+    monkeypatch.setattr("optimizer.daily_trainer.walk_candidates", walk)
+    cache = tmp_path / "cache"
+    _write_symbol(cache, "AAA", adr_high=104.0)
+    with httpx.Client(transport=httpx.MockTransport(missing)) as client:
+        def analyst(candidates, optuna_metrics, settings, log_dir=None):
+            return analyze(
+                candidates,
+                optuna_metrics,
+                settings,
+                env_path=env,
+                log_dir=log_dir,
+                client=client,
+            )
+
+        result = run_trainer(
+            debug=True,
+            cache_dir=cache,
+            db_path=tmp_path / "trainer.db",
+            log_dir=tmp_path / "logs",
+            trials=1,
+            analyst=analyst,
+        )
+    close_handlers()
+    assert result.symbols == ["AAA"]
+    conn = connect(tmp_path / "trainer.db")
+    try:
+        row = conn.execute(
+            "SELECT ai_verdict, selection_reason_json FROM daily_watchlist WHERE symbol = 'AAA'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row["ai_verdict"] == "model text was missing"
+    assert json.loads(row["selection_reason_json"])["text"] == "model text was missing"
 
 
 def test_debug_trainer_uses_a_tiny_cached_search(tmp_path: Path):

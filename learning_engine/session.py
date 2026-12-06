@@ -5,7 +5,7 @@ The timer starts this module. It does not place orders.
 
 from __future__ import annotations
 
-import time
+import time as time_module
 from datetime import datetime, time
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -182,7 +182,7 @@ def _smtp_disabled(*_args, **_kwargs):
 
 def _wait_until(clock) -> None:
     while datetime.now(ET).time() < clock:
-        time.sleep(15)
+        time_module.sleep(15)
 
 
 if __name__ == "__main__":
