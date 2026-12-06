@@ -444,6 +444,8 @@ def test_optimizer_results_group_the_latest_backtest(tmp_path: Path):
     assert "DNA run" in page
     assert "How a name is picked" in page
     assert "DNA score" in page
+    assert "names finished" in page
+    assert "stalled" in page
     assert "Hard gates" in page
     assert 'id="top-pane"' in page
     assert "sticky top-0" in page
@@ -566,3 +568,33 @@ def test_manual_optimizer_replays_the_saved_session_count(tmp_path: Path, monkey
     assert rows["BE"]["walk_note"].startswith("Dropped:")
     assert rows["EVRL"]["walk_note"] == "Not scored, so the walk did not include this name."
     assert rows["EVRL"]["selected"] is False
+
+
+def test_quiet_optimizer_reads_stalled(tmp_path: Path):
+    import time
+
+    from web_dashboard.app import OPTIMIZER_STALL_SEC
+
+    client = _client(tmp_path, {}, lambda: None)
+    now = time.time()
+    client.app.state.jobs["live"] = {
+        "id": "live",
+        "kind": "optimizer",
+        "state": "running",
+        "error": None,
+        "result": None,
+        "started_at": now - 400,
+        "heartbeat_at": now - (OPTIMIZER_STALL_SEC + 5),
+        "progress": {"phase": "walk", "symbol": "BE", "day": "2026-12-04", "finished": 2},
+    }
+    quiet = client.get("/api/jobs/live").json()
+    assert quiet["state"] == "stalled"
+    assert quiet["progress"]["symbol"] == "BE"
+    assert quiet["progress"]["day"] == "2026-12-04"
+    assert quiet["progress"]["finished"] == 2
+    assert quiet["elapsed_sec"] >= 400
+    client.app.state.jobs["live"]["heartbeat_at"] = time.time()
+    fresh = client.get("/api/optimizer/results").json()["job"]
+    assert fresh["state"] == "running"
+    assert fresh["progress"]["symbol"] == "BE"
+    assert fresh["elapsed_sec"] >= 400

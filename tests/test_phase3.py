@@ -12,6 +12,7 @@ import pandas as pd
 
 from config.config_manager import load_settings
 from db.database import connect
+from data_engine.screener import ScreenHit
 from optimizer.ai_analyst import Candidate, analyze, params_look_overfit
 from optimizer.daily_trainer import DEBUG_TRIALS, run_trainer, walk_candidates
 from optimizer.simulator import SimParams, SimPhysics, persist_backtest, simulate_symbol
@@ -344,12 +345,20 @@ def test_debug_trainer_uses_a_tiny_cached_search(tmp_path: Path):
     conn = connect(tmp_path / "trainer.db")
     try:
         rows = conn.execute(
-            "SELECT symbol, allocated_capital, ai_verdict, selection_reason_json FROM daily_watchlist ORDER BY symbol"
+            "SELECT date, symbol, allocated_capital, ai_verdict, selection_reason_json FROM daily_watchlist ORDER BY date, symbol"
         ).fetchall()
         trades = conn.execute("SELECT mode, params_snapshot_json FROM trades").fetchall()
     finally:
         conn.close()
-    assert [row["symbol"] for row in rows] == sorted(result.symbols)
+    by_date: dict[str, list[str]] = {}
+    for row in rows:
+        by_date.setdefault(row["date"], []).append(row["symbol"])
+    if result.symbols:
+        assert by_date
+        for symbols in by_date.values():
+            assert symbols == sorted(result.symbols)
+    else:
+        assert rows == []
     if rows:
         assert rows[0]["allocated_capital"] == 100_000.0
         assert rows[0]["ai_verdict"] == "cached rank"
@@ -358,6 +367,55 @@ def test_debug_trainer_uses_a_tiny_cached_search(tmp_path: Path):
     assert trades
     assert {row["mode"] for row in trades} == {"backtest"}
     assert all(json.loads(row["params_snapshot_json"]).get("walk_rank") for row in trades)
+
+
+def test_watchlist_drops_names_the_walk_did_not_keep(tmp_path: Path):
+    from optimizer.ai_analyst import AnalystResult
+    from optimizer.daily_trainer import _save_watchlist
+
+    db = tmp_path / "watch.db"
+    conn = connect(db)
+    conn.execute(
+        """
+        INSERT INTO daily_watchlist (
+            date, symbol, similarity_score, backtest_score, ai_verdict,
+            allocated_capital, selection_reason_json, optimized_params_json
+        ) VALUES ('2026-12-06', 'DROPPED', 1, 0, 'old', 1, '{}', '{}'),
+                 ('2026-12-06', 'BE', 1, 0, 'old', 1, '{}', '{}')
+        """
+    )
+    conn.close()
+    hit = ScreenHit("BE", 80.0, "score", _row_metrics("BE"))
+    review = AnalystResult(["BE"], "kept", {"BE": "cleared 0.5%"}, "quantitative", 0.0)
+    _save_watchlist(
+        db,
+        date(2026, 12, 6),
+        ["BE"],
+        [hit],
+        {"BE": 1.2},
+        {"timeframe": "5m"},
+        review,
+        SETTINGS,
+    )
+    conn = connect(db)
+    try:
+        symbols = [row["symbol"] for row in conn.execute("SELECT symbol FROM daily_watchlist ORDER BY symbol")]
+    finally:
+        conn.close()
+    assert symbols == ["BE"]
+    _save_watchlist(db, date(2026, 12, 6), [], [], {}, {}, None, SETTINGS)
+    conn = connect(db)
+    try:
+        left = conn.execute("SELECT COUNT(*) AS n FROM daily_watchlist").fetchone()["n"]
+    finally:
+        conn.close()
+    assert left == 0
+
+
+def _row_metrics(symbol: str):
+    from data_engine.metrics import SymbolWindowMetrics
+
+    return SymbolWindowMetrics(symbol, 4.0, 0.4, 1_000_000_000, 0.02, 90, 110, 100)
 
 
 def test_debug_trainer_screens_the_multi_day_dna_window(tmp_path: Path):

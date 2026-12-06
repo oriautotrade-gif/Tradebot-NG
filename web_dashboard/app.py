@@ -6,6 +6,7 @@ import json
 import secrets
 import subprocess
 import threading
+import time
 import uuid
 from datetime import date, datetime
 from pathlib import Path
@@ -23,6 +24,7 @@ from live_trader.engine import HALT_PATH, LIVE_KEY, LIVE_SECRET, session_is_open
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = Path(__file__).resolve().parent / "static"
 LOG_DIR = ROOT / "logs"
+OPTIMIZER_STALL_SEC = 120
 LOG_NAMES = (
     "live_trader.log",
     "errors_and_alerts.log",
@@ -259,20 +261,65 @@ def _restart_engine() -> None:
 
 def _start_job(app: FastAPI, kind: str, fn) -> str:
     job_id = uuid.uuid4().hex[:12]
-    job = {"id": job_id, "kind": kind, "state": "running", "error": None, "result": None}
+    now = time.time()
+    job = {
+        "id": job_id,
+        "kind": kind,
+        "state": "running",
+        "error": None,
+        "result": None,
+        "started_at": now,
+        "heartbeat_at": now,
+        "progress": {"phase": kind, "symbol": "", "day": "", "finished": 0},
+    }
     with app.state.job_lock:
         app.state.jobs[job_id] = job
 
     def run() -> None:
+        app.state.current_job = job
         try:
             job["result"] = fn()
             job["state"] = "done"
+            job["heartbeat_at"] = time.time()
         except Exception as exc:
             job["state"] = "failed"
             job["error"] = _public_error(exc)
+            job["heartbeat_at"] = time.time()
+        finally:
+            if getattr(app.state, "current_job", None) is job:
+                app.state.current_job = None
 
     threading.Thread(target=run, name=f"job-{kind}", daemon=True).start()
     return job_id
+
+
+def _note_progress(app: FastAPI, **fields) -> None:
+    job = getattr(app.state, "current_job", None)
+    if job is None:
+        return
+    with app.state.job_lock:
+        job["heartbeat_at"] = time.time()
+        progress = dict(job.get("progress") or {})
+        progress.update(fields)
+        job["progress"] = progress
+
+
+def _job_view(job: dict) -> dict:
+    now = time.time()
+    started = float(job.get("started_at") or now)
+    heartbeat = float(job.get("heartbeat_at") or started)
+    state = job["state"]
+    if state == "running" and now - heartbeat > OPTIMIZER_STALL_SEC:
+        state = "stalled"
+    return {
+        "id": job["id"],
+        "kind": job["kind"],
+        "state": state,
+        "error": job["error"],
+        "result": job["result"],
+        "elapsed_sec": round(now - started, 1),
+        "progress": dict(job.get("progress") or {}),
+    }
 
 
 def _job(app: FastAPI, job_id: str) -> dict:
@@ -280,7 +327,7 @@ def _job(app: FastAPI, job_id: str) -> dict:
         job = app.state.jobs.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="job was not found")
-    return {"id": job["id"], "kind": job["kind"], "state": job["state"], "error": job["error"], "result": job["result"]}
+    return _job_view(job)
 
 
 def _run_dna(settings_path: Path) -> dict:
@@ -312,6 +359,7 @@ def _run_pick(app: FastAPI) -> dict:
         universe_loader=lambda: load_liquid_universe(engine.trading_client, make_screener_client(engine)),
         downloader=engine,
         db_path=app.state.db_path,
+        on_progress=lambda **fields: _note_progress(app, phase="pick", **fields),
     )
     app.state.pick_rows = rows
     return {"rows": rows, "selected": [row["symbol"] for row in rows if row.get("selected")]}
@@ -321,8 +369,10 @@ def _run_optimizer(app: FastAPI) -> dict:
     from optimizer.daily_trainer import run_trainer
 
     cache = _first_cache(app.state.cache_dirs)
+    _note_progress(app, phase="pick", symbol="", day="", finished=0)
     rows = _run_pick(app)["rows"]
     order = [row["symbol"] for row in rows if row.get("similarity") is not None]
+    _note_progress(app, phase="walk", symbol="", day="", finished=0)
     result = run_trainer(
         debug=False,
         symbols=order,
@@ -330,6 +380,7 @@ def _run_optimizer(app: FastAPI) -> dict:
         cache_dir=cache,
         db_path=app.state.db_path,
         log_dir=app.state.log_dir,
+        on_progress=lambda **fields: _note_progress(app, phase="walk", **fields),
     )
     kept = set(result.symbols)
     walked = {step["symbol"]: step for step in result.walk}
@@ -454,8 +505,9 @@ def _latest_job(app: FastAPI, kind: str) -> dict | None:
         matches = [job for job in app.state.jobs.values() if job["kind"] == kind]
     if not matches:
         return None
-    job = matches[-1]
-    return {"id": job["id"], "kind": job["kind"], "state": job["state"], "error": job["error"]}
+    view = _job_view(matches[-1])
+    view.pop("result", None)
+    return view
 
 
 def _walk_rows(chosen: list[tuple]) -> list[dict]:

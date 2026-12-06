@@ -297,15 +297,42 @@
       });
       box.appendChild(table);
     }
+    function formatElapsed(seconds) {
+      const total = Math.max(0, Math.round(Number(seconds) || 0));
+      const minutes = Math.floor(total / 60);
+      const remain = total % 60;
+      return minutes + "m " + remain + "s";
+    }
+    function optimizerStatusText(job) {
+      if (!job) return "";
+      const progress = job.progress || {};
+      if (job.state === "running" || job.state === "stalled") {
+        const where = [];
+        if (progress.phase === "pick") where.push(progress.symbol ? "scoring " + progress.symbol : "scoring the pool");
+        else {
+          if (progress.symbol) where.push(progress.symbol);
+          if (progress.day) where.push(progress.day);
+        }
+        return ["optimizer " + job.state].concat(where).concat([
+          (Number(progress.finished) || 0) + " names finished",
+          formatElapsed(job.elapsed_sec)
+        ]).join(" · ");
+      }
+      return job.kind + " " + job.state + (job.error ? " " + job.error : "");
+    }
     async function loadOptimizerResults() {
       try {
         const payload = await get("/api/optimizer/results");
-        const status = payload.job
-          ? payload.job.kind + " " + payload.job.state + (payload.job.error ? " " + payload.job.error : "")
-          : "";
+        const status = optimizerStatusText(payload.job);
         document.querySelectorAll("[data-optimizer-status]").forEach((node) => {
           node.textContent = status;
         });
+        const jobLine = document.getElementById("job");
+        if (jobLine && payload.job && (payload.job.state === "running" || payload.job.state === "stalled")) {
+          jobLine.textContent = status;
+        }
+        const live = payload.job && (payload.job.state === "running" || payload.job.state === "stalled");
+        if (live) return;
         const dates = [];
         (payload.rows || []).forEach((row) => {
           if (row.date && dates.indexOf(row.date) < 0) dates.push(row.date);
@@ -885,6 +912,7 @@
       refreshHeader();
       loadPick();
       if (!window._dashTimer) window._dashTimer = setInterval(refreshHeader, 5000);
+      if (!window._optimizerTimer) window._optimizerTimer = setInterval(loadOptimizerResults, 2000);
     }
     startApp();
   </script>

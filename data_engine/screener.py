@@ -274,6 +274,7 @@ def pick_stocks(
     stats: dict[str, tuple[float | None, date | None]] | None = None,
     db_path: Path | None = None,
     today: date | None = None,
+    on_progress=None,
 ) -> list[dict]:
     """Score every most-active name and every DNA reference. No optimizer search.
 
@@ -299,7 +300,13 @@ def pick_stocks(
     missing: list[str] = []
     as_of = today or (distinct[-1] if distinct else _today(settings))
     window: list[Session] | None = None if sessions is None else list(sessions)[-day_count:]
+    finished = 0
     for symbol in names:
+        if on_progress is not None:
+            try:
+                on_progress(symbol=symbol, day="", finished=finished)
+            except Exception:
+                pass
         have = catalog.get(symbol, set())
         if len(have) >= day_count:
             use = sorted(have)[-day_count:]
@@ -308,11 +315,13 @@ def pick_stocks(
                 as_of = use[-1]
             except (OSError, ValueError, KeyError):
                 missing.append(symbol)
+            finished += 1
             continue
         if window is None and downloader is not None:
             window = list(downloader.recent_sessions(day_count))[-day_count:]
         if window is None:
             missing.append(symbol)
+            finished += 1
             continue
         needed = [session for session in window if session.day not in have]
         try:
@@ -322,6 +331,7 @@ def pick_stocks(
             as_of = window[-1].day
         except (OSError, ValueError, KeyError, RuntimeError):
             missing.append(symbol)
+        finished += 1
     gates = widen_source_gates(profile, measured, settings.reference_symbols)
     rows = [
         _assessment_row(row, gates)

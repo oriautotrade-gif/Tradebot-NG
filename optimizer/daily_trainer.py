@@ -10,11 +10,12 @@ import json
 import resource
 import time
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import optuna
 import pandas as pd
+from zoneinfo import ZoneInfo
 
 from config.config_manager import DEFAULT_SETTINGS_PATH, Settings, load_settings
 from data_engine.downloader import DEFAULT_CACHE_DIR
@@ -109,6 +110,7 @@ def run_trainer(
     trials: int | None = None,
     analyst=None,
     symbols: list[str] | None = None,
+    on_progress=None,
 ) -> TrainResult:
     started = time.perf_counter()
     optuna.logging.set_verbosity(optuna.logging.WARNING)
@@ -160,9 +162,27 @@ def run_trainer(
     trial_count = trials if trials is not None else (DEBUG_TRIALS if debug else 12)
     walk_id = str(time.time_ns())
 
+    finished = {"count": 0}
+
     def evaluate(symbol: str) -> dict:
-        params, _value = _optimize(cache, catalog, [symbol], days, settings, trial_count)
+        _report(on_progress, symbol=symbol, day=days[0].isoformat() if days else "", finished=finished["count"])
+        params, _value = _optimize(
+            cache,
+            catalog,
+            [symbol],
+            days,
+            settings,
+            trial_count,
+            on_day=lambda day: _report(
+                on_progress,
+                symbol=symbol,
+                day=day.isoformat(),
+                finished=finished["count"],
+            ),
+        )
         closed = _closed_trades(cache, catalog, symbol, days, params, settings)
+        finished["count"] += 1
+        _report(on_progress, symbol=symbol, day=days[-1].isoformat() if days else "", finished=finished["count"])
         return {
             "pct": _notional_pct(closed),
             "pnl_usd": sum(float(trade.pnl_usd) for trade in closed),
@@ -182,6 +202,7 @@ def run_trainer(
         if step["kept"] and step["pnl_pct"] is not None and step["symbol"] in set(keepers)
     }
     public_walk = [{key: value for key, value in step.items() if key != "trades"} for step in walk]
+    watch_days = _watchlist_days(settings, days[-1])
     if keepers:
         headlines = {} if debug else _headlines(keepers, log_dir)
         saved_params = params_by_symbol.get(keepers[0], {})
@@ -218,19 +239,31 @@ def run_trainer(
             settings,
             log_dir=log_dir,
         )
-        _save_watchlist(
-            db_path,
-            days[-1],
-            keepers,
-            screened,
-            symbol_scores,
-            saved_params,
-            review,
-            settings,
-            params_by_symbol=params_by_symbol,
-        )
+        for watch_day in watch_days:
+            _save_watchlist(
+                db_path,
+                watch_day,
+                keepers,
+                screened,
+                symbol_scores,
+                saved_params,
+                review,
+                settings,
+                params_by_symbol=params_by_symbol,
+            )
         analyst_source = review.source
     else:
+        for watch_day in watch_days:
+            _save_watchlist(
+                db_path,
+                watch_day,
+                [],
+                [],
+                {},
+                {},
+                None,
+                settings,
+            )
         analyst_source = "quantitative"
     runtime = time.perf_counter() - started
     peak_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
@@ -347,7 +380,15 @@ def _notional_pct(trades) -> float | None:
     return dollars / notional * 100.0
 
 
-def _optimize(cache: Path, catalog: dict[str, set[date]], symbols: list[str], days: list[date], settings: Settings, trials: int):
+def _optimize(
+    cache: Path,
+    catalog: dict[str, set[date]],
+    symbols: list[str],
+    days: list[date],
+    settings: Settings,
+    trials: int,
+    on_day=None,
+):
     physics = SimPhysics.from_settings(settings)
     loaded = _load_pairs(cache, catalog, symbols, days)
 
@@ -355,7 +396,18 @@ def _optimize(cache: Path, catalog: dict[str, set[date]], symbols: list[str], da
         params = _suggest(trial, settings)
         scores: list[float] = []
         for (symbol, day), (bars, quotes) in loaded.items():
-            trades = simulate_symbol(bars, quotes, params, physics, settings, symbol, day)
+            if on_day is not None:
+                on_day(day)
+            trades = simulate_symbol(
+                bars,
+                quotes,
+                params,
+                physics,
+                settings,
+                symbol,
+                day,
+                on_pulse=None if on_day is None else (lambda: on_day(day)),
+            )
             if trades:
                 scores.append(sum(trade.pnl_pct for trade in trades) / len(trades))
         if not scores:
@@ -494,6 +546,25 @@ def _headlines(symbols: list[str], log_dir: Path | None) -> dict[str, list[str]]
         return {}
 
 
+def _watchlist_days(settings: Settings, sim_day: date) -> list[date]:
+    """The replay date and the New York date the engine reads."""
+    today = datetime.now(ZoneInfo(settings.trading_hours.timezone)).date()
+    days: list[date] = []
+    for day in (sim_day, today):
+        if day not in days:
+            days.append(day)
+    return days
+
+
+def _report(callback, **fields) -> None:
+    if callback is None:
+        return
+    try:
+        callback(**fields)
+    except Exception:
+        return
+
+
 def _save_watchlist(
     db_path,
     day: date,
@@ -507,8 +578,17 @@ def _save_watchlist(
 ) -> None:
     allocated = _allocation(settings)
     by_symbol = {hit.symbol: hit for hit in screened}
+    kept = [str(symbol) for symbol in symbols]
     conn = connect(db_path) if db_path is not None else connect()
     try:
+        if kept:
+            marks = ",".join("?" for _ in kept)
+            conn.execute(
+                f"DELETE FROM daily_watchlist WHERE date = ? AND symbol NOT IN ({marks})",
+                (day.isoformat(), *kept),
+            )
+        else:
+            conn.execute("DELETE FROM daily_watchlist WHERE date = ?", (day.isoformat(),))
         for symbol in symbols:
             hit = by_symbol[symbol]
             reason = selection_payload(

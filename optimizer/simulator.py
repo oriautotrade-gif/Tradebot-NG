@@ -86,6 +86,7 @@ def simulate_symbol(
     settings: Settings,
     symbol: str,
     day: date,
+    on_pulse=None,
 ) -> list[SimTrade]:
     """Replay one regular session. Returns closed trades only."""
     if params.timeframe not in TIMEFRAMES:
@@ -120,7 +121,11 @@ def simulate_symbol(
     pending_exit: dict | None = None
     max_trades = settings.max_trades_per_day
 
+    if on_pulse is not None:
+        on_pulse()
     for index, now in enumerate(times):
+        if on_pulse is not None and index % 4000 == 0:
+            on_pulse()
         if now < session_open or now > session_close:
             continue
         bid = float(bids[index])
