@@ -47,7 +47,11 @@
       <article class="bg-slate-900 rounded p-3 md:col-span-2" title="The optimizer walks the similarity list, one stock at a time, including DNA references. It keeps a name when the best profit is at least 0.5% of entry notional, otherwise it drops that name and tries the next, until the daily stock limit is filled or the list ends.">
         <h2 class="font-semibold mb-2" title="One row per simulated day. Kept or dropped applies to the stock, from its best profit across those days.">Optimizer results</h2>
         <p class="text-sm text-slate-400 mb-2" title="How the traded names are chosen.">DNA score, then hard gates, then the walk. The walk takes one stock at a time. A DNA reference is included only because it was scored with the same calculation as every other name. Keep a name only when its best profit is at least 0.5% of entry notional, otherwise the next name, until the daily stock limit. Each row is one day that was checked, with the parameters and why.</p>
-        <p data-optimizer-status class="text-sm text-slate-300 mb-2" title="Running, done, or failed for the optimizer job in this dashboard process."></p>
+        <div class="flex flex-wrap items-center gap-3 mb-2">
+          <progress data-optimizer-bar class="h-2 w-48" value="0" max="1" hidden title="Names finished out of the ranked list. The bar fills as each stock finishes."></progress>
+          <span data-optimizer-count class="text-sm text-slate-300" title="Names finished out of the ranked list."></span>
+          <p data-optimizer-status class="text-sm text-slate-300" title="Running, stalled, done, or failed, with the current symbol, day, and elapsed time."></p>
+        </div>
         <p data-optimizer-days class="text-sm text-slate-300 mb-2" title="The session dates this optimizer job replayed.">Days checked: waiting for the last optimizer job.</p>
         <div data-optimizer-table class="text-sm text-slate-300 overflow-x-auto" title="Date, symbol, dollar profit, percent of entry notional, the parameters for that stock, and whether the walk kept or dropped it and why.">Loading</div>
       </article>
@@ -87,7 +91,7 @@
           <ol class="list-decimal ml-5 space-y-1">
             <li><span class="font-medium">DNA score.</span> <span id="stage-score">Rank by similarity. A DNA reference uses the same calculation and is not forced to pass.</span></li>
             <li><span class="font-medium">Hard gates.</span> <span id="stage-gates">Spread cap, dollar-volume floor, price band, and blacklist. The pick widens each gate to the DNA sources' own range, with tolerance, so a source cannot fail a floor built from the set. ADR and 5-minute ATR are not gates.</span></li>
-            <li><span class="font-medium">Walk.</span> <span id="stage-walk">One stock at a time. Keep only if best PnL is at least 0.5% of entry notional, else the next name, until the daily stock limit. Days checked, the parameters chosen, and why are on the optimizer table.</span></li>
+            <li><span class="font-medium">Walk.</span> <span id="stage-walk">One stock at a time down the full ranked list. Keep only if best PnL is at least 0.5% of entry notional, else the next name, until the daily stock limit or the list ends. It does not stop after the first few names. Days checked, the parameters chosen, and why are on the optimizer table.</span></li>
           </ol>
         </div>
         <div id="pick-table" class="text-sm text-slate-300 overflow-x-auto" title="Symbol, similarity, pass or fail, and each measurement versus its DNA floor. A DNA reference label does not change the score."></div>
@@ -95,7 +99,11 @@
       <div class="mt-4 bg-slate-900 rounded p-3 overflow-x-auto" title="The walk from the latest optimizer run. Each row is one simulated day, with kept or dropped and why.">
         <h2 class="font-semibold mb-2" title="One row per simulated day. Kept or dropped applies to the stock, from its best profit across those days.">Optimizer results</h2>
         <p class="text-sm text-slate-400 mb-2" title="How the traded names are chosen.">DNA score, then hard gates, then the walk. The walk takes one stock at a time. A DNA reference is included only because it was scored with the same calculation as every other name. Keep a name only when its best profit is at least 0.5% of entry notional, otherwise the next name, until the daily stock limit. Each row is one day that was checked, with the parameters and why.</p>
-        <p data-optimizer-status class="text-sm text-slate-300 mb-2" title="Running, done, or failed for the optimizer job in this dashboard process."></p>
+        <div class="flex flex-wrap items-center gap-3 mb-2">
+          <progress data-optimizer-bar class="h-2 w-48" value="0" max="1" hidden title="Names finished out of the ranked list. The bar fills as each stock finishes."></progress>
+          <span data-optimizer-count class="text-sm text-slate-300" title="Names finished out of the ranked list."></span>
+          <p data-optimizer-status class="text-sm text-slate-300" title="Running, stalled, done, or failed, with the current symbol, day, and elapsed time."></p>
+        </div>
         <p data-optimizer-days class="text-sm text-slate-300 mb-2" title="The session dates this optimizer job replayed.">Days checked: waiting for the last optimizer job.</p>
         <div data-optimizer-table class="text-sm text-slate-300 overflow-x-auto" title="Date, symbol, dollar profit, percent of entry notional, the parameters for that stock, and whether the walk kept or dropped it and why."></div>
       </div>
@@ -313,17 +321,29 @@
           if (progress.symbol) where.push(progress.symbol);
           if (progress.day) where.push(progress.day);
         }
-        return ["optimizer " + job.state].concat(where).concat([
-          (Number(progress.finished) || 0) + " names finished",
-          formatElapsed(job.elapsed_sec)
-        ]).join(" · ");
+        return ["optimizer " + job.state].concat(where).concat([formatElapsed(job.elapsed_sec)]).join(" · ");
       }
       return job.kind + " " + job.state + (job.error ? " " + job.error : "");
+    }
+    function paintOptimizerBar(job) {
+      const progress = (job && job.progress) || {};
+      const finished = Number(progress.finished) || 0;
+      const total = Number(progress.total) || 0;
+      const live = !!(job && (job.state === "running" || job.state === "stalled") && total > 0);
+      document.querySelectorAll("[data-optimizer-bar]").forEach((bar) => {
+        bar.hidden = !live;
+        bar.max = total > 0 ? total : 1;
+        bar.value = live ? Math.min(finished, total) : 0;
+      });
+      document.querySelectorAll("[data-optimizer-count]").forEach((node) => {
+        node.textContent = live ? (finished + " / " + total + " names finished") : "";
+      });
     }
     async function loadOptimizerResults() {
       try {
         const payload = await get("/api/optimizer/results");
         const status = optimizerStatusText(payload.job);
+        paintOptimizerBar(payload.job);
         document.querySelectorAll("[data-optimizer-status]").forEach((node) => {
           node.textContent = status;
         });
@@ -638,9 +658,10 @@
           + ", and the blacklist. The pick widens each gate to the DNA sources' own range, with tolerance, so a source cannot fail a floor built from the set. A miss fails. ADR and 5-minute ATR are not gates.";
       }
       if (walk) {
-        walk.textContent = "One stock at a time down that rank. Replay the last " + days
+        walk.textContent = "One stock at a time down the full ranked list. Replay the last " + days
           + " sessions. Keep a name only when its best profit is at least 0.5% of entry notional. Otherwise drop it and try the next, until "
-          + limit + " names are kept. A DNA reference is in the walk only because it was scored. Days checked, the parameters chosen, and why are on the optimizer table.";
+          + limit + " names are kept or the list ends. It does not stop after the first " + limit
+          + " names. A DNA reference is in the walk only because it was scored. Days checked, the parameters chosen, and why are on the optimizer table.";
       }
     }
     async function loadSettings() {
@@ -739,6 +760,13 @@
       await track("/api/dna/pick");
       loadPick();
     });
+    function walkChoice(row) {
+      const note = String((row && row.walk_note) || "");
+      if (row && (row.selected || note.indexOf("Kept:") === 0)) return "kept";
+      if (note.indexOf("Dropped:") === 0) return "dropped";
+      if (note.indexOf("Not reached") === 0) return "not reached";
+      return "";
+    }
     function renderPick(rows) {
       const box = document.getElementById("pick-table");
       box.innerHTML = "";
@@ -759,8 +787,8 @@
         ["Similarity", "0 to 100. Closer to the locked DNA scores higher."],
         ["Result", "pass cleared the spread cap, dollar-volume floor, and price band, and is not blacklisted. fail missed at least one. A DNA reference uses the same rule."],
         ["DNA", "Reference means this ticker is a template the profile was built from. The similarity and pass or fail are still the normal calculation."],
-        ["Selected", "yes when the walk kept this name. no when it was walked and not kept. Blank before the walk."],
-        ["Why", "The real reason this name was kept, dropped, not scored, or not reached."],
+        ["Selected", "kept when the walk tried this name and it cleared 0.5%. dropped when it was tried and missed. not reached only when four names were already kept, or the ranked list ended."],
+        ["Why", "Kept or dropped after the name was tried. Not reached only when the list ended or the daily limit was already kept."],
         ["ADR", "Average daily range in percent, versus the DNA target."],
         ["ATR", "5-minute ATR in percent, versus the DNA target."],
         ["Spread", "Average spread in percent, versus the maximum DNA allows."],
@@ -789,7 +817,7 @@
           [row.similarity == null ? "" : Number(row.similarity).toFixed(1), "Similarity from 0 to 100."],
           [row.status || (row.passed ? "pass" : "fail"), failed ? "Failed: " + (reason || "DNA floor") : "Passed the DNA floors."],
           [row.dna_reference ? "reference" : "", row.dna_reference ? "Template stock. Scored with the same calculation as every other name." : "Not a DNA template stock."],
-          [row.selected ? "yes" : (row.walk_note ? "no" : ""), row.selected ? "The walk kept this name." : (row.walk_note ? "The walk did not keep this name." : "The optimizer has not walked this name yet.")],
+          [walkChoice(row), walkChoice(row) === "kept" ? "Tried, and the best profit cleared 0.5%." : (walkChoice(row) === "dropped" ? "Tried, and the best profit missed 0.5%." : (walkChoice(row) === "not reached" ? "The walk did not try this name." : "The optimizer has not walked this name yet."))],
           [row.walk_note || "", row.walk_note || "No walk reason yet."],
           [versus(row.adr_pct, row.adr_target, 2, "%"), "ADR percent versus the DNA target."],
           [versus(row.atr_5m_pct, row.atr_target, 2, "%"), "5-minute ATR percent versus the DNA target."],

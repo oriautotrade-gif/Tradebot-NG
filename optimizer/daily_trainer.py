@@ -100,6 +100,34 @@ def walk_candidates(symbols: list[str], limit: int, evaluate) -> tuple[list[str]
     return kept, walk
 
 
+def annotate_pick_rows(rows: list[dict], walk: list[dict], kept: list[str], limit: int) -> None:
+    """Mark each pick row kept, dropped, or not reached.
+
+    Not reached is only for a name the walk did not try: either four names were
+    already kept, or the ranked list ended before that name.
+    """
+    by_symbol = {str(step["symbol"]): step for step in walk}
+    kept_set = {str(symbol) for symbol in kept}
+    filled = len(kept_set) >= max(1, int(limit))
+    for row in rows:
+        symbol = str(row.get("symbol") or "")
+        step = by_symbol.get(symbol)
+        if step is not None:
+            row["selected"] = bool(step.get("kept")) and symbol in kept_set
+            row["walk_note"] = step.get("reason") or walk_reason(bool(step.get("kept")), step.get("pnl_pct"))
+            continue
+        row["selected"] = False
+        if filled and row.get("similarity") is not None:
+            count = int(limit)
+            row["walk_note"] = (
+                "Not reached. 1 name was already kept."
+                if count == 1
+                else f"Not reached. {count} names were already kept."
+            )
+        else:
+            row["walk_note"] = "Not reached. The ranked list ended before this name."
+
+
 def run_trainer(
     *,
     debug: bool = False,

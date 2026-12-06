@@ -445,6 +445,7 @@ def test_optimizer_results_group_the_latest_backtest(tmp_path: Path):
     assert "How a name is picked" in page
     assert "DNA score" in page
     assert "names finished" in page
+    assert "data-optimizer-bar" in page
     assert "stalled" in page
     assert "Hard gates" in page
     assert 'id="top-pane"' in page
@@ -566,8 +567,49 @@ def test_manual_optimizer_replays_the_saved_session_count(tmp_path: Path, monkey
     rows = {row["symbol"]: row for row in client.get("/api/dna/pick").json()["rows"]}
     assert rows["BE"]["selected"] is False
     assert rows["BE"]["walk_note"].startswith("Dropped:")
-    assert rows["EVRL"]["walk_note"] == "Not scored, so the walk did not include this name."
+    assert rows["EVRL"]["walk_note"] == "Not reached. The ranked list ended before this name."
     assert rows["EVRL"]["selected"] is False
+    assert job["progress"]["total"] == 1
+
+
+def test_optimizer_sends_every_ranked_name(tmp_path: Path, monkeypatch):
+    import time
+
+    import data_engine.screener as screener
+    import optimizer.daily_trainer as trainer
+
+    names = ["NBIS", "IREN", "ANT", "SNDK", "BE", "PATH"]
+    captured = {}
+
+    def fake_pick(*_args, **_kwargs):
+        return [{"symbol": name, "similarity": 90 - index, "status": "pass"} for index, name in enumerate(names)]
+
+    def fake_run_trainer(**kwargs):
+        captured["symbols"] = list(kwargs["symbols"])
+        return trainer.TrainResult(
+            symbols=[],
+            runtime_sec=0.0,
+            peak_rss_mb=0.0,
+            trials=1,
+            days=1,
+            analyst_source="quantitative",
+            watchlist_date="2026-12-04",
+            walk=[],
+        )
+
+    monkeypatch.setattr(screener, "pick_stocks", fake_pick)
+    monkeypatch.setattr(trainer, "run_trainer", fake_run_trainer)
+    client = _client(tmp_path, {}, lambda: None)
+    job_id = client.post("/api/optimizer").json()["job_id"]
+    job = {"state": "running"}
+    for _ in range(50):
+        job = client.get("/api/jobs/" + job_id).json()
+        if job["state"] != "running":
+            break
+        time.sleep(0.05)
+    assert job["state"] == "done"
+    assert captured["symbols"] == names
+    assert job["progress"]["total"] == len(names)
 
 
 def test_quiet_optimizer_reads_stalled(tmp_path: Path):

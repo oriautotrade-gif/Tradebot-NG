@@ -278,6 +278,48 @@ def test_walk_keeps_going_until_enough_names_clear():
     assert seen == ["A", "B", "C", "D"]
 
 
+def test_walk_does_not_stop_after_the_first_four_names():
+    seen: list[str] = []
+
+    def evaluate(symbol: str) -> dict:
+        seen.append(symbol)
+        pnl = 0.8 if symbol in {"E", "F"} else 0.1
+        return {"pct": pnl, "pnl_usd": pnl, "params": {"timeframe": "5m"}}
+
+    kept, walk = walk_candidates(["A", "B", "C", "D", "E", "F"], 4, evaluate)
+    assert kept == ["E", "F"]
+    assert [step["symbol"] for step in walk] == ["A", "B", "C", "D", "E", "F"]
+    assert seen == ["A", "B", "C", "D", "E", "F"]
+
+
+def test_unreached_note_says_why_the_walk_stopped():
+    from optimizer.daily_trainer import annotate_pick_rows
+
+    rows = [
+        {"symbol": "A", "similarity": 90},
+        {"symbol": "B", "similarity": 80},
+        {"symbol": "C", "similarity": 70},
+        {"symbol": "D", "similarity": None},
+    ]
+    walk = [
+        {"symbol": "A", "kept": True, "reason": "Kept: best profit was 0.80% of entry notional, at least 0.5%", "pnl_pct": 0.8},
+        {"symbol": "B", "kept": False, "reason": "Dropped: best profit was 0.10% of entry notional, under 0.5%.", "pnl_pct": 0.1},
+    ]
+    annotate_pick_rows(rows, walk, ["A", "B", "C", "E"], 4)
+    assert rows[0]["walk_note"].startswith("Kept:")
+    assert rows[0]["selected"] is True
+    assert rows[1]["walk_note"].startswith("Dropped:")
+    assert rows[1]["selected"] is False
+    assert rows[2]["walk_note"] == "Not reached. 4 names were already kept."
+    assert rows[3]["walk_note"] == "Not reached. The ranked list ended before this name."
+    short = [
+        {"symbol": "A", "similarity": 90},
+        {"symbol": "Z", "similarity": 10},
+    ]
+    annotate_pick_rows(short, walk[:1], ["A"], 4)
+    assert short[1]["walk_note"] == "Not reached. The ranked list ended before this name."
+
+
 def test_missing_model_text_still_saves_the_watchlist(tmp_path: Path, monkeypatch):
     env = tmp_path / ".env"
     env.write_text("OPENROUTER_API_KEY=unit-test-key\n", encoding="utf-8")

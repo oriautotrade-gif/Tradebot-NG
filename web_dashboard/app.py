@@ -270,7 +270,7 @@ def _start_job(app: FastAPI, kind: str, fn) -> str:
         "result": None,
         "started_at": now,
         "heartbeat_at": now,
-        "progress": {"phase": kind, "symbol": "", "day": "", "finished": 0},
+        "progress": {"phase": kind, "symbol": "", "day": "", "finished": 0, "total": 0},
     }
     with app.state.job_lock:
         app.state.jobs[job_id] = job
@@ -366,13 +366,19 @@ def _run_pick(app: FastAPI) -> dict:
 
 
 def _run_optimizer(app: FastAPI) -> dict:
-    from optimizer.daily_trainer import run_trainer
+    from optimizer.daily_trainer import annotate_pick_rows, run_trainer
 
     cache = _first_cache(app.state.cache_dirs)
-    _note_progress(app, phase="pick", symbol="", day="", finished=0)
+    settings = load_settings(app.state.settings_path)
+    _note_progress(app, phase="pick", symbol="", day="", finished=0, total=0)
     rows = _run_pick(app)["rows"]
     order = [row["symbol"] for row in rows if row.get("similarity") is not None]
-    _note_progress(app, phase="walk", symbol="", day="", finished=0)
+    ranked = len(order)
+
+    def on_walk(**fields) -> None:
+        _note_progress(app, phase="walk", total=ranked, **fields)
+
+    _note_progress(app, phase="walk", symbol="", day="", finished=0, total=ranked)
     result = run_trainer(
         debug=False,
         symbols=order,
@@ -380,21 +386,9 @@ def _run_optimizer(app: FastAPI) -> dict:
         cache_dir=cache,
         db_path=app.state.db_path,
         log_dir=app.state.log_dir,
-        on_progress=lambda **fields: _note_progress(app, phase="walk", **fields),
+        on_progress=on_walk,
     )
-    kept = set(result.symbols)
-    walked = {step["symbol"]: step for step in result.walk}
-    for row in rows:
-        step = walked.get(row["symbol"])
-        if step is None:
-            row["selected"] = False
-            if row.get("similarity") is None:
-                row["walk_note"] = "Not scored, so the walk did not include this name."
-            else:
-                row["walk_note"] = "Not reached. Enough names had already cleared 0.5% of entry notional."
-            continue
-        row["selected"] = row["symbol"] in kept
-        row["walk_note"] = step.get("reason") or ""
+    annotate_pick_rows(rows, result.walk, list(result.symbols), settings.max_daily_stocks)
     app.state.pick_rows = rows
     return {"symbols": list(result.symbols), "watchlist_date": result.watchlist_date, "walk": result.walk}
 
