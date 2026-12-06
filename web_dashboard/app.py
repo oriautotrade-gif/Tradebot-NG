@@ -366,13 +366,13 @@ def _run_pick(app: FastAPI) -> dict:
 
 
 def _run_optimizer(app: FastAPI) -> dict:
-    from optimizer.daily_trainer import annotate_pick_rows, run_trainer
+    from optimizer.daily_trainer import annotate_pick_rows, ranked_symbols, run_trainer
 
     cache = _first_cache(app.state.cache_dirs)
     settings = load_settings(app.state.settings_path)
     _note_progress(app, phase="pick", symbol="", day="", finished=0, total=0)
     rows = _run_pick(app)["rows"]
-    order = [row["symbol"] for row in rows if row.get("similarity") is not None]
+    order = ranked_symbols(rows)
     ranked = len(order)
 
     def on_walk(**fields) -> None:

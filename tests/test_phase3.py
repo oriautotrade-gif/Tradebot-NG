@@ -133,6 +133,38 @@ def test_short_breakout_fills_bid_minus_slippage():
     assert trade.exit_reason == "stop"
 
 
+def test_open_trade_closes_at_1555_with_a_pnl():
+    quotes = _quotes(
+        [
+            (5, 0, 100.40, 100.45),
+            (5, 1, 100.40, 100.45),
+            (385, 0, 100.50, 100.55),
+            (390, 0, 101.00, 101.05),
+        ]
+    )
+    trades = simulate_symbol(_session_bars(), quotes, _params(), _physics(), SETTINGS, "BE", DAY)
+    assert len(trades) == 1
+    trade = trades[0]
+    assert trade.exit_reason == "session_flat_1555"
+    assert trade.exit_time == _et(15, 55)
+    assert trade.pnl_usd is not None
+    assert trade.pnl_pct is not None
+    assert trade.entry_time < trade.exit_time
+
+
+def test_failed_names_stay_in_the_ranked_walk():
+    from optimizer.daily_trainer import ranked_symbols
+
+    order = ranked_symbols(
+        [
+            {"symbol": "PASS", "similarity": 70, "passed": True, "status": "pass"},
+            {"symbol": "FAIL", "similarity": 90, "passed": False, "status": "fail"},
+            {"symbol": "NONE", "similarity": None, "passed": False, "status": "fail"},
+        ]
+    )
+    assert order == ["FAIL", "PASS"]
+
+
 def test_open_buffer_and_overextension_block_entries():
     quotes = _quotes([(5, 0, 100.40, 100.45), (5, 1, 100.40, 100.45)])
     assert simulate_symbol(_session_bars(), quotes, _params(open_buffer_mins=20), _physics(), SETTINGS, "NVDA", DAY) == []

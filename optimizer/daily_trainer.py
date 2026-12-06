@@ -73,6 +73,13 @@ def walk_reason(kept: bool, pct: float | None) -> str:
     return f"Dropped: best profit was {float(pct):.2f}% of entry notional, under 0.5%."
 
 
+def ranked_symbols(rows: list[dict]) -> list[str]:
+    """Every scored name, including a failed gate, best similarity first."""
+    scored = [row for row in rows if row.get("similarity") is not None]
+    scored.sort(key=lambda row: (-float(row["similarity"]), str(row.get("symbol") or "")))
+    return [str(row["symbol"]) for row in scored]
+
+
 def walk_candidates(symbols: list[str], limit: int, evaluate) -> tuple[list[str], list[dict]]:
     """Optimize down the similarity list until `limit` names clear 0.5%, or the list ends."""
     kept: list[str] = []
@@ -160,7 +167,7 @@ def run_trainer(
             downloader=engine,
             db_path=Path(db_path) if db_path is not None else DEFAULT_DB_PATH,
         )
-        explicit = [row["symbol"] for row in picked if row.get("similarity") is not None]
+        explicit = ranked_symbols(picked)
     catalog = _cached_days(cache)
     if not catalog:
         raise RuntimeError("no cached bars and quotes")
@@ -352,7 +359,7 @@ def _closed_trades(cache, catalog, symbol: str, days, params_dict, settings: Set
 
 
 def _persist_walk(db_path, days: list[date], walk: list[dict], walk_id: str) -> None:
-    """One result for every simulated day, including a day with no closed trade."""
+    """Closed trades only. A day with no fill is not stored as a blank row."""
     conn = connect(db_path) if db_path is not None else connect()
     try:
         for step in walk:
@@ -370,25 +377,11 @@ def _persist_walk(db_path, days: list[date], walk: list[dict], walk_id: str) -> 
                     ordered.append(day)
             for day in ordered:
                 day_trades = by_day.get(day, [])
-                if day_trades:
-                    for trade in day_trades:
-                        trade.params_snapshot = dict(snapshot)
-                    persist_backtest(conn, day_trades)
+                if not day_trades:
                     continue
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO trades (
-                        trade_id, mode, date, symbol, side, exit_time, pnl_usd, params_snapshot_json
-                    ) VALUES (?, 'backtest', ?, ?, 'long', ?, NULL, ?)
-                    """,
-                    (
-                        f"{step['symbol']}-{day.isoformat()}-walk",
-                        day.isoformat(),
-                        step["symbol"],
-                        f"{day.isoformat()}T00:00:00+00:00",
-                        json.dumps(snapshot, sort_keys=True),
-                    ),
-                )
+                for trade in day_trades:
+                    trade.params_snapshot = dict(snapshot)
+                persist_backtest(conn, day_trades)
     finally:
         conn.close()
 

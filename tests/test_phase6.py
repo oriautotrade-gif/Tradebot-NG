@@ -536,11 +536,7 @@ def test_optimizer_lists_each_checked_day(tmp_path: Path):
     )
     client = _client(tmp_path, {}, lambda: None)
     rows = client.get("/api/optimizer/results").json()["rows"]
-    assert [row["date"] for row in rows] == ["2026-12-02", "2026-12-03"]
-    assert {row["symbol"] for row in rows} == {"BE"}
-    assert rows[0]["kept"] is True
-    assert rows[0]["pnl_usd"] is None
-    assert "1.20%" in rows[0]["reason"]
+    assert rows == []
 
 
 def test_pick_stocks_route_accepts_post(tmp_path: Path, monkeypatch):

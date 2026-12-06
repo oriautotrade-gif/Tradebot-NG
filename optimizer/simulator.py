@@ -100,6 +100,7 @@ def simulate_symbol(
     day_open = float(prepared_bars.iloc[0]["open"])
     session_open = datetime(day.year, day.month, day.day, 9, 30, tzinfo=tz)
     session_close = datetime(day.year, day.month, day.day, 16, 0, tzinfo=tz)
+    flat_at = datetime(day.year, day.month, day.day, 15, 55, tzinfo=tz)
     entry_after = session_open + timedelta(minutes=params.open_buffer_mins)
     latency = timedelta(milliseconds=physics.measured_latency_ms)
     slip = physics.measured_slippage_pct / 100.0
@@ -152,11 +153,11 @@ def simulate_symbol(
                 trades.append(closed)
                 continue
 
-        if position is not None and pending_exit is None:
+        if position is not None and pending_exit is None and now < flat_at:
             _arm_trail(position, now, bid, ask, step)
 
-        if position is not None and now >= session_close and pending_exit is None:
-            pending_exit = {"time": now + latency, "reason": "session_close", "slip": slip}
+        if position is not None and now >= flat_at and pending_exit is None:
+            pending_exit = {"time": now, "reason": "session_flat_1555", "slip": slip}
             position, pending_exit, closed = _fill_exit(position, pending_exit, now, bid, ask, slip)
             if closed:
                 trades.append(closed)
@@ -166,7 +167,7 @@ def simulate_symbol(
             position is None
             and pending_entry is None
             and len(trades) < max_trades
-            and entry_after <= now < session_close
+            and entry_after <= now < flat_at
         ):
             side = _signal(
                 bid,
@@ -195,8 +196,13 @@ def simulate_symbol(
                 )
 
     if position is not None:
-        last = len(times) - 1
-        _close_position(position, times[last], float(bids[last]), float(asks[last]), slip, "session_close")
+        chosen = len(times) - 1
+        for index, stamp in enumerate(times):
+            if stamp >= flat_at:
+                chosen = index
+                break
+        reason = "session_flat_1555" if times[chosen] >= flat_at else "session_close"
+        _close_position(position, times[chosen], float(bids[chosen]), float(asks[chosen]), slip, reason)
         trades.append(_finish(position))
     return trades
 
