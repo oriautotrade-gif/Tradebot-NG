@@ -436,11 +436,18 @@ def test_optimizer_results_group_the_latest_backtest(tmp_path: Path):
     assert payload["rows"][1]["stop_update_delay_sec"] == 5
     assert payload["rows"][0]["reason"].startswith("Dropped:")
     assert payload["rows"][1]["reason"].startswith("Kept:")
+    pick = {row["symbol"]: row for row in client.get("/api/dna/pick").json()["rows"]}
+    assert pick["NBIS"]["walk_note"].startswith("Dropped:")
+    assert pick["NBIS"]["selected"] is False
+    assert pick["BE"]["walk_note"].startswith("Kept:")
+    assert pick["BE"]["selected"] is True
     page = client.get("/").text
     assert "Optimizer results" in page
     assert "Open buffer" in page
     assert "Stop delay" in page
     assert "Why" in page
+    optimizer_js = page.split("function renderOptimizer", 1)[1].split("function formatElapsed", 1)[0]
+    assert optimizer_js.index('["Why"') < optimizer_js.index('["Timeframe"')
     assert "DNA run" in page
     assert "How a name is picked" in page
     assert "DNA score" in page
@@ -451,6 +458,50 @@ def test_optimizer_results_group_the_latest_backtest(tmp_path: Path):
     assert 'id="top-pane"' in page
     assert "sticky top-0" in page
     assert "same calculation" in page
+
+
+def test_pick_table_shows_a_saved_drop_reason(tmp_path: Path):
+    import json
+
+    reason = "Dropped: best profit was -0.04% of entry notional, under 0.5%."
+    conn = connect(tmp_path / "phase6.db")
+    conn.execute(
+        """
+        INSERT INTO trades (
+            trade_id, mode, date, symbol, side, exit_time, pnl_usd, params_snapshot_json
+        ) VALUES (
+            'be-drop', 'backtest', '2026-12-04', 'BE', 'long', '2026-12-04T21:00:00+00:00', -0.5, ?
+        )
+        """,
+        (json.dumps({"walk_rank": 5, "walk_id": "walk-be", "kept": False, "reason": reason}),),
+    )
+    conn.execute(
+        """
+        INSERT INTO trades (
+            trade_id, mode, date, symbol, side, exit_time, pnl_usd, params_snapshot_json
+        ) VALUES (
+            'soxl-keep', 'backtest', '2026-12-04', 'SOXL', 'long', '2026-12-04T21:00:00+00:00', 4, ?
+        )
+        """,
+        (
+            json.dumps(
+                {
+                    "walk_rank": 7,
+                    "walk_id": "walk-be",
+                    "kept": True,
+                    "reason": "Kept: best profit was 0.83% of entry notional, at least 0.5%.",
+                }
+            ),
+        ),
+    )
+    conn.close()
+    client = _client(tmp_path, {}, lambda: None)
+    rows = {row["symbol"]: row for row in client.get("/api/dna/pick").json()["rows"]}
+    assert rows["BE"]["walk_note"] == reason
+    assert rows["BE"]["selected"] is False
+    assert rows["SOXL"]["selected"] is True
+    results = {row["symbol"]: row for row in client.get("/api/optimizer/results").json()["rows"]}
+    assert results["BE"]["reason"] == reason
 
 
 def test_optimizer_lists_each_checked_day(tmp_path: Path):

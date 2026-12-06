@@ -255,6 +255,7 @@
       const columns = [
         ["Date", "Simulated session date."],
         ["Symbol", "Ticker replayed that day."],
+        ["Why", "Kept when this stock's best profit across the checked days was at least 0.5% of entry notional. Dropped when it was under 0.5%, with that profit or no closed trade, and the walk tried the next name."],
         ["PnL $", "Closed backtest profit in US dollars."],
         ["PnL %", "Profit divided by entry price times share count. Blank when quantity is missing."],
         ["Timeframe", "Bar size the optimizer chose."],
@@ -263,8 +264,7 @@
         ["Min rvol", "Lowest relative volume the optimizer kept."],
         ["Stop offset", "First stop distance from entry, in percent."],
         ["Trailing step", "How far price must move before the stop steps, in percent."],
-        ["Stop delay", "Seconds before a stop replace is sent."],
-        ["Why", "Kept when this stock's best profit across the checked days was at least 0.5% of entry notional. Dropped when it was under 0.5%, and the walk tried the next name."]
+        ["Stop delay", "Seconds before a stop replace is sent."]
       ];
       const table = document.createElement("table");
       table.className = "w-full text-left";
@@ -283,6 +283,7 @@
         const values = [
           [row.date, "Simulated session date."],
           [row.symbol, "Ticker."],
+          [row.reason || (row.kept ? "Kept" : "Dropped"), row.reason || "Whether this stock stayed in the traded set."],
           [row.pnl_usd == null ? "" : money(row.pnl_usd), "Profit or loss in US dollars."],
           [percentText(row.pnl_pct), row.pnl_pct == null ? "Quantity is missing, so the percent is blank." : "Profit divided by entry notional, in percent."],
           [row.timeframe ?? "", "Bar size."],
@@ -291,8 +292,7 @@
           [row.min_rvol ?? "", "Relative volume floor."],
           [row.initial_stop_offset_pct ?? "", "Initial stop distance, in percent."],
           [row.trailing_step_pct ?? "", "Trailing step, in percent."],
-          [row.stop_update_delay_sec ?? "", "Stop replace delay, in seconds."],
-          [row.reason || (row.kept ? "Kept" : "Dropped"), row.reason || "Whether this stock stayed in the traded set."]
+          [row.stop_update_delay_sec ?? "", "Stop replace delay, in seconds."]
         ];
         values.forEach(([text, hint]) => {
           const cell = document.createElement("td");

@@ -141,7 +141,7 @@ def create_app(
 
     @app.get("/api/dna/pick")
     def dna_pick_result():
-        return {"job": _latest_job(app, "pick"), "rows": list(app.state.pick_rows)}
+        return {"job": _latest_job(app, "pick"), "rows": _pick_rows(app)}
 
     @app.post("/api/optimizer")
     def start_optimizer():
@@ -488,6 +488,78 @@ def _public_error(exc: Exception) -> str:
     if message == type(exc).__name__:
         return message
     return f"{type(exc).__name__}: {message[:240]}"
+
+
+def _latest_walk_notes(db_path: Path) -> list[dict]:
+    """One kept or dropped reason per symbol from the latest saved walk."""
+    if not db_path.exists():
+        return []
+    conn = connect(db_path)
+    try:
+        trades = conn.execute(
+            """
+            SELECT symbol, params_snapshot_json
+            FROM trades
+            WHERE mode = 'backtest' AND exit_time IS NOT NULL
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+    walked = [(row, _load_json(row["params_snapshot_json"])) for row in trades]
+    walked = [(row, snapshot) for row, snapshot in walked if snapshot.get("walk_rank") is not None]
+    if not walked:
+        return []
+    latest = max(str(snapshot.get("walk_id") or "") for _row, snapshot in walked)
+    notes: dict[str, dict] = {}
+    for row, snapshot in walked:
+        if str(snapshot.get("walk_id") or "") != latest:
+            continue
+        symbol = str(row["symbol"])
+        rank = int(snapshot.get("walk_rank") or 0)
+        current = notes.get(symbol)
+        if current is not None and int(current["walk_rank"]) <= rank:
+            continue
+        kept = bool(snapshot.get("kept"))
+        notes[symbol] = {
+            "symbol": symbol,
+            "walk_rank": rank,
+            "selected": kept,
+            "walk_note": snapshot.get("reason")
+            or (
+                "Kept: best profit was at least 0.5% of entry notional."
+                if kept
+                else "Dropped: best profit was under 0.5% of entry notional."
+            ),
+        }
+    return [notes[symbol] for symbol in sorted(notes, key=lambda name: (notes[name]["walk_rank"], name))]
+
+
+def _pick_rows(app: FastAPI) -> list[dict]:
+    """Pick rows, with each walked name's kept or dropped reason filled from the last walk."""
+    notes = {note["symbol"]: note for note in _latest_walk_notes(app.state.db_path)}
+    rows = [dict(row) for row in app.state.pick_rows]
+    if rows:
+        for row in rows:
+            note = notes.get(str(row.get("symbol") or ""))
+            if note is None or row.get("walk_note"):
+                continue
+            row["walk_note"] = note["walk_note"]
+            row["selected"] = note["selected"]
+        return rows
+    table = []
+    for note in notes.values():
+        table.append(
+            {
+                "symbol": note["symbol"],
+                "similarity": None,
+                "passed": False,
+                "status": "",
+                "fail_reasons": [],
+                "selected": note["selected"],
+                "walk_note": note["walk_note"],
+            }
+        )
+    return table
 
 
 def _optimizer_results(app: FastAPI) -> dict:
