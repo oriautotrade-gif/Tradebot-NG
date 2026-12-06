@@ -116,11 +116,12 @@ def rank_metrics(
     """Hard filters, then a weighted distance scored from 0 to 100. At most `limit` hits."""
     execution = stats or {}
     as_of = today or datetime.now(timezone_for(None)).date()
+    gates = widen_source_gates(profile, rows)
     hits: list[ScreenHit] = []
     for row in rows:
         if _blacklisted(execution.get(row.symbol), as_of):
             continue
-        if not _passes(row, profile):
+        if not _passes(row, gates):
             continue
         distance = _distance(row, profile)
         base = 100.0 * (1.0 - distance)
@@ -138,6 +139,57 @@ def rank_metrics(
     return hits[:limit]
 
 
+SOURCE_GATE_TOLERANCE = 0.01
+
+
+def widen_source_gates(
+    profile: TargetDnaProfile,
+    rows: list[SymbolWindowMetrics],
+    reference_symbols: list[str] | None = None,
+) -> TargetDnaProfile:
+    """Widen hard gates to the DNA sources' own range, then a little further.
+
+    The saved profile can sit at a median, which puts the lower source under the
+    floor it helped create. Scoring targets stay on the saved profile. Only the
+    spread cap, dollar-volume floor, and price band move, and only outward.
+    """
+    listed = list(reference_symbols or []) + list(profile.calibrated_from_symbols or [])
+    names = {str(symbol).strip().upper() for symbol in listed if str(symbol).strip()}
+    sources = [row for row in rows if row.symbol.upper() in names]
+    if not sources:
+        return profile
+    tolerance = SOURCE_GATE_TOLERANCE
+    volume_floor = min(
+        int(profile.min_dollar_volume),
+        int(math.floor(min(row.median_dollar_volume for row in sources) * (1.0 - tolerance))),
+    )
+    spread_cap = max(
+        float(profile.max_spread_pct),
+        max(row.average_spread_pct for row in sources) * (1.0 + tolerance),
+    )
+    price_min = min(
+        float(profile.min_stock_price),
+        min(row.min_price for row in sources) * (1.0 - tolerance),
+        min(row.last_price for row in sources) * (1.0 - tolerance),
+    )
+    price_max = max(
+        float(profile.max_stock_price),
+        max(row.max_price for row in sources) * (1.0 + tolerance),
+        max(row.last_price for row in sources) * (1.0 + tolerance),
+    )
+    if not 0 < price_min < price_max:
+        price_min = float(profile.min_stock_price)
+        price_max = float(profile.max_stock_price)
+    return profile.model_copy(
+        update={
+            "min_dollar_volume": volume_floor,
+            "max_spread_pct": spread_cap,
+            "min_stock_price": price_min,
+            "max_stock_price": price_max,
+        }
+    )
+
+
 @dataclass(frozen=True)
 class CandidateAssessment:
     symbol: str
@@ -153,20 +205,22 @@ def assess_metrics(
     stats: dict[str, tuple[float | None, date | None]] | None = None,
     *,
     today: date | None = None,
+    reference_symbols: list[str] | None = None,
 ) -> list[CandidateAssessment]:
     """Score every measured name. Failures stay in the list, marked with the floor they missed."""
     execution = stats or {}
     as_of = today or datetime.now(timezone_for(None)).date()
+    gates = widen_source_gates(profile, rows, reference_symbols)
     assessed: list[CandidateAssessment] = []
     for row in rows:
         reasons: list[str] = []
         if _blacklisted(execution.get(row.symbol), as_of):
             reasons.append("blacklist")
-        if row.average_spread_pct > profile.max_spread_pct:
+        if row.average_spread_pct > gates.max_spread_pct:
             reasons.append("spread")
-        if row.median_dollar_volume < profile.min_dollar_volume:
+        if row.median_dollar_volume < gates.min_dollar_volume:
             reasons.append("dollar_volume")
-        if not (profile.min_stock_price <= row.last_price <= profile.max_stock_price):
+        if not (gates.min_stock_price <= row.last_price <= gates.max_stock_price):
             reasons.append("price")
         distance = _distance(row, profile)
         base = 100.0 * (1.0 - distance)
@@ -268,9 +322,19 @@ def pick_stocks(
             as_of = window[-1].day
         except (OSError, ValueError, KeyError, RuntimeError):
             missing.append(symbol)
-    rows = [_assessment_row(row, profile) for row in assess_metrics(measured, profile, execution, today=as_of)]
+    gates = widen_source_gates(profile, measured, settings.reference_symbols)
+    rows = [
+        _assessment_row(row, gates)
+        for row in assess_metrics(
+            measured,
+            profile,
+            execution,
+            today=as_of,
+            reference_symbols=settings.reference_symbols,
+        )
+    ]
     for symbol in missing:
-        rows.append(_empty_row(symbol, profile, ("cache",)))
+        rows.append(_empty_row(symbol, gates, ("cache",)))
     return select_for_trading(
         apply_dna_references(rows, settings.reference_symbols),
         max(1, int(settings.max_daily_stocks)),

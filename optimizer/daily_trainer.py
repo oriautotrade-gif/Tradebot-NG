@@ -143,7 +143,13 @@ def run_trainer(
     stats_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
     stats = _execution_stats(stats_path) if stats_path.exists() else {}
     measured = _measure_window(cache, catalog, screen_window, explicit)
-    assessed = assess_metrics(measured, settings.target_dna_profile, stats, today=screen_window[-1])
+    assessed = assess_metrics(
+        measured,
+        settings.target_dna_profile,
+        stats,
+        today=screen_window[-1],
+        reference_symbols=settings.reference_symbols,
+    )
     if explicit is None:
         assessed.sort(key=lambda row: (-(row.similarity_score or 0.0), row.symbol))
         order = [row.symbol for row in assessed if row.similarity_score is not None]

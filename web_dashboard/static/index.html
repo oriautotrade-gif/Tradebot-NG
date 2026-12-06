@@ -86,7 +86,7 @@
           <p class="font-medium mb-1">How a name is picked</p>
           <ol class="list-decimal ml-5 space-y-1">
             <li><span class="font-medium">DNA score.</span> <span id="stage-score">Rank by similarity. A DNA reference uses the same calculation and is not forced to pass.</span></li>
-            <li><span class="font-medium">Hard gates.</span> <span id="stage-gates">Spread cap, dollar-volume floor, price band, and blacklist. ADR and 5-minute ATR are not gates.</span></li>
+            <li><span class="font-medium">Hard gates.</span> <span id="stage-gates">Spread cap, dollar-volume floor, price band, and blacklist. The pick widens each gate to the DNA sources' own range, with tolerance, so a source cannot fail a floor built from the set. ADR and 5-minute ATR are not gates.</span></li>
             <li><span class="font-medium">Walk.</span> <span id="stage-walk">One stock at a time. Keep only if best PnL is at least 0.5% of entry notional, else the next name, until the daily stock limit. Days checked, the parameters chosen, and why are on the optimizer table.</span></li>
           </ol>
         </div>
@@ -608,7 +608,7 @@
         gates.textContent = "Spread cap " + dnaNumber(dna.max_spread_pct, 4)
           + "%, dollar-volume floor $" + dnaNumber(dna.min_dollar_volume, 0)
           + ", price $" + dnaNumber(dna.min_stock_price, 2) + "–$" + dnaNumber(dna.max_stock_price, 2)
-          + ", and the blacklist. A miss fails. ADR and 5-minute ATR are not gates.";
+          + ", and the blacklist. The pick widens each gate to the DNA sources' own range, with tolerance, so a source cannot fail a floor built from the set. A miss fails. ADR and 5-minute ATR are not gates.";
       }
       if (walk) {
         walk.textContent = "One stock at a time down that rank. Replay the last " + days
@@ -718,6 +718,14 @@
       if (!rows.length) {
         box.textContent = "No stock pick yet";
         return;
+      }
+      const shown = rows.find((row) => row.dollar_volume_floor != null);
+      const gateLine = document.getElementById("stage-gates");
+      if (shown && gateLine) {
+        gateLine.textContent = "Spread cap " + Number(shown.spread_cap).toFixed(4)
+          + "%, dollar-volume floor $" + Number(shown.dollar_volume_floor).toLocaleString("en-US", {maximumFractionDigits: 0})
+          + ", price $" + Number(shown.price_min).toFixed(2) + "–$" + Number(shown.price_max).toFixed(2)
+          + ", and the blacklist. These are the DNA sources' own range, widened with tolerance. A miss fails. ADR and 5-minute ATR are not gates.";
       }
       const columns = [
         ["Symbol", "Ticker the screener considered."],

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 import subprocess
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -397,6 +398,41 @@ def test_calibrator_writes_a_temp_copy_only(tmp_path):
         calibrated_at="2026-12-04T12:00:00+00:00",
     )
     assert engine.api_calls == calls
+
+
+def test_source_range_widens_gates_without_changing_the_score():
+    from data_engine.screener import SOURCE_GATE_TOLERANCE, assess_metrics, widen_source_gates
+
+    profile = Settings().target_dna_profile.model_copy(
+        update={
+            "min_dollar_volume": 2_900_000_000,
+            "max_spread_pct": 0.05,
+            "min_stock_price": 50.0,
+            "max_stock_price": 300.0,
+            "calibrated_from_symbols": ["BE", "NBIS"],
+        }
+    )
+    be = _row("BE", volume=3_100_000_000, spread=0.04, price=200)
+    nbis = _row("NBIS", volume=2_700_000_000, spread=0.04, price=100)
+    thin = _row("THIN", volume=2_000_000_000, spread=0.04, price=100)
+    gates = widen_source_gates(profile, [be, nbis], ["BE", "NBIS"])
+    assert gates.min_dollar_volume == int(math.floor(2_700_000_000 * (1.0 - SOURCE_GATE_TOLERANCE)))
+    assert gates.min_dollar_volume < profile.min_dollar_volume
+    assert gates.target_adr_pct == profile.target_adr_pct
+    saved = profile.model_copy(update={"calibrated_from_symbols": []})
+    plain = {row.symbol: row for row in assess_metrics([be, nbis, thin], saved)}
+    widened = {
+        row.symbol: row
+        for row in assess_metrics([be, nbis, thin], profile, reference_symbols=["BE", "NBIS"])
+    }
+    assert plain["NBIS"].passed is False
+    assert "dollar_volume" in plain["NBIS"].reasons
+    assert widened["NBIS"].passed is True
+    assert widened["BE"].passed is True
+    assert widened["NBIS"].similarity_score == plain["NBIS"].similarity_score
+    assert widened["NBIS"].similarity_score != 100
+    assert widened["THIN"].passed is False
+    assert "dollar_volume" in widened["THIN"].reasons
 
 
 def test_aggregate_profile_uses_medians_and_price_envelope():
