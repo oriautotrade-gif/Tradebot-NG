@@ -614,3 +614,18 @@ def _write_symbol(cache: Path, symbol: str, adr_high: float) -> None:
         quotes.append((offset, 0, bid, ask))
     _bars(bars).to_parquet(folder / f"{DAY.isoformat()}_bars.parquet")
     _quotes(quotes).to_parquet(folder / f"{DAY.isoformat()}_quotes_1s.parquet")
+
+
+def test_premarket_restarts_the_engine_only_after_the_watchlist_is_saved():
+    root = Path(__file__).resolve().parents[1]
+    service = (root / "deploy" / "trading-premarket.service").read_text(encoding="utf-8")
+    timer = (root / "deploy" / "trading-premarket.timer").read_text(encoding="utf-8")
+    posts = [line.split("=", 1)[1] for line in service.splitlines() if line.startswith("ExecStartPost=")]
+    assert "Type=oneshot" in service.splitlines()
+    assert "ExecStart=/root/trading_bot_v2/.venv/bin/python -m optimizer.daily_trainer" in service.splitlines()
+    assert posts == ["/usr/bin/systemctl restart trading-engine.service"]
+    assert "ExecStartPost=" not in timer
+    assert "OnCalendar=Mon..Fri *-*-* 08:45:00 America/New_York" in timer.splitlines()
+    monday = datetime(2026, 12, 7, 8, 45, tzinfo=ZoneInfo("America/New_York"))
+    israel = monday.astimezone(ZoneInfo("Asia/Jerusalem"))
+    assert israel.strftime("%Y-%m-%d %H:%M") == "2026-12-07 15:45"

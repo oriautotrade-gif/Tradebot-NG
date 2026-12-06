@@ -7,4 +7,6 @@ Type=oneshot
 WorkingDirectory=/root/trading_bot_v2
 EnvironmentFile=-/root/trading_bot_v2/.env
 ExecStart=/root/trading_bot_v2/.venv/bin/python -m optimizer.daily_trainer
+# A zero exit means the watchlist was saved. A failed trainer does not run this line.
+ExecStartPost=/usr/bin/systemctl restart trading-engine.service
 TimeoutStartSec=30min
