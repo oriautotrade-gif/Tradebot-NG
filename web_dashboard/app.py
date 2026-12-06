@@ -324,7 +324,7 @@ def _run_optimizer(app: FastAPI) -> dict:
     rows = _run_pick(app)["rows"]
     order = [row["symbol"] for row in rows if row.get("similarity") is not None]
     result = run_trainer(
-        debug=True,
+        debug=False,
         symbols=order,
         settings_path=app.state.settings_path,
         cache_dir=cache,
@@ -337,7 +337,10 @@ def _run_optimizer(app: FastAPI) -> dict:
         step = walked.get(row["symbol"])
         if step is None:
             row["selected"] = False
-            row["walk_note"] = "Not reached. Enough names had already cleared 0.5% of entry notional."
+            if row.get("similarity") is None:
+                row["walk_note"] = "Not scored, so the walk did not include this name."
+            else:
+                row["walk_note"] = "Not reached. Enough names had already cleared 0.5% of entry notional."
             continue
         row["selected"] = row["symbol"] in kept
         row["walk_note"] = step.get("reason") or ""

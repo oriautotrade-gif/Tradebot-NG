@@ -443,6 +443,10 @@ def test_optimizer_results_group_the_latest_backtest(tmp_path: Path):
     assert "Why" in page
     assert "DNA run" in page
     assert "How a name is picked" in page
+    assert "DNA score" in page
+    assert "Hard gates" in page
+    assert 'id="top-pane"' in page
+    assert "sticky top-0" in page
     assert "same calculation" in page
 
 
@@ -505,3 +509,60 @@ def test_pick_stocks_route_accepts_post(tmp_path: Path, monkeypatch):
     page = client.get("/").text
     assert "Pick stocks" in page
     assert "/api/dna/pick" in page
+
+
+def test_manual_optimizer_replays_the_saved_session_count(tmp_path: Path, monkeypatch):
+    import time
+
+    import data_engine.screener as screener
+    import optimizer.daily_trainer as trainer
+
+    captured = {}
+
+    def fake_pick(*_args, **_kwargs):
+        return [
+            {"symbol": "BE", "similarity": 77.5, "status": "pass", "dna_reference": True, "passed": True},
+            {"symbol": "EVRL", "similarity": None, "status": "fail", "fail_reasons": ["cache"], "dna_reference": False},
+        ]
+
+    def fake_run_trainer(**kwargs):
+        captured.update(kwargs)
+        return trainer.TrainResult(
+            symbols=[],
+            runtime_sec=0.0,
+            peak_rss_mb=0.0,
+            trials=12,
+            days=4,
+            analyst_source="quantitative",
+            watchlist_date="2026-12-04",
+            walk=[
+                {
+                    "symbol": "BE",
+                    "kept": False,
+                    "reason": "Dropped: no closed trade, so profit was not at least 0.5% of entry notional.",
+                    "pnl_pct": None,
+                    "params": {},
+                }
+            ],
+        )
+
+    monkeypatch.setattr(screener, "pick_stocks", fake_pick)
+    monkeypatch.setattr(trainer, "run_trainer", fake_run_trainer)
+    client = _client(tmp_path, {}, lambda: None)
+    started = client.post("/api/optimizer")
+    assert started.status_code == 200
+    job_id = started.json()["job_id"]
+    job = {"state": "running"}
+    for _ in range(50):
+        job = client.get("/api/jobs/" + job_id).json()
+        if job["state"] != "running":
+            break
+        time.sleep(0.05)
+    assert job["state"] == "done"
+    assert captured["debug"] is False
+    assert captured["symbols"] == ["BE"]
+    rows = {row["symbol"]: row for row in client.get("/api/dna/pick").json()["rows"]}
+    assert rows["BE"]["selected"] is False
+    assert rows["BE"]["walk_note"].startswith("Dropped:")
+    assert rows["EVRL"]["walk_note"] == "Not scored, so the walk did not include this name."
+    assert rows["EVRL"]["selected"] is False
