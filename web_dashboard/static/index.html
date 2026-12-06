@@ -809,13 +809,14 @@
       table.appendChild(head);
       rows.forEach((row) => {
         const line = document.createElement("tr");
-        const failed = row.status !== "pass";
+        const gate = row.status || (row.similarity == null ? "" : (row.passed ? "pass" : "fail"));
+        const failed = gate === "fail";
         if (failed) line.className = "text-amber-200";
         const reason = (row.fail_reasons || []).join(", ");
         const values = [
           [row.symbol, "Ticker."],
           [row.similarity == null ? "" : Number(row.similarity).toFixed(1), "Similarity from 0 to 100."],
-          [row.status || (row.passed ? "pass" : "fail"), failed ? "Failed: " + (reason || "DNA floor") : "Passed the DNA floors."],
+          [gate, failed ? "Failed: " + (reason || "DNA floor") : (gate === "pass" ? "Passed the DNA floors." : "Gate result was not saved with this walk.")],
           [row.dna_reference ? "reference" : "", row.dna_reference ? "Template stock. Scored with the same calculation as every other name." : "Not a DNA template stock."],
           [walkChoice(row), walkChoice(row) === "kept" ? "Tried, and the best profit cleared 0.5%." : (walkChoice(row) === "dropped" ? "Tried, and the best profit missed 0.5%." : (walkChoice(row) === "not reached" ? "The walk did not try this name." : "The optimizer has not walked this name yet."))],
           [row.walk_note || "", row.walk_note || "No walk reason yet."],

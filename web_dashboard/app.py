@@ -552,7 +552,7 @@ def _pick_rows(app: FastAPI) -> list[dict]:
             {
                 "symbol": note["symbol"],
                 "similarity": None,
-                "passed": False,
+                "passed": None,
                 "status": "",
                 "fail_reasons": [],
                 "selected": note["selected"],
