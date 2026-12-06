@@ -44,7 +44,7 @@
       <article class="bg-slate-900 rounded p-3" title="Session state and the caps that stop new trades. Percents here are limits, not today's profit."><h2 class="font-semibold mb-2" title="Environment, schedule, halt flag, and the risk caps.">Risk</h2><div id="card-risk" class="text-sm text-slate-300" title="paper or live, whether the New York session is open, halt state, daily loss cap in percent of equity, trade count cap, and how many positions may be open at once.">Loading</div></article>
       <article class="bg-slate-900 rounded p-3 md:col-span-2" title="The optimizer walks the similarity list, one stock at a time, including DNA references. It keeps a name when the best profit is at least 0.5% of entry notional, otherwise it drops that name and tries the next, until the daily stock limit is filled or the list ends.">
         <h2 class="font-semibold mb-2" title="One row per simulated day. Kept or dropped applies to the stock, from its best profit across those days.">Optimizer results</h2>
-        <p class="text-sm text-slate-400 mb-2" title="How the traded names are chosen.">Walks the similarity list, one stock at a time, DNA references included. Keeps a name when its best profit is at least 0.5% of entry notional. Otherwise drops it and tries the next, until the daily stock limit is filled or the list ends. Each row is one day that was checked.</p>
+        <p class="text-sm text-slate-400 mb-2" title="How the traded names are chosen.">Walks the similarity list, one stock at a time. A DNA reference is included only because it was scored with the same calculation as every other name. Keeps a name when its best profit is at least 0.5% of entry notional. Otherwise drops it and tries the next, until the daily stock limit is filled or the list ends. Each row is one day that was checked.</p>
         <p data-optimizer-status class="text-sm text-slate-300 mb-2" title="Running, done, or failed for the optimizer job in this dashboard process."></p>
         <div data-optimizer-table class="text-sm text-slate-300 overflow-x-auto" title="Date, symbol, dollar profit, percent of entry notional, the parameters for that stock, and whether the walk kept or dropped it and why.">Loading</div>
       </article>
@@ -63,22 +63,28 @@
       <div id="tv" class="h-[480px] bg-slate-900 rounded" title="Five-minute candles by default, or the width you pick. Bid, ask, entry, exit, and the stepped stop share that scale. Hover shows open, high, low, close, bid, and ask in US dollars."></div>
     </section>
     <section id="dna" class="hidden">
+      <div id="dna-conclusion" class="mb-4 bg-slate-900 rounded p-3" title="What the last DNA calibration wrote: the targets and the floors every later pick uses.">
+        <h2 class="font-semibold mb-2" title="Targets and floors produced by calibrating the template stocks.">DNA run</h2>
+        <p id="dna-conclusion-note" class="text-sm text-slate-300 mb-2" title="Which symbols were measured, and when.">Loading the saved DNA profile.</p>
+        <div id="dna-conclusion-table" class="text-sm text-slate-300 overflow-x-auto" title="Each target or floor, the saved number, and what that limit does."></div>
+      </div>
       <form id="settings-form" class="space-y-4 max-w-3xl" title="Every settings group. Hover a field for its unit."></form>
       <div class="mt-4 flex gap-2">
         <button id="save" type="button" class="bg-sky-700 px-3 py-2 rounded" title="Save these settings. Switching to live asks twice, then restarts the trading engine. Live is refused when the live keys are empty.">Save settings</button>
         <button id="calibrate" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Recompute DNA targets from the reference symbols. This downloads market data and rewrites the DNA profile. It does not place an order.">Calibrate DNA</button>
-        <button id="pick" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Score every screener candidate against the locked DNA. DNA reference symbols stay in the list at similarity 100 and pass. Other failures stay visible. Does not run the optimizer or place an order.">Pick stocks</button>
+        <button id="pick" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Score every screener candidate, including DNA template stocks, with the same calculation. Failures stay visible. Does not run the optimizer or place an order.">Pick stocks</button>
         <button id="optimize" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Optimize down the similarity list, one stock at a time, until enough names clear 0.5% of entry notional. It does not place an order.">Run optimizer</button>
       </div>
       <p id="job" class="text-sm text-slate-300 mt-2" title="Whether the last save, DNA job, or optimizer job is running, done, or failed."></p>
       <div class="mt-4 bg-slate-900 rounded p-3 overflow-x-auto" title="Every screener candidate after Pick stocks, including names that failed the DNA floors.">
-        <h2 class="font-semibold mb-2" title="DNA references show similarity 100 and pass. Other names are scored against the spread cap, dollar-volume floor, price band, and blacklist. ADR and ATR affect similarity only.">Stock pick</h2>
+        <h2 class="font-semibold mb-2" title="Every name, including a DNA template stock, is ranked by the same similarity calculation.">Stock pick</h2>
         <p id="pick-status" class="text-sm text-slate-300 mb-2" title="Running, done, or failed for the stock-pick job in this dashboard process."></p>
-        <div id="pick-table" class="text-sm text-slate-300 overflow-x-auto" title="Symbol, similarity, pass or fail, and each measurement versus its DNA floor. Failed rows stay visible."></div>
+        <div id="pick-rules" class="text-sm text-slate-300 mb-3" title="The saved criteria range, then how a name is ranked, gated, and walked.">How a name is picked: loading the saved criteria.</div>
+        <div id="pick-table" class="text-sm text-slate-300 overflow-x-auto" title="Symbol, similarity, pass or fail, and each measurement versus its DNA floor. A DNA reference label does not change the score."></div>
       </div>
       <div class="mt-4 bg-slate-900 rounded p-3 overflow-x-auto" title="The walk from the latest optimizer run. Each row is one simulated day, with kept or dropped and why.">
         <h2 class="font-semibold mb-2" title="One row per simulated day. Kept or dropped applies to the stock, from its best profit across those days.">Optimizer results</h2>
-        <p class="text-sm text-slate-400 mb-2" title="How the traded names are chosen.">Walks the similarity list, one stock at a time, DNA references included. Keeps a name when its best profit is at least 0.5% of entry notional. Otherwise drops it and tries the next, until the daily stock limit is filled or the list ends. Each row is one day that was checked.</p>
+        <p class="text-sm text-slate-400 mb-2" title="How the traded names are chosen.">Walks the similarity list, one stock at a time. A DNA reference is included only because it was scored with the same calculation as every other name. Keeps a name when its best profit is at least 0.5% of entry notional. Otherwise drops it and tries the next, until the daily stock limit is filled or the list ends. Each row is one day that was checked.</p>
         <p data-optimizer-status class="text-sm text-slate-300 mb-2" title="Running, done, or failed for the optimizer job in this dashboard process."></p>
         <div data-optimizer-table class="text-sm text-slate-300 overflow-x-auto" title="Date, symbol, dollar profit, percent of entry notional, the parameters for that stock, and whether the walk kept or dropped it and why."></div>
       </div>
@@ -525,11 +531,73 @@
       return HINTS[path] || ("Setting " + path + ".");
     }
     let settingsPayload = null;
+    function dnaNumber(value, digits) {
+      if (value == null || value === "" || Number.isNaN(Number(value))) return "";
+      return Number(value).toLocaleString("en-US", {maximumFractionDigits: digits, minimumFractionDigits: digits});
+    }
+    function renderDnaConclusion(settings) {
+      const note = document.getElementById("dna-conclusion-note");
+      const box = document.getElementById("dna-conclusion-table");
+      if (!note || !box) return;
+      const dna = (settings && settings.target_dna_profile) || {};
+      const symbols = dna.calibrated_from_symbols || settings.reference_symbols || [];
+      const names = Array.isArray(symbols) ? symbols.join(", ") : String(symbols || "");
+      const when = dna.calibrated_at ? String(dna.calibrated_at) : "not calibrated yet";
+      note.textContent = names
+        ? "Calibrated " + when + " from " + names + ". These are the targets and floors the pick uses for every name, including those template stocks."
+        : "No template symbols are saved yet.";
+      const lines = [
+        ["ADR target", dnaNumber(dna.target_adr_pct, 2) + "%", "How wide a typical day should be, in percent of price. This moves similarity only. It does not pass or fail a name."],
+        ["5-minute ATR target", dnaNumber(dna.target_intraday_5m_atr_pct, 2) + "%", "How much a 5-minute bar should move, in percent of price. Similarity only, not a hard gate."],
+        ["Spread cap", dnaNumber(dna.max_spread_pct, 4) + "%", "Widest average bid-ask spread allowed, in percent of the mid. A wider spread fails."],
+        ["Dollar-volume floor", "$" + dnaNumber(dna.min_dollar_volume, 0), "Least typical traded value, in US dollars. Below this, the name fails."],
+        ["Price band", "$" + dnaNumber(dna.min_stock_price, 2) + "–$" + dnaNumber(dna.max_stock_price, 2), "Last price must sit inside this band. Outside it, the name fails."]
+      ];
+      box.innerHTML = "";
+      const table = document.createElement("table");
+      table.className = "w-full text-left";
+      table.title = "The saved DNA conclusion: each limit, its number, and what it does.";
+      lines.forEach(([name, value, meaning]) => {
+        const line = document.createElement("tr");
+        [name, value, meaning].forEach((text, index) => {
+          const cell = document.createElement("td");
+          cell.className = "pr-3 py-1 align-top" + (index === 2 ? "" : " whitespace-nowrap");
+          cell.textContent = text;
+          cell.title = meaning;
+          line.appendChild(cell);
+        });
+        table.appendChild(line);
+      });
+      box.appendChild(table);
+    }
+    function renderPickRules(settings) {
+      const box = document.getElementById("pick-rules");
+      if (!box) return;
+      const dna = (settings && settings.target_dna_profile) || {};
+      const limit = settings.max_daily_stocks;
+      box.innerHTML = "";
+      const range = document.createElement("p");
+      range.className = "mb-2";
+      range.title = "The numeric criteria from the saved DNA profile.";
+      range.textContent = "Criteria range: ADR target " + dnaNumber(dna.target_adr_pct, 2)
+        + "% (similarity only), 5-minute ATR target " + dnaNumber(dna.target_intraday_5m_atr_pct, 2)
+        + "% (similarity only), spread cap " + dnaNumber(dna.max_spread_pct, 4)
+        + "%, dollar-volume floor $" + dnaNumber(dna.min_dollar_volume, 0)
+        + ", price $" + dnaNumber(dna.min_stock_price, 2) + "–$" + dnaNumber(dna.max_stock_price, 2) + ".";
+      const how = document.createElement("p");
+      how.title = "Rank, then the hard gates, then the optimizer walk.";
+      how.textContent = "How a name is picked: rank by similarity, using the same calculation for a DNA template stock and every other name. Hard gates are the spread cap, the dollar-volume floor, the price band, and the blacklist. ADR and 5-minute ATR are not gates. The optimizer then walks that list one name at a time and keeps a name only when its best profit is at least 0.5% of entry notional. Otherwise it drops that name and tries the next, until "
+        + limit + " names are kept or the list ends. A DNA reference is in the walk only because it was scored.";
+      box.appendChild(range);
+      box.appendChild(how);
+    }
     async function loadSettings() {
       settingsPayload = await get("/api/settings");
       const form = document.getElementById("settings-form");
       form.innerHTML = "";
       Object.keys(settingsPayload).forEach((key) => form.appendChild(field(key, settingsPayload[key])));
+      renderDnaConclusion(settingsPayload);
+      renderPickRules(settingsPayload);
     }
     function field(key, value) {
       const wrap = document.createElement("fieldset");
@@ -629,8 +697,8 @@
       const columns = [
         ["Symbol", "Ticker the screener considered."],
         ["Similarity", "0 to 100. Closer to the locked DNA scores higher."],
-        ["Result", "pass cleared the DNA floors, or this name is a DNA reference. fail missed at least one floor and stays in the list."],
-        ["DNA", "Reference means this ticker is a source of the locked profile. It shows similarity 100 and pass, and it still enters the optimizer walk."],
+        ["Result", "pass cleared the spread cap, dollar-volume floor, and price band, and is not blacklisted. fail missed at least one. A DNA reference uses the same rule."],
+        ["DNA", "Reference means this ticker is a template the profile was built from. The similarity and pass or fail are still the normal calculation."],
         ["Selected", "After the optimizer walks the list: kept or dropped, and why. Blank before that walk."],
         ["ADR", "Average daily range in percent, versus the DNA target."],
         ["ATR", "5-minute ATR in percent, versus the DNA target."],
@@ -658,8 +726,8 @@
         const values = [
           [row.symbol, "Ticker."],
           [row.similarity == null ? "" : Number(row.similarity).toFixed(1), "Similarity from 0 to 100."],
-          [row.status || (row.passed ? "pass" : "fail"), row.dna_reference ? "DNA reference. Not scored against the floors this profile produced." : (failed ? "Failed: " + (reason || "DNA floor") : "Passed the DNA floors.")],
-          [row.dna_reference ? "reference" : "", row.dna_reference ? "Source of the locked DNA profile." : "Scored against the DNA floors."],
+          [row.status || (row.passed ? "pass" : "fail"), failed ? "Failed: " + (reason || "DNA floor") : "Passed the DNA floors."],
+          [row.dna_reference ? "reference" : "", row.dna_reference ? "Template stock. Scored with the same calculation as every other name." : "Not a DNA template stock."],
           [row.walk_note || "", row.walk_note || "The optimizer has not walked this name yet."],
           [versus(row.adr_pct, row.adr_target, 2, "%"), "ADR percent versus the DNA target."],
           [versus(row.atr_5m_pct, row.atr_target, 2, "%"), "5-minute ATR percent versus the DNA target."],

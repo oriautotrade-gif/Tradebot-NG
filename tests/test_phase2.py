@@ -178,7 +178,7 @@ def test_empty_quote_chunk_keeps_timestamps_datelike(tmp_path: Path):
     assert rows[0]["price"] is not None
 
 
-def test_dna_reference_is_pass_at_full_similarity():
+def test_dna_reference_is_scored_like_any_other_name():
     from data_engine.screener import apply_dna_references, select_for_trading
 
     ranked = select_for_trading(
@@ -204,17 +204,17 @@ def test_dna_reference_is_pass_at_full_similarity():
             ["be"],
         )
     )
-    assert ranked[0]["symbol"] == "BE"
-    assert ranked[0]["similarity"] == 100.0
-    assert ranked[0]["status"] == "pass"
-    assert ranked[0]["passed"] is True
-    assert ranked[0]["fail_reasons"] == []
-    assert ranked[0]["dna_reference"] is True
-    assert ranked[0]["adr_pct"] == 8.5
-    assert ranked[1]["symbol"] == "AAA"
-    assert ranked[1]["status"] == "fail"
-    assert ranked[1]["similarity"] == 90.0
-    assert ranked[1]["dna_reference"] is False
+    be = next(row for row in ranked if row["symbol"] == "BE")
+    other = next(row for row in ranked if row["symbol"] == "AAA")
+    assert ranked[0]["symbol"] == "AAA"
+    assert be["similarity"] == 79.8
+    assert be["status"] == "fail"
+    assert be["passed"] is False
+    assert be["fail_reasons"] == ["spread"]
+    assert be["dna_reference"] is True
+    assert be["adr_pct"] == 8.5
+    assert other["dna_reference"] is False
+    assert other["similarity"] == 90.0
 
 
 def test_pick_downloads_one_quote_instead_of_the_tape(tmp_path: Path):

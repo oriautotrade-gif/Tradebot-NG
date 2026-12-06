@@ -441,7 +441,9 @@ def test_optimizer_results_group_the_latest_backtest(tmp_path: Path):
     assert "Open buffer" in page
     assert "Stop delay" in page
     assert "Why" in page
-    assert "DNA references included" in page
+    assert "DNA run" in page
+    assert "How a name is picked" in page
+    assert "same calculation" in page
 
 
 def test_optimizer_lists_each_checked_day(tmp_path: Path):

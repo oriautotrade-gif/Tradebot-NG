@@ -167,15 +167,7 @@ def run_trainer(
     keepers, walk = walk_candidates(order, settings.max_daily_stocks, evaluate)
     _persist_walk(db_path, days, walk, walk_id)
     by_symbol = {row.symbol: row for row in assessed}
-    references = {symbol.upper() for symbol in settings.reference_symbols}
-    screened = []
-    for symbol in keepers:
-        if symbol not in by_symbol:
-            continue
-        hit = _hit(by_symbol[symbol])
-        if symbol in references:
-            hit = ScreenHit(hit.symbol, 100.0, "dna reference", hit.metrics)
-        screened.append(hit)
+    screened = [_hit(by_symbol[symbol]) for symbol in keepers if symbol in by_symbol]
     keepers = [hit.symbol for hit in screened]
     params_by_symbol = {step["symbol"]: step["params"] for step in walk if step["kept"]}
     symbol_scores = {

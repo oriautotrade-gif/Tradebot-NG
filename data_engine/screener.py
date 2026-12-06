@@ -186,17 +186,10 @@ def assess_metrics(
 
 
 def apply_dna_references(rows: list[dict], reference_symbols: list[str]) -> list[dict]:
-    """DNA sources are the profile. They are not scored against the floors they produced."""
+    """Label template stocks. Similarity and pass or fail stay what assess_metrics computed."""
     refs = {str(symbol).strip().upper() for symbol in reference_symbols if str(symbol).strip()}
     for row in rows:
-        symbol = str(row.get("symbol") or "").upper()
-        row["dna_reference"] = symbol in refs
-        if symbol not in refs:
-            continue
-        row["similarity"] = 100.0
-        row["passed"] = True
-        row["status"] = "pass"
-        row["fail_reasons"] = []
+        row["dna_reference"] = str(row.get("symbol") or "").upper() in refs
     return rows
 
 
