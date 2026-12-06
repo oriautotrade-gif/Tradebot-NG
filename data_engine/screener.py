@@ -185,6 +185,21 @@ def assess_metrics(
     return assessed
 
 
+def apply_dna_references(rows: list[dict], reference_symbols: list[str]) -> list[dict]:
+    """DNA sources are the profile. They are not scored against the floors they produced."""
+    refs = {str(symbol).strip().upper() for symbol in reference_symbols if str(symbol).strip()}
+    for row in rows:
+        symbol = str(row.get("symbol") or "").upper()
+        row["dna_reference"] = symbol in refs
+        if symbol not in refs:
+            continue
+        row["similarity"] = 100.0
+        row["passed"] = True
+        row["status"] = "pass"
+        row["fail_reasons"] = []
+    return rows
+
+
 def select_for_trading(rows: list[dict], limit: int | None = None) -> list[dict]:
     """Rank every scored name by similarity. The optimizer walks this order."""
     del limit
@@ -263,7 +278,10 @@ def pick_stocks(
     rows = [_assessment_row(row, profile) for row in assess_metrics(measured, profile, execution, today=as_of)]
     for symbol in missing:
         rows.append(_empty_row(symbol, profile, ("cache",)))
-    return select_for_trading(rows, max(1, int(settings.max_daily_stocks)))
+    return select_for_trading(
+        apply_dna_references(rows, settings.reference_symbols),
+        max(1, int(settings.max_daily_stocks)),
+    )
 
 
 def candidate_pool(actives: list[str], reference_symbols: list[str]) -> list[str]:

@@ -178,6 +178,45 @@ def test_empty_quote_chunk_keeps_timestamps_datelike(tmp_path: Path):
     assert rows[0]["price"] is not None
 
 
+def test_dna_reference_is_pass_at_full_similarity():
+    from data_engine.screener import apply_dna_references, select_for_trading
+
+    ranked = select_for_trading(
+        apply_dna_references(
+            [
+                {
+                    "symbol": "AAA",
+                    "similarity": 90.0,
+                    "passed": False,
+                    "status": "fail",
+                    "fail_reasons": ["price"],
+                    "adr_pct": 1.0,
+                },
+                {
+                    "symbol": "BE",
+                    "similarity": 79.8,
+                    "passed": False,
+                    "status": "fail",
+                    "fail_reasons": ["spread"],
+                    "adr_pct": 8.5,
+                },
+            ],
+            ["be"],
+        )
+    )
+    assert ranked[0]["symbol"] == "BE"
+    assert ranked[0]["similarity"] == 100.0
+    assert ranked[0]["status"] == "pass"
+    assert ranked[0]["passed"] is True
+    assert ranked[0]["fail_reasons"] == []
+    assert ranked[0]["dna_reference"] is True
+    assert ranked[0]["adr_pct"] == 8.5
+    assert ranked[1]["symbol"] == "AAA"
+    assert ranked[1]["status"] == "fail"
+    assert ranked[1]["similarity"] == 90.0
+    assert ranked[1]["dna_reference"] is False
+
+
 def test_pick_downloads_one_quote_instead_of_the_tape(tmp_path: Path):
     market = StubMarket()
     engine = _downloader(tmp_path, market)

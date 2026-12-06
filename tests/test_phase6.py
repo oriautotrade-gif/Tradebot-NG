@@ -434,11 +434,53 @@ def test_optimizer_results_group_the_latest_backtest(tmp_path: Path):
     assert payload["rows"][1]["pnl_pct"] == 5
     assert payload["rows"][1]["open_buffer_mins"] == 11
     assert payload["rows"][1]["stop_update_delay_sec"] == 5
+    assert payload["rows"][0]["reason"].startswith("Dropped:")
+    assert payload["rows"][1]["reason"].startswith("Kept:")
     page = client.get("/").text
     assert "Optimizer results" in page
     assert "Open buffer" in page
     assert "Stop delay" in page
-    assert "Kept" in page
+    assert "Why" in page
+    assert "DNA references included" in page
+
+
+def test_optimizer_lists_each_checked_day(tmp_path: Path):
+    from datetime import date
+
+    from optimizer.daily_trainer import _persist_walk
+
+    params = {
+        "timeframe": "5m",
+        "open_buffer_mins": 8,
+        "overextension_pct": 2.5,
+        "min_rvol": 1.2,
+        "initial_stop_offset_pct": 0.4,
+        "trailing_step_pct": 0.2,
+        "stop_update_delay_sec": 5,
+    }
+    _persist_walk(
+        tmp_path / "phase6.db",
+        [date(2026, 12, 2), date(2026, 12, 3)],
+        [
+            {
+                "symbol": "BE",
+                "rank": 1,
+                "kept": True,
+                "pnl_pct": 1.2,
+                "reason": "Kept: best profit was 1.20% of entry notional, at least 0.5%.",
+                "params": params,
+                "trades": [],
+            }
+        ],
+        "walk-days",
+    )
+    client = _client(tmp_path, {}, lambda: None)
+    rows = client.get("/api/optimizer/results").json()["rows"]
+    assert [row["date"] for row in rows] == ["2026-12-02", "2026-12-03"]
+    assert {row["symbol"] for row in rows} == {"BE"}
+    assert rows[0]["kept"] is True
+    assert rows[0]["pnl_usd"] is None
+    assert "1.20%" in rows[0]["reason"]
 
 
 def test_pick_stocks_route_accepts_post(tmp_path: Path, monkeypatch):

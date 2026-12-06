@@ -332,8 +332,15 @@ def _run_optimizer(app: FastAPI) -> dict:
         log_dir=app.state.log_dir,
     )
     kept = set(result.symbols)
+    walked = {step["symbol"]: step for step in result.walk}
     for row in rows:
+        step = walked.get(row["symbol"])
+        if step is None:
+            row["selected"] = False
+            row["walk_note"] = "Not reached. Enough names had already cleared 0.5% of entry notional."
+            continue
         row["selected"] = row["symbol"] in kept
+        row["walk_note"] = step.get("reason") or ""
     app.state.pick_rows = rows
     return {"symbols": list(result.symbols), "watchlist_date": result.watchlist_date, "walk": result.walk}
 
@@ -486,6 +493,12 @@ def _walk_rows(chosen: list[tuple]) -> list[dict]:
             "pnl_pct": percent,
             "kept": bool(params.get("kept")),
             "walk_rank": key[0],
+            "reason": params.get("reason")
+            or (
+                "Kept: best profit was at least 0.5% of entry notional."
+                if params.get("kept")
+                else "Dropped: best profit was under 0.5% of entry notional."
+            ),
         }
         for field in _RESULT_FIELDS:
             item[field] = params.get(field)

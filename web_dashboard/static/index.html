@@ -42,10 +42,11 @@
       <article class="bg-slate-900 rounded p-3" title="Trades and their profit. Percent is profit divided by entry price times share count, and stays blank when quantity is missing."><h2 class="font-semibold mb-2" title="Trades and their profit in US dollars and percent of entry notional.">Trades</h2><div id="card-trades" class="text-sm text-slate-300 overflow-x-auto" title="Symbol, mode, side, quantity, dollar profit, and percent of entry notional.">Loading</div></article>
       <article class="bg-slate-900 rounded p-3" title="Sum of today's closed paper and live profit in US dollars. Percent uses entry notional and stays blank if any of those trades is missing a quantity."><h2 class="font-semibold mb-2" title="Today's closed paper and live profit in US dollars, then percent of entry notional.">Daily PnL</h2><div id="card-pnl" class="text-sm text-slate-300" title="Dollar profit, then percent of entry price times quantity. Percent is blank when quantity is missing.">Loading</div></article>
       <article class="bg-slate-900 rounded p-3" title="Session state and the caps that stop new trades. Percents here are limits, not today's profit."><h2 class="font-semibold mb-2" title="Environment, schedule, halt flag, and the risk caps.">Risk</h2><div id="card-risk" class="text-sm text-slate-300" title="paper or live, whether the New York session is open, halt state, daily loss cap in percent of equity, trade count cap, and how many positions may be open at once.">Loading</div></article>
-      <article class="bg-slate-900 rounded p-3 md:col-span-2" title="The optimizer walks the similarity list. Each row is one attempt: kept when profit cleared 0.5% of entry notional, otherwise the next name was tried.">
-        <h2 class="font-semibold mb-2" title="Profit for each stock on each simulated day, plus the parameters chosen for that run.">Optimizer results</h2>
+      <article class="bg-slate-900 rounded p-3 md:col-span-2" title="The optimizer walks the similarity list, one stock at a time, including DNA references. It keeps a name when the best profit is at least 0.5% of entry notional, otherwise it drops that name and tries the next, until the daily stock limit is filled or the list ends.">
+        <h2 class="font-semibold mb-2" title="One row per simulated day. Kept or dropped applies to the stock, from its best profit across those days.">Optimizer results</h2>
+        <p class="text-sm text-slate-400 mb-2" title="How the traded names are chosen.">Walks the similarity list, one stock at a time, DNA references included. Keeps a name when its best profit is at least 0.5% of entry notional. Otherwise drops it and tries the next, until the daily stock limit is filled or the list ends. Each row is one day that was checked.</p>
         <p data-optimizer-status class="text-sm text-slate-300 mb-2" title="Running, done, or failed for the optimizer job in this dashboard process."></p>
-        <div data-optimizer-table class="text-sm text-slate-300 overflow-x-auto" title="Walk order: date, symbol, dollar profit, percent of entry notional, the parameters chosen for that stock, and whether it was kept.">Loading</div>
+        <div data-optimizer-table class="text-sm text-slate-300 overflow-x-auto" title="Date, symbol, dollar profit, percent of entry notional, the parameters for that stock, and whether the walk kept or dropped it and why.">Loading</div>
       </article>
     </section>
     <section id="chart" class="hidden">
@@ -66,19 +67,20 @@
       <div class="mt-4 flex gap-2">
         <button id="save" type="button" class="bg-sky-700 px-3 py-2 rounded" title="Save these settings. Switching to live asks twice, then restarts the trading engine. Live is refused when the live keys are empty.">Save settings</button>
         <button id="calibrate" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Recompute DNA targets from the reference symbols. This downloads market data and rewrites the DNA profile. It does not place an order.">Calibrate DNA</button>
-        <button id="pick" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Score every screener candidate against the locked DNA. Failed names stay in the table. Uses the cache when it already covers the simulation days, and does not run the optimizer or place an order.">Pick stocks</button>
+        <button id="pick" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Score every screener candidate against the locked DNA. DNA reference symbols stay in the list at similarity 100 and pass. Other failures stay visible. Does not run the optimizer or place an order.">Pick stocks</button>
         <button id="optimize" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Optimize down the similarity list, one stock at a time, until enough names clear 0.5% of entry notional. It does not place an order.">Run optimizer</button>
       </div>
       <p id="job" class="text-sm text-slate-300 mt-2" title="Whether the last save, DNA job, or optimizer job is running, done, or failed."></p>
       <div class="mt-4 bg-slate-900 rounded p-3 overflow-x-auto" title="Every screener candidate after Pick stocks, including names that failed the DNA floors.">
-        <h2 class="font-semibold mb-2" title="Similarity from 0 to 100, pass or fail, and the measured ADR, ATR, spread, dollar volume, and price next to the locked DNA floors.">Stock pick</h2>
+        <h2 class="font-semibold mb-2" title="DNA references show similarity 100 and pass. Other names are scored against the spread cap, dollar-volume floor, price band, and blacklist. ADR and ATR affect similarity only.">Stock pick</h2>
         <p id="pick-status" class="text-sm text-slate-300 mb-2" title="Running, done, or failed for the stock-pick job in this dashboard process."></p>
         <div id="pick-table" class="text-sm text-slate-300 overflow-x-auto" title="Symbol, similarity, pass or fail, and each measurement versus its DNA floor. Failed rows stay visible."></div>
       </div>
-      <div class="mt-4 bg-slate-900 rounded p-3 overflow-x-auto" title="The walk from the latest optimizer run, including names that missed 0.5%.">
-        <h2 class="font-semibold mb-2" title="Profit for each stock on each simulated day, plus the parameters chosen for that run.">Optimizer results</h2>
+      <div class="mt-4 bg-slate-900 rounded p-3 overflow-x-auto" title="The walk from the latest optimizer run. Each row is one simulated day, with kept or dropped and why.">
+        <h2 class="font-semibold mb-2" title="One row per simulated day. Kept or dropped applies to the stock, from its best profit across those days.">Optimizer results</h2>
+        <p class="text-sm text-slate-400 mb-2" title="How the traded names are chosen.">Walks the similarity list, one stock at a time, DNA references included. Keeps a name when its best profit is at least 0.5% of entry notional. Otherwise drops it and tries the next, until the daily stock limit is filled or the list ends. Each row is one day that was checked.</p>
         <p data-optimizer-status class="text-sm text-slate-300 mb-2" title="Running, done, or failed for the optimizer job in this dashboard process."></p>
-        <div data-optimizer-table class="text-sm text-slate-300 overflow-x-auto" title="Walk order: date, symbol, dollar profit, percent of entry notional, the parameters chosen for that stock, and whether it was kept."></div>
+        <div data-optimizer-table class="text-sm text-slate-300 overflow-x-auto" title="Date, symbol, dollar profit, percent of entry notional, the parameters for that stock, and whether the walk kept or dropped it and why."></div>
       </div>
     </section>
     <section id="strategy" class="hidden max-w-xl">
@@ -237,11 +239,11 @@
         ["Stop offset", "First stop distance from entry, in percent."],
         ["Trailing step", "How far price must move before the stop steps, in percent."],
         ["Stop delay", "Seconds before a stop replace is sent."],
-        ["Kept", "Yes when this name's best profit cleared 0.5% of entry notional. No means the walk moved on."]
+        ["Why", "Kept when this stock's best profit across the checked days was at least 0.5% of entry notional. Dropped when it was under 0.5%, and the walk tried the next name."]
       ];
       const table = document.createElement("table");
       table.className = "w-full text-left";
-      table.title = "Walk order. Kept is yes when that stock's best profit cleared 0.5% of entry notional.";
+      table.title = "One row per day checked. Why says whether that stock was kept or dropped, and the 0.5% rule that decided it.";
       const head = document.createElement("tr");
       columns.forEach(([name, hint]) => {
         const cell = document.createElement("th");
@@ -265,7 +267,7 @@
           [row.initial_stop_offset_pct ?? "", "Initial stop distance, in percent."],
           [row.trailing_step_pct ?? "", "Trailing step, in percent."],
           [row.stop_update_delay_sec ?? "", "Stop replace delay, in seconds."],
-          [row.kept == null ? "" : (row.kept ? "yes" : "no"), row.kept ? "Kept in the traded set." : "Best profit was under 0.5%, so the walk continued."]
+          [row.reason || (row.kept ? "Kept" : "Dropped"), row.reason || "Whether this stock stayed in the traded set."]
         ];
         values.forEach(([text, hint]) => {
           const cell = document.createElement("td");
@@ -627,8 +629,9 @@
       const columns = [
         ["Symbol", "Ticker the screener considered."],
         ["Similarity", "0 to 100. Closer to the locked DNA scores higher."],
-        ["Result", "pass cleared the DNA floors. fail missed at least one and stays in the list."],
-        ["Selected", "Yes after the optimizer kept this name because its best profit cleared 0.5% of entry notional."],
+        ["Result", "pass cleared the DNA floors, or this name is a DNA reference. fail missed at least one floor and stays in the list."],
+        ["DNA", "Reference means this ticker is a source of the locked profile. It shows similarity 100 and pass, and it still enters the optimizer walk."],
+        ["Selected", "After the optimizer walks the list: kept or dropped, and why. Blank before that walk."],
         ["ADR", "Average daily range in percent, versus the DNA target."],
         ["ATR", "5-minute ATR in percent, versus the DNA target."],
         ["Spread", "Average spread in percent, versus the maximum DNA allows."],
@@ -655,8 +658,9 @@
         const values = [
           [row.symbol, "Ticker."],
           [row.similarity == null ? "" : Number(row.similarity).toFixed(1), "Similarity from 0 to 100."],
-          [row.status || (row.passed ? "pass" : "fail"), failed ? "Failed: " + (reason || "DNA floor") : "Passed the DNA floors."],
-          [row.selected ? "yes" : "", row.selected ? "Kept: its best profit cleared 0.5% of entry notional." : "Not kept. The optimizer walks down the list until enough names clear 0.5%."],
+          [row.status || (row.passed ? "pass" : "fail"), row.dna_reference ? "DNA reference. Not scored against the floors this profile produced." : (failed ? "Failed: " + (reason || "DNA floor") : "Passed the DNA floors.")],
+          [row.dna_reference ? "reference" : "", row.dna_reference ? "Source of the locked DNA profile." : "Scored against the DNA floors."],
+          [row.walk_note || "", row.walk_note || "The optimizer has not walked this name yet."],
           [versus(row.adr_pct, row.adr_target, 2, "%"), "ADR percent versus the DNA target."],
           [versus(row.atr_5m_pct, row.atr_target, 2, "%"), "5-minute ATR percent versus the DNA target."],
           [versus(row.spread_pct, row.spread_cap, 4, "%"), "Spread percent versus the maximum."],

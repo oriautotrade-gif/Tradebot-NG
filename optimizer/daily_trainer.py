@@ -63,6 +63,15 @@ def clears_traded_pnl(pct: float | None) -> bool:
     return pct is not None and float(pct) >= MIN_TRADED_PNL_PCT
 
 
+def walk_reason(kept: bool, pct: float | None) -> str:
+    """One sentence for the results table and the pick table's Selected column."""
+    if kept:
+        return f"Kept: best profit was {float(pct):.2f}% of entry notional, at least 0.5%."
+    if pct is None:
+        return "Dropped: no closed trade, so profit was not at least 0.5% of entry notional."
+    return f"Dropped: best profit was {float(pct):.2f}% of entry notional, under 0.5%."
+
+
 def walk_candidates(symbols: list[str], limit: int, evaluate) -> tuple[list[str], list[dict]]:
     """Optimize down the similarity list until `limit` names clear 0.5%, or the list ends."""
     kept: list[str] = []
@@ -78,6 +87,7 @@ def walk_candidates(symbols: list[str], limit: int, evaluate) -> tuple[list[str]
                 "symbol": symbol,
                 "rank": len(walk) + 1,
                 "kept": ok,
+                "reason": walk_reason(ok, pct),
                 "pnl_pct": pct,
                 "pnl_usd": outcome.get("pnl_usd"),
                 "params": dict(outcome.get("params") or {}),
@@ -155,9 +165,17 @@ def run_trainer(
         }
 
     keepers, walk = walk_candidates(order, settings.max_daily_stocks, evaluate)
-    _persist_walk(db_path, days[-1], walk, walk_id)
+    _persist_walk(db_path, days, walk, walk_id)
     by_symbol = {row.symbol: row for row in assessed}
-    screened = [_hit(by_symbol[symbol]) for symbol in keepers if symbol in by_symbol]
+    references = {symbol.upper() for symbol in settings.reference_symbols}
+    screened = []
+    for symbol in keepers:
+        if symbol not in by_symbol:
+            continue
+        hit = _hit(by_symbol[symbol])
+        if symbol in references:
+            hit = ScreenHit(hit.symbol, 100.0, "dna reference", hit.metrics)
+        screened.append(hit)
     keepers = [hit.symbol for hit in screened]
     params_by_symbol = {step["symbol"]: step["params"] for step in walk if step["kept"]}
     symbol_scores = {
@@ -274,7 +292,8 @@ def _closed_trades(cache, catalog, symbol: str, days, params_dict, settings: Set
     return closed
 
 
-def _persist_walk(db_path, day: date, walk: list[dict], walk_id: str) -> None:
+def _persist_walk(db_path, days: list[date], walk: list[dict], walk_id: str) -> None:
+    """One result for every simulated day, including a day with no closed trade."""
     conn = connect(db_path) if db_path is not None else connect()
     try:
         for step in walk:
@@ -282,26 +301,35 @@ def _persist_walk(db_path, day: date, walk: list[dict], walk_id: str) -> None:
             snapshot["walk_rank"] = step["rank"]
             snapshot["kept"] = bool(step["kept"])
             snapshot["walk_id"] = walk_id
-            trades = list(step.get("trades") or [])
-            if trades:
-                for trade in trades:
-                    trade.params_snapshot = dict(snapshot)
-                persist_backtest(conn, trades)
-                continue
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO trades (
-                    trade_id, mode, date, symbol, side, exit_time, pnl_usd, params_snapshot_json
-                ) VALUES (?, 'backtest', ?, ?, 'long', ?, 0, ?)
-                """,
-                (
-                    f"{step['symbol']}-{day.isoformat()}-walk",
-                    day.isoformat(),
-                    step["symbol"],
-                    f"{day.isoformat()}T00:00:00+00:00",
-                    json.dumps(snapshot, sort_keys=True),
-                ),
-            )
+            snapshot["reason"] = step.get("reason") or walk_reason(bool(step["kept"]), step.get("pnl_pct"))
+            by_day: dict[date, list] = {}
+            for trade in step.get("trades") or []:
+                by_day.setdefault(trade.day, []).append(trade)
+            ordered = list(days)
+            for day in by_day:
+                if day not in ordered:
+                    ordered.append(day)
+            for day in ordered:
+                day_trades = by_day.get(day, [])
+                if day_trades:
+                    for trade in day_trades:
+                        trade.params_snapshot = dict(snapshot)
+                    persist_backtest(conn, day_trades)
+                    continue
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO trades (
+                        trade_id, mode, date, symbol, side, exit_time, pnl_usd, params_snapshot_json
+                    ) VALUES (?, 'backtest', ?, ?, 'long', ?, NULL, ?)
+                    """,
+                    (
+                        f"{step['symbol']}-{day.isoformat()}-walk",
+                        day.isoformat(),
+                        step["symbol"],
+                        f"{day.isoformat()}T00:00:00+00:00",
+                        json.dumps(snapshot, sort_keys=True),
+                    ),
+                )
     finally:
         conn.close()
 
