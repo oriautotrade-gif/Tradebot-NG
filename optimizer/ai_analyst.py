@@ -99,7 +99,15 @@ def analyze(
             missing = "model text was missing"
             return AnalystResult(chosen, missing, {symbol: missing for symbol in chosen}, "quantitative", latency_ms)
         parsed = _parse_content(content)
-        selected = [symbol for symbol in parsed.get("selected", []) if symbol in {row.symbol for row in eligible}]
+        if not isinstance(parsed, dict):
+            raise TypeError("analyst payload was not an object")
+        raw_selected = parsed.get("selected") or []
+        if isinstance(raw_selected, str):
+            raw_selected = [raw_selected]
+        if not isinstance(raw_selected, list):
+            raw_selected = []
+        allowed = {row.symbol for row in eligible}
+        selected = [symbol for symbol in raw_selected if symbol in allowed]
         selected = selected[:limit]
         if not selected:
             selected = _quantitative(eligible, limit)
@@ -108,10 +116,13 @@ def analyze(
         else:
             source = "openrouter"
             verdict = str(parsed.get("ai_verdict") or "selected")
-        reasons = {symbol: str(parsed.get("reasons", {}).get(symbol, verdict)) for symbol in selected}
+        raw_reasons = parsed.get("reasons") or {}
+        if not isinstance(raw_reasons, dict):
+            raw_reasons = {}
+        reasons = {symbol: str(raw_reasons.get(symbol, verdict)) for symbol in selected}
         _log("INFO", "openrouter analyst", latency_ms, log_dir, {"status": response.status_code, "source": source})
         return AnalystResult(selected, verdict, reasons, source, latency_ms)
-    except (httpx.HTTPError, KeyError, TypeError, json.JSONDecodeError):
+    except (httpx.HTTPError, KeyError, TypeError, AttributeError, json.JSONDecodeError):
         latency_ms = (time.perf_counter() - started) * 1000.0
         _log("WARNING", "openrouter connection error", latency_ms, log_dir, {})
         chosen = _quantitative(eligible, limit)

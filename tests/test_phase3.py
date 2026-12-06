@@ -267,6 +267,15 @@ def test_analyst_uses_openrouter_model_and_falls_back(tmp_path: Path):
     assert blank.reasons == {"AAA": "model text was missing", "BBB": "model text was missing"}
     assert "openrouter model text missing" in (tmp_path / "optimizer.log").read_text(encoding="utf-8")
 
+    def listed(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": "[{\"symbol\": \"AAA\"}]"}}]})
+
+    with httpx.Client(transport=httpx.MockTransport(listed)) as client:
+        array = analyze(candidates, {"trials": 3}, SETTINGS, env_path=env, log_dir=tmp_path, client=client)
+    close_handlers()
+    assert array.source == "quantitative"
+    assert array.selected == ["AAA", "BBB"]
+
 
 def test_event_risk_is_removed_and_bounds_are_flagged():
     disabled = SETTINGS.model_copy(update={"llm_enabled": False})
