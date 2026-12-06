@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import pandas as pd
+import pytest
 
 from config.config_manager import load_settings
 from db.database import connect
@@ -302,6 +303,35 @@ def test_event_risk_is_removed_and_bounds_are_flagged():
         },
         SETTINGS,
     )
+
+
+def test_keep_rule_uses_the_best_day_not_the_pooled_replay():
+    from datetime import date
+    from types import SimpleNamespace
+
+    from optimizer.daily_trainer import _best_day_pct, _notional_pct, clears_traded_pnl, walk_reason
+
+    trades = [
+        SimpleNamespace(day=date(2026, 12, 1), entry_price=100.0, qty=100.0, pnl_usd=20.0),
+        SimpleNamespace(day=date(2026, 12, 2), entry_price=100.0, qty=10.0, pnl_usd=8.0),
+    ]
+    pooled = _notional_pct(trades)
+    best = _best_day_pct(trades)
+    assert pooled < 0.5
+    assert best == pytest.approx(0.8)
+    assert clears_traded_pnl(best)
+    assert not clears_traded_pnl(pooled)
+    assert walk_reason(True, best) == "Kept: best day was 0.80% of entry notional, at least 0.5%."
+    mixed = [
+        SimpleNamespace(day=date(2026, 12, 3), entry_price=100.0, qty=10.0, pnl_usd=15.0),
+        SimpleNamespace(day=date(2026, 12, 3), entry_price=100.0, qty=10.0, pnl_usd=-7.0),
+    ]
+    assert _best_day_pct(mixed) == pytest.approx(0.4)
+    assert walk_reason(False, 0.44) == "Dropped: best day was 0.44% of entry notional, under 0.5%."
+    assert walk_reason(False, None) == (
+        "Dropped: no closed trade, so the best day was not at least 0.5% of entry notional."
+    )
+    assert _best_day_pct([]) is None
 
 
 def test_walk_keeps_going_until_enough_names_clear():

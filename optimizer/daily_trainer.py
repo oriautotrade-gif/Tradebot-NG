@@ -60,17 +60,17 @@ def simulation_day_count(settings: Settings, debug: bool) -> int:
 
 
 def clears_traded_pnl(pct: float | None) -> bool:
-    """True when profit is at least 0.5 percent of entry notional."""
+    """True when the best day's profit is at least 0.5 percent of that day's entry notional."""
     return pct is not None and float(pct) >= MIN_TRADED_PNL_PCT
 
 
 def walk_reason(kept: bool, pct: float | None) -> str:
     """One sentence for the results table and the pick table's Selected column."""
     if kept:
-        return f"Kept: best profit was {float(pct):.2f}% of entry notional, at least 0.5%."
+        return f"Kept: best day was {float(pct):.2f}% of entry notional, at least 0.5%."
     if pct is None:
-        return "Dropped: no closed trade, so profit was not at least 0.5% of entry notional."
-    return f"Dropped: best profit was {float(pct):.2f}% of entry notional, under 0.5%."
+        return "Dropped: no closed trade, so the best day was not at least 0.5% of entry notional."
+    return f"Dropped: best day was {float(pct):.2f}% of entry notional, under 0.5%."
 
 
 def ranked_symbols(rows: list[dict]) -> list[str]:
@@ -81,7 +81,7 @@ def ranked_symbols(rows: list[dict]) -> list[str]:
 
 
 def walk_candidates(symbols: list[str], limit: int, evaluate) -> tuple[list[str], list[dict]]:
-    """Optimize down the similarity list until `limit` names clear 0.5%, or the list ends."""
+    """Optimize down the similarity list until `limit` names have a best day of at least 0.5%, or the list ends."""
     kept: list[str] = []
     walk: list[dict] = []
     for symbol in symbols:
@@ -219,7 +219,7 @@ def run_trainer(
         finished["count"] += 1
         _report(on_progress, symbol=symbol, day=days[-1].isoformat() if days else "", finished=finished["count"])
         return {
-            "pct": _notional_pct(closed),
+            "pct": _best_day_pct(closed),
             "pnl_usd": sum(float(trade.pnl_usd) for trade in closed),
             "params": params,
             "trades": closed,
@@ -399,6 +399,23 @@ def _notional_pct(trades) -> float | None:
     if notional == 0:
         return None
     return dollars / notional * 100.0
+
+
+def _best_day_pct(trades) -> float | None:
+    """Highest daily profit as a percent of that day's entry notional."""
+    if not trades:
+        return None
+    by_day: dict = {}
+    for trade in trades:
+        by_day.setdefault(trade.day, []).append(trade)
+    best: float | None = None
+    for day_trades in by_day.values():
+        pct = _notional_pct(day_trades)
+        if pct is None:
+            continue
+        if best is None or pct > best:
+            best = pct
+    return best
 
 
 def _optimize(

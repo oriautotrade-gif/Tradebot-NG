@@ -282,7 +282,7 @@ def pick_stocks(
     from disk. Any other name is fetched for that many sessions only: minute
     bars, plus one quote for the spread. The 1-second quote tape is left for
     the optimizer. Rows are ranked by similarity. The optimizer walks that
-    order and keeps a name only when its own best profit clears 0.5%.
+    order and keeps a name only when its best day clears 0.5%.
     """
     profile = settings.target_dna_profile
     day_count = max(1, int(settings.simulation_days_per_stock))

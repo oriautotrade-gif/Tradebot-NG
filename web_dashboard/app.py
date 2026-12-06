@@ -526,9 +526,9 @@ def _latest_walk_notes(db_path: Path) -> list[dict]:
             "selected": kept,
             "walk_note": snapshot.get("reason")
             or (
-                "Kept: best profit was at least 0.5% of entry notional."
+                "Kept: best day was at least 0.5% of entry notional."
                 if kept
-                else "Dropped: best profit was under 0.5% of entry notional."
+                else "Dropped: best day was under 0.5% of entry notional."
             ),
         }
     return [notes[symbol] for symbol in sorted(notes, key=lambda name: (notes[name]["walk_rank"], name))]
@@ -616,9 +616,9 @@ def _walk_rows(chosen: list[tuple]) -> list[dict]:
             "walk_rank": key[0],
             "reason": params.get("reason")
             or (
-                "Kept: best profit was at least 0.5% of entry notional."
+                "Kept: best day was at least 0.5% of entry notional."
                 if params.get("kept")
-                else "Dropped: best profit was under 0.5% of entry notional."
+                else "Dropped: best day was under 0.5% of entry notional."
             ),
         }
         for field in _RESULT_FIELDS:
