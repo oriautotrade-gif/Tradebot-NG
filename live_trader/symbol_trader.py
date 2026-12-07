@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import statistics
 import threading
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from alpaca.trading.enums import OrderSide, TimeInForce
 from alpaca.trading.requests import MarketOrderRequest, ReplaceOrderRequest, StopOrderRequest
@@ -39,6 +41,60 @@ class TradeParams:
     initial_stop_offset_pct: float = 0.30
     trailing_step_pct: float = 0.20
     stop_update_delay_sec: int = 2
+
+
+def latest_bar_levels(
+    bars: list[tuple[datetime, float, float, float]],
+    timeframe: str,
+    tz: ZoneInfo,
+) -> tuple[float | None, float | None, float | None]:
+    """Previous-bin high, previous-bin low, and shifted rvol of the newest minute bar.
+
+    Same numbers the simulator uses: rvol is the prior bar's volume over the median
+    of the bars before that, and the high/low come from the previous timeframe bin.
+    """
+    regular: list[tuple[datetime, float, float, float]] = []
+    for stamp, high, low, volume in bars:
+        local = stamp.astimezone(tz) if stamp.tzinfo is not None else stamp.replace(tzinfo=tz)
+        if local.hour * 60 + local.minute < 9 * 60 + 30:
+            continue
+        regular.append((local, float(high), float(low), float(volume)))
+    if not regular:
+        return None, None, None
+    raw_rvol: list[float] = []
+    history: list[float] = []
+    for _local, _high, _low, volume in regular:
+        if len(history) < 3 or statistics.median(history) <= 0:
+            raw_rvol.append(1.0)
+        else:
+            raw_rvol.append(volume / statistics.median(history))
+        history.append(volume)
+    shifted = [1.0, *raw_rvol[:-1]]
+    width = {"3m": 3, "4m": 4, "5m": 5, "10m": 10}.get(timeframe, 5)
+    if timeframe == "rolling_5m":
+        if len(regular) < 6:
+            prev_high = prev_low = None
+        else:
+            prev_high = max(row[1] for row in regular[-6:-1])
+            prev_low = min(row[2] for row in regular[-6:-1])
+    else:
+        bins: dict[int, tuple[float, float]] = {}
+        order: list[int] = []
+        for local, high, low, _volume in regular:
+            minute = local.hour * 60 + local.minute
+            bin_id = (minute - (9 * 60 + 30)) // width
+            if bin_id not in bins:
+                order.append(bin_id)
+                bins[bin_id] = (high, low)
+            else:
+                prior_high, prior_low = bins[bin_id]
+                bins[bin_id] = (max(prior_high, high), min(prior_low, low))
+        earlier = [bin_id for bin_id in order if bin_id < order[-1]]
+        if not earlier:
+            prev_high = prev_low = None
+        else:
+            prev_high, prev_low = bins[earlier[-1]]
+    return prev_high, prev_low, shifted[-1]
 
 
 def params_from_json(payload: str | None) -> TradeParams:
@@ -100,6 +156,7 @@ class SymbolTrader:
         db_path: Path | None = None,
         log_dir: Path | None = None,
         max_spread_pct: float | None = None,
+        allocated_capital: float | None = None,
     ) -> None:
         self.symbol = symbol.upper()
         self.settings = settings
@@ -130,6 +187,13 @@ class SymbolTrader:
         self.bid = 0.0
         self.ask = 0.0
         self.day_open = 0.0
+        self.prev_high: float | None = None
+        self.prev_low: float | None = None
+        self.rvol: float | None = None
+        self.allocated_capital = float(
+            allocated_capital if allocated_capital is not None else getattr(risk, "start_equity", 0.0) or 0.0
+        )
+        self._minutes: list[tuple[datetime, float, float, float]] = []
 
     def request_entry(
         self,
@@ -205,6 +269,42 @@ class SymbolTrader:
         self._event(now, "entry", price, bid, ask, None, self.side)
         self._event(now, "stop_set", stop, bid, ask, stop, "initial stop")
         emit_log("orders", "INFO", "entry fill", symbol=self.symbol, log_dir=self.log_dir)
+
+    def note_bar(self, when: datetime, high: float, low: float, volume: float, open_price: float) -> None:
+        """Store one completed minute bar and refresh the levels quotes are judged against."""
+        if self.day_open <= 0 and open_price > 0:
+            self.day_open = float(open_price)
+        self._minutes.append((when, float(high), float(low), float(volume)))
+        tz = ZoneInfo(self.settings.trading_hours.timezone)
+        self.prev_high, self.prev_low, self.rvol = latest_bar_levels(self._minutes, self.params.timeframe, tz)
+
+    def consider_entry(self, bid: float, ask: float, now: datetime) -> bool:
+        """Ask for a paper entry when the simulator rules pass. Otherwise leave the book alone."""
+        if self.settings.trading_environment != "paper":
+            return False
+        if self.state != TraderState.IDLE:
+            return False
+        if not self._entry_window(now):
+            return False
+        if self.prev_high is None or self.prev_low is None or self.rvol is None or self.day_open <= 0:
+            return False
+        from optimizer.simulator import _signal
+
+        side = _signal(bid, ask, self.prev_high, self.prev_low, self.rvol, self.day_open, self.params)
+        if side is None:
+            return False
+        return self.request_entry(side, bid, ask, self.day_open, self.allocated_capital, now)
+
+    def _entry_window(self, now: datetime) -> bool:
+        tz = ZoneInfo(self.settings.trading_hours.timezone)
+        local = now.astimezone(tz) if now.tzinfo is not None else now.replace(tzinfo=tz)
+        if local.weekday() >= 5:
+            return False
+        hour, minute = str(self.settings.trading_hours.start).split(":")
+        opened = local.replace(hour=int(hour), minute=int(minute), second=0, microsecond=0)
+        start = opened + timedelta(minutes=int(self.params.open_buffer_mins))
+        flat = local.replace(hour=15, minute=55, second=0, microsecond=0)
+        return start <= local < flat
 
     def on_quote(self, bid: float, ask: float, now: datetime) -> None:
         self.bid = bid

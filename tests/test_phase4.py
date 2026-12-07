@@ -250,9 +250,104 @@ def test_stream_handlers_are_coroutines_and_still_forward_quotes(tmp_path: Path)
     assert trader.bid == 102.0
     assert trader.ask == 102.02
     assert broker.submitted == []
-    asyncio.run(engine.on_bar(SimpleNamespace(symbol="NVDA", open=100.5, timestamp=DAY)))
+    asyncio.run(
+        engine.on_bar(
+            SimpleNamespace(symbol="NVDA", open=100.5, high=100.6, low=100.4, volume=100.0, timestamp=DAY)
+        )
+    )
     assert trader.day_open == 100.5
     asyncio.run(engine.on_trade_update(SimpleNamespace(timestamp=DAY)))
+    close_handlers()
+
+
+def _prime_minutes(trader: SymbolTrader) -> None:
+    for hour, minute, high, low, volume in (
+        (9, 30, 100.0, 99.0, 100.0),
+        (9, 31, 100.0, 99.0, 100.0),
+        (9, 32, 100.0, 99.0, 100.0),
+        (9, 33, 100.0, 99.0, 100.0),
+        (9, 35, 101.0, 99.0, 100.0),
+    ):
+        trader.note_bar(
+            datetime(DAY.year, DAY.month, DAY.day, hour, minute, tzinfo=ET),
+            high,
+            low,
+            volume,
+            100.0,
+        )
+
+
+def test_quote_requests_entry_when_spread_extension_rvol_and_risk_pass(tmp_path: Path):
+    trader, broker, _risk = _trader(tmp_path)
+    _prime_minutes(trader)
+    assert trader.day_open == 100.0
+    assert trader.prev_high == 100.0
+    assert trader.prev_low == 99.0
+    assert trader.rvol == 1.0
+    engine = LiveEngine(
+        SETTINGS,
+        _risk,
+        [trader],
+        Stream(),
+        Stream(),
+        data_factory=Stream,
+        trade_factory=Stream,
+        log_dir=tmp_path,
+        symbols=["NVDA"],
+    )
+    engine.market_open = True
+
+    def clock():
+        raise RuntimeError("broker clock must stay off the quote path")
+
+    engine.clock_getter = clock
+    asyncio.run(engine.on_quote(SimpleNamespace(symbol="NVDA", bid_price=100.2, ask_price=100.22, timestamp=DAY)))
+    assert engine.watchdog.last_tick is not None
+    assert len(broker.submitted) == 1
+    assert isinstance(broker.submitted[0], MarketOrderRequest)
+    assert broker.submitted[0].side == OrderSide.BUY
+    assert "entry signal" in (tmp_path / "live_trader.log").read_text(encoding="utf-8")
+    wide = SimpleNamespace(symbol="NVDA", bid_price=100.2, ask_price=101.5, timestamp=DAY)
+    second, quiet, _risk = _trader(tmp_path / "wide")
+    _prime_minutes(second)
+    blocked = LiveEngine(
+        SETTINGS,
+        _risk,
+        [second],
+        Stream(),
+        Stream(),
+        data_factory=Stream,
+        trade_factory=Stream,
+        log_dir=tmp_path / "wide",
+        symbols=["NVDA"],
+    )
+    blocked.market_open = True
+    asyncio.run(blocked.on_quote(wide))
+    assert quiet.submitted == []
+    assert "entry rejected" in (tmp_path / "wide" / "live_trader.log").read_text(encoding="utf-8")
+    assert '"reason":"spread"' in (tmp_path / "wide" / "live_trader.log").read_text(encoding="utf-8")
+    close_handlers()
+
+
+def test_low_rvol_does_not_request_an_entry(tmp_path: Path):
+    trader, broker, _risk = _trader(tmp_path, min_rvol=5.0)
+    _prime_minutes(trader)
+    engine = LiveEngine(
+        SETTINGS,
+        _risk,
+        [trader],
+        Stream(),
+        Stream(),
+        data_factory=Stream,
+        trade_factory=Stream,
+        log_dir=tmp_path,
+        symbols=["NVDA"],
+    )
+    engine.market_open = True
+    asyncio.run(engine.on_bar(SimpleNamespace(symbol="NVDA", timestamp=DAY, open=100.0, high=101.0, low=99.0, volume=100.0)))
+    asyncio.run(engine.on_quote(SimpleNamespace(symbol="NVDA", bid_price=100.2, ask_price=100.22, timestamp=DAY)))
+    assert broker.submitted == []
+    assert engine.watchdog.last_tick is not None
     close_handlers()
 
 

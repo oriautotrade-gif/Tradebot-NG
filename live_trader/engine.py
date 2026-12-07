@@ -178,6 +178,9 @@ class LiveEngine:
         self.halt_path = halt_path
         self.reconnect_count = 0
         self._liquidated_on = None
+        self.market_open = False
+        self._seen_quotes: set[str] = set()
+        self._seen_bars: set[str] = set()
 
     def subscribe(self) -> None:
         if not self.symbols:
@@ -193,15 +196,16 @@ class LiveEngine:
             log_dir=self.log_dir,
         )
 
+    def _received_at(self) -> datetime:
+        return datetime.now(ZoneInfo(self.settings.trading_hours.timezone))
+
     async def on_quote(self, quote) -> None:
+        """Read the quote off the socket first. The broker clock is not called here."""
+        self.watchdog.note_tick(self._received_at())
         symbol = str(getattr(quote, "symbol", "")).upper()
-        now = getattr(quote, "timestamp", None)
-        if now is not None and not self._session_open(now):
-            return
-        if now is not None:
-            self.watchdog.note_tick(now)
+        now = getattr(quote, "timestamp", None) or self._received_at()
         trader = self.by_symbol.get(symbol)
-        if trader is None or now is None:
+        if trader is None:
             return
         bid = getattr(quote, "bid_price", None)
         ask = getattr(quote, "ask_price", None)
@@ -212,14 +216,29 @@ class LiveEngine:
         if bid is None or ask is None:
             return
         trader.on_quote(float(bid), float(ask), now)
+        if symbol not in self._seen_quotes:
+            self._seen_quotes.add(symbol)
+            emit_log("live_trader", "INFO", "quote", symbol=symbol, log_dir=self.log_dir)
+        if self.market_open:
+            trader.consider_entry(float(bid), float(ask), now)
 
     async def on_bar(self, bar) -> None:
-        now = getattr(bar, "timestamp", None)
-        if now is not None:
-            self.watchdog.note_tick(now)
-        trader = self.by_symbol.get(str(getattr(bar, "symbol", "")).upper())
-        if trader is not None and trader.day_open <= 0:
-            trader.day_open = float(getattr(bar, "open", 0.0) or 0.0)
+        self.watchdog.note_tick(self._received_at())
+        symbol = str(getattr(bar, "symbol", "")).upper()
+        trader = self.by_symbol.get(symbol)
+        if trader is None:
+            return
+        when = getattr(bar, "timestamp", None) or self._received_at()
+        high = getattr(bar, "high", None)
+        low = getattr(bar, "low", None)
+        volume = getattr(bar, "volume", None)
+        open_price = getattr(bar, "open", None)
+        if None in (high, low, volume, open_price):
+            return
+        trader.note_bar(when, float(high), float(low), float(volume), float(open_price))
+        if symbol not in self._seen_bars:
+            self._seen_bars.add(symbol)
+            emit_log("live_trader", "INFO", "bar", symbol=symbol, log_dir=self.log_dir)
 
     async def on_trade_update(self, update) -> None:
         now = getattr(update, "timestamp", None)
@@ -230,7 +249,8 @@ class LiveEngine:
         self.watchdog.note_tick(now)
 
     def poll(self, now: datetime) -> None:
-        market = self._session_open(now)
+        self.market_open = self._session_open(now)
+        market = self.market_open
         if halt_requested(self.halt_path):
             self.flatten_open(now, "emergency_stop")
         elif market and liquidation_due(now, self.settings) and self._liquidated_on != _local(now, self.settings).date():
@@ -311,6 +331,7 @@ def build_traders(rows: list[dict], settings: Settings, risk: RiskManager, clien
                 params,
                 db_path=db_path,
                 log_dir=log_dir,
+                allocated_capital=row.get("allocated_capital"),
             )
         )
     return traders
