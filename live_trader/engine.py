@@ -203,7 +203,15 @@ class LiveEngine:
         trader = self.by_symbol.get(symbol)
         if trader is None or now is None:
             return
-        trader.on_quote(float(quote.bid), float(quote.ask), now)
+        bid = getattr(quote, "bid_price", None)
+        ask = getattr(quote, "ask_price", None)
+        if bid is None:
+            bid = getattr(quote, "bid", None)
+        if ask is None:
+            ask = getattr(quote, "ask", None)
+        if bid is None or ask is None:
+            return
+        trader.on_quote(float(bid), float(ask), now)
 
     async def on_bar(self, bar) -> None:
         now = getattr(bar, "timestamp", None)

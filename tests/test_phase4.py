@@ -245,6 +245,11 @@ def test_stream_handlers_are_coroutines_and_still_forward_quotes(tmp_path: Path)
     assert trader.bid == 101.0
     assert trader.ask == 101.02
     assert broker.submitted == []
+    priced = SimpleNamespace(symbol="NVDA", bid_price=102.0, ask_price=102.02, timestamp=DAY)
+    asyncio.run(engine.on_quote(priced))
+    assert trader.bid == 102.0
+    assert trader.ask == 102.02
+    assert broker.submitted == []
     asyncio.run(engine.on_bar(SimpleNamespace(symbol="NVDA", open=100.5, timestamp=DAY)))
     assert trader.day_open == 100.5
     asyncio.run(engine.on_trade_update(SimpleNamespace(timestamp=DAY)))
