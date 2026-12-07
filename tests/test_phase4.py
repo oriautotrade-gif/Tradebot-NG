@@ -202,6 +202,55 @@ def test_profit_target_flattens_and_locks_entries(tmp_path: Path):
     close_handlers()
 
 
+def test_stream_handlers_are_coroutines_and_still_forward_quotes(tmp_path: Path):
+    import inspect
+
+    trader, broker, _risk = _trader(tmp_path)
+
+    class Strict(Stream):
+        def subscribe_quotes(self, handler, *symbols):
+            if not inspect.iscoroutinefunction(handler):
+                raise ValueError("handler must be a coroutine function")
+            super().subscribe_quotes(handler, *symbols)
+
+        def subscribe_bars(self, handler, *symbols):
+            if not inspect.iscoroutinefunction(handler):
+                raise ValueError("handler must be a coroutine function")
+            super().subscribe_bars(handler, *symbols)
+
+        def subscribe_trade_updates(self, handler):
+            if not inspect.iscoroutinefunction(handler):
+                raise ValueError("handler must be a coroutine function")
+            super().subscribe_trade_updates(handler)
+
+    data = Strict()
+    trades = Strict()
+    engine = LiveEngine(
+        SETTINGS,
+        RiskManager(SETTINGS, 100_000),
+        [trader],
+        data,
+        trades,
+        data_factory=Stream,
+        trade_factory=Stream,
+        log_dir=tmp_path,
+        symbols=["NVDA"],
+    )
+    engine.subscribe()
+    assert data.quotes == ("NVDA",)
+    assert data.bars == ("NVDA",)
+    assert inspect.iscoroutinefunction(trades.updates)
+    quote = SimpleNamespace(symbol="NVDA", bid=101.0, ask=101.02, timestamp=DAY)
+    asyncio.run(engine.on_quote(quote))
+    assert trader.bid == 101.0
+    assert trader.ask == 101.02
+    assert broker.submitted == []
+    asyncio.run(engine.on_bar(SimpleNamespace(symbol="NVDA", open=100.5, timestamp=DAY)))
+    assert trader.day_open == 100.5
+    asyncio.run(engine.on_trade_update(SimpleNamespace(timestamp=DAY)))
+    close_handlers()
+
+
 def test_watchdog_stall_reconnects_during_market_hours(tmp_path: Path):
     created = []
 

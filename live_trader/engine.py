@@ -185,8 +185,15 @@ class LiveEngine:
         self.data_stream.subscribe_quotes(self.on_quote, *self.symbols)
         self.data_stream.subscribe_bars(self.on_bar, *self.symbols)
         self.trade_stream.subscribe_trade_updates(self.on_trade_update)
+        emit_log(
+            "live_trader",
+            "INFO",
+            "subscribed",
+            context={"symbols": list(self.symbols)},
+            log_dir=self.log_dir,
+        )
 
-    def on_quote(self, quote) -> None:
+    async def on_quote(self, quote) -> None:
         symbol = str(getattr(quote, "symbol", "")).upper()
         now = getattr(quote, "timestamp", None)
         if now is not None and not self._session_open(now):
@@ -198,7 +205,7 @@ class LiveEngine:
             return
         trader.on_quote(float(quote.bid), float(quote.ask), now)
 
-    def on_bar(self, bar) -> None:
+    async def on_bar(self, bar) -> None:
         now = getattr(bar, "timestamp", None)
         if now is not None:
             self.watchdog.note_tick(now)
@@ -206,7 +213,7 @@ class LiveEngine:
         if trader is not None and trader.day_open <= 0:
             trader.day_open = float(getattr(bar, "open", 0.0) or 0.0)
 
-    def on_trade_update(self, update) -> None:
+    async def on_trade_update(self, update) -> None:
         now = getattr(update, "timestamp", None)
         if now is not None:
             self.watchdog.note_tick(now)
