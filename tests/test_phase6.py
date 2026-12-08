@@ -346,6 +346,100 @@ def test_header_shows_paper_cash_beside_daily_pnl(tmp_path: Path):
     assert keyless.get("/api/status").json()["cash_usd"] is None
 
 
+def test_header_status_lights_report_alpaca_engine_and_trading(tmp_path: Path):
+    class Account:
+        def __init__(self, positions) -> None:
+            self.positions = positions
+
+        def get_account(self):
+            return SimpleNamespace(cash="44022.98")
+
+        def get_clock(self):
+            return SimpleNamespace(is_open=False)
+
+        def get_all_positions(self):
+            return self.positions
+
+    class Down:
+        def get_account(self):
+            raise ConnectionError("alpaca down")
+
+    def app_with(folder: str, account, probe):
+        target = tmp_path / folder / "settings.yaml"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(Path("config/settings.yaml"), target)
+        app = create_app(
+            settings_path=target,
+            db_path=tmp_path / folder / "phase6.db",
+            environ={"DASHBOARD_PASSWORD": "test-dashboard"},
+            restarter=lambda: None,
+            halt_path=tmp_path / folder / "halt",
+            cache_dirs=[tmp_path / "cache"],
+            log_dir=tmp_path / folder / "logs",
+            account=account,
+            engine_probe=probe,
+        )
+        client = TestClient(app)
+        assert client.post("/api/login", json={"password": "test-dashboard"}).status_code == 200
+        return client
+
+    status = app_with("up", Account([]), lambda: "up").get("/api/status").json()
+    assert status["alpaca"] == "connected"
+    assert status["engine"] == "up"
+    assert status["cash_usd"] == 44022.98
+    assert status["trading"]["state"] == "Market closed"
+    assert status["trading"]["can_place_orders"] is False
+
+    def broken_probe():
+        raise OSError("no systemctl")
+
+    failed = app_with("down", Down(), broken_probe).get("/api/status")
+    assert failed.status_code == 200
+    payload = failed.json()
+    assert payload["alpaca"] == "unavailable"
+    assert payload["cash_usd"] is None
+    assert payload["engine"] == "unavailable"
+    assert payload["trading"]["state"] == "Engine down"
+
+    page = app_with("page", Account([]), lambda: "up").get("/").text
+    header = page.split("<header", 1)[1].split("</header>", 1)[0]
+    order = [header.index(marker) for marker in (">Daily PnL<", ">Cash<", ">Alpaca<", ">Server<", ">Trading<", 'id="watchdog"')]
+    assert order == sorted(order)
+    assert "renderStatusLights(status)" in page
+    assert 'class="sticky top-0' in page
+
+
+def test_trading_state_covers_each_header_word():
+    from web_dashboard.app import trading_state
+
+    open_at = datetime(2026, 12, 8, 11, 0, tzinfo=ET)
+    late = datetime(2026, 12, 8, 15, 57, tzinfo=ET)
+    held = [{"symbol": "BE", "side": "short", "qty": 225.0}]
+
+    def word(now=open_at, **changes):
+        values = {"engine": "up", "halted": False, "market_open": True, "positions": [], "watchlist_count": 4}
+        values.update(changes)
+        return trading_state(now, SETTINGS, **values)
+
+    assert word(engine="down")["state"] == "Engine down"
+    assert word(halted=True)["state"] == "Halted"
+    assert word(market_open=None)["state"] == "Unknown"
+    assert word(market_open=False)["state"] == "Market closed"
+    trading = word(positions=held)
+    assert trading["state"] == "Trading"
+    assert "BE short 225" in trading["detail"]
+    assert word(now=late)["state"] == "Closing out"
+    assert word(watchlist_count=0)["state"] == "No watchlist"
+    flat = word()
+    assert flat == {
+        "state": "Flat",
+        "can_place_orders": True,
+        "in_window": True,
+        "detail": "Inside the trading window with no open position. The engine enters when the rules pass.",
+    }
+    assert word(now=late)["in_window"] is False
+
+
 def test_live_monitor_trades_are_todays_paper_trades_only(tmp_path: Path):
     day = datetime.now(ET).date().isoformat()
     conn = connect(tmp_path / "phase6.db")

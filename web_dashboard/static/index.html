@@ -26,9 +26,22 @@
       <div id="pnl" class="text-lg font-semibold" title="Profit in US dollars. The percent is that amount divided by entry price times quantity, and is blank when quantity is missing.">$0.00</div>
       <div class="h-1.5 bg-slate-800 rounded mt-1" title="How far today's percent has moved toward the daily profit target. The width is a percent of that target."><div id="pnl-bar" class="h-1.5 rounded bg-slate-500" style="width:0%" title="Filled portion of the daily profit target, in percent of that target."></div></div>
     </div>
-    <div class="flex-1 min-w-32" title="Cash in the Alpaca paper account, in US dollars. Refreshed about every 15 seconds.">
+    <div class="min-w-32" title="Cash in the Alpaca paper account, in US dollars. Refreshed about every 15 seconds.">
       <div class="text-xs text-slate-400" title="Paper account cash in US dollars.">Cash</div>
       <div id="cash" class="text-lg font-semibold" title="Paper account cash in US dollars. Shows unavailable when the paper keys are missing or Alpaca did not answer.">…</div>
+    </div>
+    <div class="min-w-28" title="Whether the Alpaca paper account answered the last check. Refreshed about every 15 seconds.">
+      <div class="text-xs text-slate-400" title="Alpaca paper account connection.">Alpaca</div>
+      <div id="alpaca-state" class="text-lg font-semibold" title="connected means the paper account answered. unavailable means it did not, or the paper keys are missing.">…</div>
+    </div>
+    <div class="min-w-28" title="The trading engine process on this server (systemd trading-engine). This page is served by the dashboard, a separate process.">
+      <div class="text-xs text-slate-400" title="Trading engine process on the server.">Server</div>
+      <div id="engine-state" class="text-lg font-semibold" title="Engine up means the trading-engine process is running. Engine down means it is stopped.">…</div>
+    </div>
+    <div class="flex-1 min-w-48" title="What the engine can do right now, from the engine process, the emergency stop, and the Alpaca market clock.">
+      <div class="text-xs text-slate-400" title="Trading status right now.">Trading</div>
+      <div id="trading-state" class="text-lg font-semibold" title="Market closed, Flat, Trading, Closing out, Halted, No watchlist, Engine down, or Unknown.">…</div>
+      <div id="trading-detail" class="text-xs text-slate-400" title="Whether the engine is inside the trading window and able to place orders."></div>
     </div>
     <div id="watchdog" class="px-2 py-1 rounded bg-slate-800 text-sm" title="Feed health. ok means ticks are arriving. stalled means the feed went quiet. halted means emergency stop is on.">watchdog</div>
     <button id="stop" class="bg-red-700 hover:bg-red-600 px-3 py-2 rounded font-semibold" title="Market-close open positions and halt new entries. Does not place a new directional trade.">Emergency Stop</button>
@@ -249,8 +262,46 @@
       });
       box.appendChild(table);
     }
+    function setLight(id, text, tone, hint) {
+      const node = document.getElementById(id);
+      if (!node) return;
+      const colors = { good: "text-emerald-400", bad: "text-red-400", idle: "text-slate-300" };
+      node.textContent = text;
+      node.className = "text-lg font-semibold " + (colors[tone] || colors.idle);
+      if (hint) node.title = hint;
+    }
+    function renderStatusLights(status) {
+      try {
+        const alpaca = status.alpaca === "connected" ? "connected" : "unavailable";
+        setLight("alpaca-state", alpaca, alpaca === "connected" ? "good" : "bad",
+          alpaca === "connected" ? "The Alpaca paper account answered the last check." : "Alpaca did not answer, or the paper keys are missing.");
+        const engine = status.engine === "up" ? "Engine up" : status.engine === "down" ? "Engine down" : "unavailable";
+        setLight("engine-state", engine, status.engine === "up" ? "good" : "bad",
+          status.engine === "up" ? "The trading-engine process is running." : status.engine === "down" ? "The trading-engine process is not running." : "The server did not report the engine state.");
+        const trading = status.trading || {};
+        const name = trading.state || "unavailable";
+        const tone = trading.can_place_orders ? "good" : ["Halted", "Engine down", "Unknown"].includes(name) || !trading.state ? "bad" : "idle";
+        setLight("trading-state", name, tone, trading.detail || "The trading status did not load.");
+        const where = trading.in_window ? "Inside the trading window" : "Outside the trading window";
+        const able = trading.can_place_orders ? "can place orders" : "no orders now";
+        const detail = document.getElementById("trading-detail");
+        detail.textContent = trading.state ? where + ", " + able + "." : "";
+        detail.title = trading.detail || "";
+      } catch (error) {
+        setLight("trading-state", "unavailable", "bad", "The status check failed.");
+      }
+    }
     async function refreshHeader() {
-      const status = await get("/api/status");
+      let status;
+      try {
+        status = await get("/api/status");
+      } catch (error) {
+        setLight("alpaca-state", "unavailable", "bad", "The dashboard status call failed.");
+        setLight("engine-state", "unavailable", "bad", "The dashboard status call failed.");
+        setLight("trading-state", "unavailable", "bad", "The dashboard status call failed.");
+        document.getElementById("trading-detail").textContent = "";
+        return;
+      }
       const banner = document.getElementById("banner");
       const live = status.trading_environment === "live";
       banner.textContent = live ? "LIVE" : "PAPER";
@@ -259,6 +310,7 @@
       const pnlLine = pnlText(status.daily_pnl_usd, status.daily_pnl_pct);
       document.getElementById("pnl").textContent = pnlLine;
       document.getElementById("cash").textContent = status.cash_usd == null ? "unavailable" : money(status.cash_usd);
+      renderStatusLights(status);
       const width = Math.min(100, Math.abs(Number(status.daily_pnl_pct || 0)) / Math.max(status.daily_profit_target_pct, 0.1) * 100);
       const bar = document.getElementById("pnl-bar");
       bar.style.width = width + "%";

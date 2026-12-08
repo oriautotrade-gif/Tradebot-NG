@@ -19,7 +19,7 @@ from pydantic import ValidationError
 
 from config.config_manager import DEFAULT_SETTINGS_PATH, Settings, load_settings, save_settings
 from db.database import DEFAULT_DB_PATH, connect
-from live_trader.engine import HALT_PATH, LIVE_KEY, LIVE_SECRET, PAPER_KEY, PAPER_SECRET, session_is_open
+from live_trader.engine import HALT_PATH, LIQUIDATE_AT, LIVE_KEY, LIVE_SECRET, PAPER_KEY, PAPER_SECRET, session_is_open
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = Path(__file__).resolve().parent / "static"
@@ -47,6 +47,7 @@ def create_app(
     cache_dirs: list[Path] | None = None,
     log_dir: Path | None = None,
     account=None,
+    engine_probe=None,
 ) -> FastAPI:
     app = FastAPI(title="Deal Machine")
     app.state.settings_path = Path(settings_path) if settings_path is not None else DEFAULT_SETTINGS_PATH
@@ -57,6 +58,7 @@ def create_app(
     app.state.broker = broker
     app.state.account = account
     app.state.cash = (None, 0.0)
+    app.state.engine_probe = engine_probe or _systemd_state
     app.state.cash_lock = threading.Lock()
     app.state.cache_dirs = cache_dirs if cache_dirs is not None else _default_caches()
     app.state.log_dir = Path(log_dir) if log_dir is not None else LOG_DIR
@@ -97,11 +99,29 @@ def create_app(
         now = datetime.now(ZoneInfo(settings.trading_hours.timezone))
         pnl, percent = _daily_pnl(app.state.db_path, now.date())
         halted = app.state.halt_path.exists()
+        snapshot = _paper_snapshot(app)
+        engine = _engine_state(app)
+        try:
+            listed = _watchlist_count(app.state.db_path, now.date())
+        except Exception:
+            listed = 0
+        trading = trading_state(
+            now,
+            settings,
+            engine=engine,
+            halted=halted,
+            market_open=snapshot["market_open"],
+            positions=snapshot["positions"],
+            watchlist_count=listed,
+        )
         return {
             "trading_environment": settings.trading_environment,
             "daily_pnl_usd": pnl,
             "daily_pnl_pct": percent,
-            "cash_usd": _paper_cash(app),
+            "cash_usd": snapshot["cash_usd"],
+            "alpaca": "connected" if snapshot["alpaca_connected"] else "unavailable",
+            "engine": engine,
+            "trading": trading,
             "watchdog": _watchdog(app.state.log_dir, halted),
             "halted": halted,
             "schedule_open": session_is_open(now, settings, None),
@@ -242,34 +262,126 @@ def _env(app: FastAPI) -> dict:
 
 
 CASH_TTL_SEC = 15.0
+ENGINE_UNIT = "trading-engine.service"
+_EMPTY_SNAPSHOT = {"cash_usd": None, "alpaca_connected": False, "market_open": None, "positions": None}
 
 
-def _paper_cash(app: FastAPI) -> float | None:
-    """Paper account cash in US dollars, or None when the keys are missing or Alpaca fails.
+def _paper_snapshot(app: FastAPI) -> dict:
+    """Paper account cash, whether Alpaca answered, the market clock, and open positions.
 
-    The header polls every 5 seconds, so the value is reused for CASH_TTL_SEC to
-    stay well inside Alpaca's request limit.
+    The header polls every 5 seconds, so one snapshot is reused for CASH_TTL_SEC to
+    stay well inside Alpaca's request limit. Missing keys or a failed call leave the
+    affected fields empty and never raise.
     """
     with app.state.cash_lock:
-        value, fetched_at = app.state.cash
-        if fetched_at and time.monotonic() - fetched_at < CASH_TTL_SEC:
-            return value
+        snapshot, fetched_at = app.state.cash
+        if snapshot is not None and fetched_at and time.monotonic() - fetched_at < CASH_TTL_SEC:
+            return snapshot
+        snapshot = dict(_EMPTY_SNAPSHOT)
         try:
             if app.state.account is None:
                 environ = _env(app)
                 key = str(environ.get(PAPER_KEY) or "").strip()
                 secret = str(environ.get(PAPER_SECRET) or "").strip()
                 if not key or not secret:
-                    app.state.cash = (None, time.monotonic())
-                    return None
+                    app.state.cash = (snapshot, time.monotonic())
+                    return snapshot
                 from alpaca.trading.client import TradingClient
 
                 app.state.account = TradingClient(api_key=key, secret_key=secret, paper=True)
-            value = float(app.state.account.get_account().cash)
+            client = app.state.account
+            snapshot["cash_usd"] = float(client.get_account().cash)
+            snapshot["alpaca_connected"] = True
+            try:
+                snapshot["market_open"] = bool(client.get_clock().is_open)
+            except Exception:
+                snapshot["market_open"] = None
+            try:
+                snapshot["positions"] = [
+                    {
+                        "symbol": str(position.symbol),
+                        "side": str(getattr(position.side, "value", position.side)),
+                        "qty": abs(float(position.qty)),
+                    }
+                    for position in client.get_all_positions()
+                ]
+            except Exception:
+                snapshot["positions"] = None
         except Exception:
-            value = None
-        app.state.cash = (value, time.monotonic())
-        return value
+            snapshot = dict(_EMPTY_SNAPSHOT)
+        app.state.cash = (snapshot, time.monotonic())
+        return snapshot
+
+
+def _systemd_state(unit: str = ENGINE_UNIT) -> str:
+    try:
+        result = subprocess.run(
+            ["systemctl", "is-active", unit],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except Exception:
+        return "unavailable"
+    return "up" if result.stdout.strip() == "active" else "down"
+
+
+def _engine_state(app: FastAPI) -> str:
+    try:
+        state = str(app.state.engine_probe())
+    except Exception:
+        return "unavailable"
+    return state if state in ("up", "down") else "unavailable"
+
+
+def _watchlist_count(db_path: Path, day: date) -> int:
+    if not db_path.exists():
+        return 0
+    conn = connect(db_path)
+    try:
+        row = conn.execute("SELECT COUNT(*) AS n FROM daily_watchlist WHERE date = ?", (day.isoformat(),)).fetchone()
+    finally:
+        conn.close()
+    return int(row["n"])
+
+
+def trading_state(
+    now: datetime,
+    settings: Settings,
+    *,
+    engine: str,
+    halted: bool,
+    market_open: bool | None,
+    positions: list[dict] | None,
+    watchlist_count: int,
+) -> dict:
+    """One plain status for the header, and whether the engine can place orders right now."""
+    local = now.astimezone(ZoneInfo(settings.trading_hours.timezone))
+    start_hour, start_minute = (int(part) for part in settings.trading_hours.start.split(":"))
+    opened = local.replace(hour=start_hour, minute=start_minute, second=0, microsecond=0)
+    closing = local.replace(hour=LIQUIDATE_AT.hour, minute=LIQUIDATE_AT.minute, second=0, microsecond=0)
+    in_window = bool(market_open) and local.weekday() < 5 and opened <= local < closing
+
+    def state(name: str, can: bool, detail: str) -> dict:
+        return {"state": name, "can_place_orders": can, "in_window": in_window, "detail": detail}
+
+    if engine != "up":
+        return state("Engine down", False, "The trading engine is not running, so it cannot place orders.")
+    if halted:
+        return state("Halted", False, "Emergency stop is on. The engine places no new orders.")
+    if market_open is None:
+        return state("Unknown", False, "Alpaca did not answer, so the market clock is unknown.")
+    if not market_open:
+        return state("Market closed", False, "Outside the trading window. No orders until the next open.")
+    if positions:
+        held = ", ".join(f"{row['symbol']} {row['side']} {row['qty']:g}" for row in positions)
+        return state("Trading", True, f"In a position: {held}. The engine manages the stop and closes by 15:55 New York.")
+    if not in_window:
+        return state("Closing out", False, "After 15:55 New York. Positions are closed and no new entries are placed.")
+    if watchlist_count == 0:
+        return state("No watchlist", False, "No stocks are saved for today, so the engine has nothing to trade.")
+    return state("Flat", True, "Inside the trading window with no open position. The engine enters when the rules pass.")
 
 
 def _dashboard_password(app: FastAPI) -> str:
