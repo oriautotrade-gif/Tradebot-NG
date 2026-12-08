@@ -203,6 +203,12 @@ def create_app(
             raise HTTPException(status_code=422, detail="mode must be paper, live, or backtest")
         return {"rows": _trades(app.state.db_path, mode, day)}
 
+    @app.get("/api/trades/today")
+    def trades_today():
+        settings = load_settings(app.state.settings_path)
+        day = datetime.now(ZoneInfo(settings.trading_hours.timezone)).date().isoformat()
+        return {"day": day, "rows": _session_trades(app.state.db_path, day)}
+
     @app.get("/api/chart-data")
     def chart_data(trade_id: str, timeframe: str | None = None):
         return _chart_data(app, trade_id, timeframe)
@@ -833,6 +839,37 @@ def _trades(db_path: Path, mode: str | None, day: str | None) -> list[dict]:
             LIMIT 200
             """,
             (mode, mode, day, day),
+        ).fetchall()
+    finally:
+        conn.close()
+    loaded = []
+    for row in rows:
+        item = dict(row)
+        item["pnl_on_notional_pct"] = pnl_percent(item.get("pnl_usd"), item.get("entry_price"), item.get("qty"))
+        loaded.append(item)
+    return loaded
+
+
+def _session_trades(db_path: Path, day: str) -> list[dict]:
+    """One session's paper and live trades with the last stop price. Backtests stay on the optimizer table."""
+    if not db_path.exists():
+        return []
+    conn = connect(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT t.trade_id, t.mode, t.date, t.symbol, t.side, t.entry_time, t.entry_price,
+                   t.exit_time, t.exit_price, t.qty, t.pnl_usd, t.pnl_pct, t.exit_reason,
+                   (
+                       SELECT e.stop_price FROM trade_events e
+                       WHERE e.trade_id = t.trade_id AND e.stop_price IS NOT NULL
+                       ORDER BY e.id DESC LIMIT 1
+                   ) AS stop_price
+            FROM trades t
+            WHERE t.date = ? AND t.mode IN ('paper', 'live')
+            ORDER BY COALESCE(t.entry_time, t.date) DESC
+            """,
+            (day,),
         ).fetchall()
     finally:
         conn.close()

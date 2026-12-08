@@ -310,6 +310,47 @@ def test_chart_uses_the_snapshot_timeframe_and_stepped_stop(tmp_path: Path):
     assert len(override["candles"]) == 6
 
 
+def test_live_monitor_trades_are_todays_paper_trades_only(tmp_path: Path):
+    day = datetime.now(ET).date().isoformat()
+    conn = connect(tmp_path / "phase6.db")
+    rows = (
+        ("paper-today", "paper", day, "BE", "short", day + "T14:57:00-05:00", 193.53, day + "T15:55:00-05:00", 195.5, 516, -1016.52, "session_flat_1555"),
+        ("backtest-today", "backtest", day, "NBIS", "long", day + "T10:00:00-05:00", 100.0, day + "T11:00:00-05:00", 101.0, 10, 10.0, "stop"),
+        ("paper-old", "paper", "2026-12-01", "IBIT", "long", "2026-12-01T10:00:00-05:00", 30.0, None, None, 10, None, None),
+    )
+    for row in rows:
+        conn.execute(
+            """
+            INSERT INTO trades (trade_id, mode, date, symbol, side, entry_time, entry_price, exit_time,
+                                exit_price, qty, pnl_usd, exit_reason)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            row,
+        )
+    for stop in (194.37, 194.1):
+        conn.execute(
+            "INSERT INTO trade_events (trade_id, timestamp, event_type, stop_price) VALUES ('paper-today', ?, 'stop_set', ?)",
+            (day + "T14:57:02-05:00", stop),
+        )
+    conn.close()
+    client = _client(tmp_path, {}, lambda: None)
+    payload = client.get("/api/trades/today").json()
+    assert payload["day"] == day
+    assert [row["trade_id"] for row in payload["rows"]] == ["paper-today"]
+    trade = payload["rows"][0]
+    assert trade["stop_price"] == 194.1
+    assert trade["exit_reason"] == "session_flat_1555"
+    assert trade["pnl_on_notional_pct"] == -1016.52 / (193.53 * 516) * 100.0
+    page = client.get("/").text
+    assert 'get("/api/trades/today")' in page
+    assert "No paper trade today." in page
+    assert "Backtest results are only in the optimizer table." in page
+    for label in ('"Symbol"', '"Side"', '"Qty"', '"Entry"', '"Exit"', '"Stop"', '"PnL $"', '"PnL %"', '"Time (New York)"', '"Why it closed"'):
+        assert label in page
+    assert "Closed at 15:55 New York" in page
+    assert '["Mode", "paper, live, or backtest."]' not in page
+
+
 def test_pnl_percent_is_blank_without_qty_and_controls_have_titles(tmp_path: Path):
     assert pnl_percent(10, 50, 4) == 5.0
     assert pnl_percent(10, 50, None) is None

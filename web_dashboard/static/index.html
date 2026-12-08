@@ -41,9 +41,13 @@
   <main class="p-4">
     <section id="monitor" class="grid md:grid-cols-2 gap-3">
       <article class="bg-slate-900 rounded p-3" title="Names chosen for today and their DNA similarity, from 0 to 100. This card does not show profit."><h2 class="font-semibold mb-2" title="Names chosen for today and their DNA similarity, from 0 to 100. This card does not show profit.">Watchlist</h2><div id="card-watchlist" class="text-sm text-slate-300" title="Each name is followed by its DNA similarity score, 0 to 100. Not a profit figure.">Loading</div></article>
-      <article class="bg-slate-900 rounded p-3" title="Trades and their profit. Percent is profit divided by entry price times share count, and stays blank when quantity is missing."><h2 class="font-semibold mb-2" title="Trades and their profit in US dollars and percent of entry notional.">Trades</h2><div id="card-trades" class="text-sm text-slate-300 overflow-x-auto" title="Symbol, mode, side, quantity, dollar profit, and percent of entry notional.">Loading</div></article>
       <article class="bg-slate-900 rounded p-3" title="Sum of today's closed paper and live profit in US dollars. Percent uses entry notional and stays blank if any of those trades is missing a quantity."><h2 class="font-semibold mb-2" title="Today's closed paper and live profit in US dollars, then percent of entry notional.">Daily PnL</h2><div id="card-pnl" class="text-sm text-slate-300" title="Dollar profit, then percent of entry price times quantity. Percent is blank when quantity is missing.">Loading</div></article>
-      <article class="bg-slate-900 rounded p-3" title="Session state and the caps that stop new trades. Percents here are limits, not today's profit."><h2 class="font-semibold mb-2" title="Environment, schedule, halt flag, and the risk caps.">Risk</h2><div id="card-risk" class="text-sm text-slate-300" title="paper or live, whether the New York session is open, halt state, daily loss cap in percent of equity, trade count cap, and how many positions may be open at once.">Loading</div></article>
+      <article class="bg-slate-900 rounded p-3 md:col-span-2" title="Today's paper and live trades placed by the engine. Backtests are not listed here.">
+        <h2 class="font-semibold mb-2" title="Today's paper and live trades, one row per trade.">Trades</h2>
+        <p class="text-sm text-slate-400 mb-2" title="What this table lists and where backtests are.">Trades the engine placed today (New York date), one row per trade. Backtest results are only in the optimizer table.</p>
+        <div id="card-trades" class="text-sm text-slate-300 overflow-x-auto" title="Symbol, side, quantity, entry, exit and stop prices, profit in dollars and percent, time, and why the trade closed.">Loading</div>
+      </article>
+      <article class="bg-slate-900 rounded p-3 md:col-span-2" title="Session state and the caps that stop new trades. Percents here are limits, not today's profit."><h2 class="font-semibold mb-2" title="Environment, schedule, halt flag, and the risk caps.">Risk</h2><div id="card-risk" class="text-sm text-slate-300" title="paper or live, whether the New York session is open, halt state, daily loss cap in percent of equity, trade count cap, and how many positions may be open at once.">Loading</div></article>
       <article class="bg-slate-900 rounded p-3 md:col-span-2" title="The optimizer walks the similarity list, one stock at a time, including DNA references. It keeps a name when the best day is at least 0.5% of entry notional, otherwise it drops that name and tries the next, until the daily stock limit is filled or the list ends.">
         <h2 class="font-semibold mb-2" title="One row per simulated day. Kept or dropped applies to the stock, from its best day across those days.">Optimizer results</h2>
         <p class="text-sm text-slate-400 mb-2" title="How the traded names are chosen.">DNA score, then hard gates, then the walk. The walk takes one stock at a time. A DNA reference is included only because it was scored with the same calculation as every other name. Keep a name only when its best day is at least 0.5% of entry notional, otherwise the next name, until the daily stock limit. Each row is one day that was checked, with the parameters and why.</p>
@@ -161,47 +165,78 @@
       const pct = percentText(percent);
       return pct ? money(dollars) + " (" + pct + ")" : money(dollars);
     }
+    const CLOSE_REASONS = {
+      stop: "Stop hit",
+      session_flat_1555: "Closed at 15:55 New York",
+      emergency_stop: "Emergency stop",
+      profit_target: "Daily profit target reached",
+      max_daily_loss: "Daily loss limit reached"
+    };
+    function closeReason(row) {
+      if (!row.exit_time) return "Still open";
+      return CLOSE_REASONS[row.exit_reason] || row.exit_reason || "Closed";
+    }
+    function nyClock(value) {
+      if (!value) return "";
+      const stamp = new Date(value);
+      if (Number.isNaN(stamp.getTime())) return "";
+      return stamp.toLocaleTimeString("en-GB", { timeZone: "America/New_York", hour: "2-digit", minute: "2-digit" });
+    }
+    function priceText(value) {
+      return value == null || value === "" ? "" : money(value);
+    }
     function renderTrades(rows) {
       const box = document.getElementById("card-trades");
       box.innerHTML = "";
       if (!rows.length) {
-        box.textContent = "No trades";
+        box.textContent = "No paper trade today.";
         return;
       }
       const columns = [
-        ["Symbol", "Ticker for this trade."],
-        ["Mode", "paper, live, or backtest."],
-        ["Side", "long buys first. short sells first."],
-        ["Qty", "Share count. Blank when the fill did not record a size."],
+        ["Symbol", "Ticker the engine traded."],
+        ["Side", "Long bought first and sells to close. Short sold first and buys back to close."],
+        ["Qty", "Number of shares."],
+        ["Entry", "Average fill price when the trade opened, in US dollars."],
+        ["Exit", "Average fill price when the trade closed, in US dollars. Blank while still open."],
+        ["Stop", "Last protective stop price, in US dollars. The trailing stop moves it as price goes the trade's way."],
         ["PnL $", "Profit or loss in US dollars."],
-        ["PnL %", "Profit divided by entry price times share count. Blank when quantity is missing."]
+        ["PnL %", "Profit divided by entry price times share count. Blank when quantity is missing."],
+        ["Time (New York)", "When the trade opened, then when it closed, in New York time."],
+        ["Why it closed", "Stop hit, the 15:55 New York close-out, emergency stop, or a daily limit. Still open when there is no exit yet."]
       ];
       const table = document.createElement("table");
       table.className = "w-full text-left";
-      table.title = "Profit in US dollars, and the same profit as a percent of entry notional.";
+      table.title = "Today's paper and live trades. Backtests are only in the optimizer table.";
       const head = document.createElement("tr");
       columns.forEach(([name, hint]) => {
         const cell = document.createElement("th");
-        cell.className = "pr-2 font-medium";
+        cell.className = "pr-3 font-medium whitespace-nowrap";
         cell.textContent = name;
         cell.title = hint;
         head.appendChild(cell);
       });
       table.appendChild(head);
-      rows.slice(0, 8).forEach((row) => {
+      rows.forEach((row) => {
         const line = document.createElement("tr");
         const qtyMissing = row.qty == null;
+        const opened = nyClock(row.entry_time);
+        const closed = nyClock(row.exit_time);
+        const side = row.side === "short" ? "Short" : row.side === "long" ? "Long" : row.side;
         const values = [
-          [row.symbol, "Ticker."],
-          [row.mode, "paper, live, or backtest."],
-          [row.side, "long or short."],
-          [qtyMissing ? "" : row.qty, qtyMissing ? "Quantity was not recorded." : "Share count."],
+          [row.symbol, row.mode === "live" ? "Live account trade." : "Paper account trade."],
+          [side, row.side === "short" ? "Sold first, buys back to close." : "Bought first, sells to close."],
+          [qtyMissing ? "" : row.qty, qtyMissing ? "Quantity was not recorded." : "Number of shares."],
+          [priceText(row.entry_price), "Entry fill price in US dollars."],
+          [priceText(row.exit_price), row.exit_price == null ? "No exit yet." : "Exit fill price in US dollars."],
+          [priceText(row.stop_price), row.stop_price == null ? "No stop was recorded for this trade." : "Last protective stop price in US dollars."],
           [row.pnl_usd == null ? "" : money(row.pnl_usd), "Profit or loss in US dollars."],
-          [percentText(row.pnl_on_notional_pct), qtyMissing || row.pnl_on_notional_pct == null ? "Quantity is missing, so the percent is blank." : "Profit divided by entry price times quantity, in percent."]
+          [percentText(row.pnl_on_notional_pct), qtyMissing || row.pnl_on_notional_pct == null ? "Quantity is missing, so the percent is blank." : "Profit divided by entry price times quantity, in percent."],
+          [closed ? opened + " → " + closed : opened, "Opened, then closed, in New York time."],
+          [closeReason(row), "Why the trade closed."]
         ];
         values.forEach(([text, hint]) => {
           const cell = document.createElement("td");
-          cell.className = "pr-2";
+          cell.className = "pr-3 whitespace-nowrap";
           cell.textContent = text == null ? "" : text;
           cell.title = hint;
           line.appendChild(cell);
@@ -242,7 +277,7 @@
       ].join(" · ");
       const list = await get("/api/watchlist");
       document.getElementById("card-watchlist").textContent = list.rows.length ? list.rows.map((row) => row.symbol + " " + Number(row.similarity_score || 0).toFixed(1)).join(", ") : "No watchlist";
-      const trades = await get("/api/trades");
+      const trades = await get("/api/trades/today");
       renderTrades(trades.rows);
       loadOptimizerResults();
     }
