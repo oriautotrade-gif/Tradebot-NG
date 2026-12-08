@@ -351,6 +351,211 @@ def test_low_rvol_does_not_request_an_entry(tmp_path: Path):
     close_handlers()
 
 
+def _session_bars(count: int) -> list[SimpleNamespace]:
+    bars = []
+    for index in range(count):
+        stamp = datetime(DAY.year, DAY.month, DAY.day, 9, 30, tzinfo=ET) + timedelta(minutes=index)
+        base = 100.0 + (index % 7) * 0.3 - (index % 3) * 0.2
+        bars.append(
+            SimpleNamespace(
+                timestamp=stamp.astimezone(ZoneInfo("UTC")),
+                open=base,
+                high=base + 0.25 + (index % 4) * 0.05,
+                low=base - 0.2 - (index % 5) * 0.03,
+                volume=1000.0 + (index * 137) % 900,
+            )
+        )
+    return bars
+
+
+@pytest.mark.parametrize("timeframe", ["3m", "4m", "5m", "10m", "rolling_5m"])
+def test_live_levels_match_the_simulator_for_every_minute(timeframe: str):
+    from live_trader.symbol_trader import latest_bar_levels
+    from optimizer.simulator import _levels
+
+    bars = _session_bars(45)
+    frame = pd.DataFrame(
+        {
+            "timestamp": [bar.timestamp.astimezone(ET) for bar in bars],
+            "open": [bar.open for bar in bars],
+            "high": [bar.high for bar in bars],
+            "low": [bar.low for bar in bars],
+            "volume": [bar.volume for bar in bars],
+        }
+    )
+    expected = _levels(frame, timeframe)
+    for count in range(1, len(bars)):
+        seen = [(bar.timestamp, bar.open, bar.high, bar.low, bar.volume) for bar in bars[:count]]
+        prev_high, prev_low, rvol = latest_bar_levels(seen, timeframe, ET)
+        row = expected.loc[frame["timestamp"].iloc[count]]
+        assert (prev_high is None) == pd.isna(row["prev_high"]), (timeframe, count)
+        if prev_high is not None:
+            assert prev_high == pytest.approx(row["prev_high"])
+            assert prev_low == pytest.approx(row["prev_low"])
+        assert rvol == pytest.approx(row["rvol"]), (timeframe, count)
+
+
+def _engine_for(trader: SymbolTrader, risk: RiskManager, log_dir: Path) -> LiveEngine:
+    engine = LiveEngine(
+        SETTINGS,
+        risk,
+        [trader],
+        Stream(),
+        Stream(),
+        data_factory=Stream,
+        trade_factory=Stream,
+        log_dir=log_dir,
+        symbols=[trader.symbol],
+    )
+    engine.market_open = True
+    return engine
+
+
+def test_mid_session_start_waits_for_the_opening_bar(tmp_path: Path):
+    trader, broker, risk = _trader(tmp_path)
+    engine = _engine_for(trader, risk, tmp_path)
+    late = [bar for bar in _session_bars(40) if bar.timestamp.astimezone(ET).minute >= 50]
+    for bar in late:
+        asyncio.run(engine.on_bar(SimpleNamespace(symbol="NVDA", **vars(bar))))
+    assert trader.opening_bar_seen is False
+    breakout = trader.prev_high + 0.05
+    asyncio.run(engine.on_quote(SimpleNamespace(symbol="NVDA", bid_price=breakout, ask_price=breakout + 0.01, timestamp=late[-1].timestamp)))
+    assert broker.submitted == []
+    assert '"reason":"no_opening_bar"' in (tmp_path / "live_trader.log").read_text(encoding="utf-8")
+    engine.backfill({"NVDA": _session_bars(40)})
+    assert trader.opening_bar_seen is True
+    assert trader.day_open == _session_bars(1)[0].open
+    close_handlers()
+
+
+def test_fills_set_the_stop_and_record_the_paper_trade(tmp_path: Path):
+    trader, broker, risk = _trader(tmp_path, initial_stop_offset_pct=0.30)
+    engine = _engine_for(trader, risk, tmp_path)
+    trader.on_quote(100.0, 100.02, DAY)
+    assert trader.request_entry("long", 100.0, 100.02, 100.0, 100_000, DAY)
+    entry_id = trader.entry_order_id
+
+    def update(event, order_id, price):
+        order = SimpleNamespace(id=order_id, symbol="NVDA", filled_avg_price=price)
+        return SimpleNamespace(event=event, order=order, timestamp=DAY.astimezone(ZoneInfo("UTC")), price=price)
+
+    asyncio.run(engine.on_trade_update(update("new", entry_id, None)))
+    assert trader.state.value == "ENTERING"
+    asyncio.run(engine.on_trade_update(update("fill", entry_id, 100.03)))
+    assert trader.state.value == "IN_POSITION"
+    assert isinstance(broker.submitted[-1], StopOrderRequest)
+    asyncio.run(engine.on_trade_update(update("fill", trader.stop_order_id, 99.7)))
+    assert trader.state.value == "COOLDOWN"
+    assert risk.open_positions == 0
+    conn = connect(tmp_path / "phase4.db")
+    try:
+        row = conn.execute("SELECT mode, date, entry_price, exit_price, exit_reason FROM trades").fetchone()
+    finally:
+        conn.close()
+    assert dict(row) == {
+        "mode": "paper",
+        "date": "2026-12-04",
+        "entry_price": 100.03,
+        "exit_price": 99.7,
+        "exit_reason": "stop",
+    }
+
+    flat, flat_broker, flat_risk = _trader(tmp_path / "flat")
+    flat_engine = _engine_for(flat, flat_risk, tmp_path / "flat")
+    flat.request_entry("short", 100.0, 100.02, 100.0, 100_000, DAY)
+    flat_engine_update = SimpleNamespace(
+        event=SimpleNamespace(value="fill"),
+        order=SimpleNamespace(id=flat.entry_order_id, symbol="NVDA", filled_avg_price=100.0),
+        timestamp=DAY,
+    )
+    asyncio.run(flat_engine.on_trade_update(flat_engine_update))
+    flat_engine.flatten_open(DAY, "session_flat_1555")
+    exit_update = SimpleNamespace(
+        event="fill",
+        order=SimpleNamespace(id=flat.exit_order_id, symbol="NVDA", filled_avg_price=99.0),
+        timestamp=DAY,
+    )
+    asyncio.run(flat_engine.on_trade_update(exit_update))
+    conn = connect(tmp_path / "flat" / "phase4.db")
+    try:
+        closed = conn.execute("SELECT exit_reason, pnl_pct FROM trades").fetchone()
+    finally:
+        conn.close()
+    assert closed["exit_reason"] == "session_flat_1555"
+    assert closed["pnl_pct"] == pytest.approx(1.0)
+    close_handlers()
+
+
+def test_broker_rejection_backs_off_and_size_fits_the_account(tmp_path: Path):
+    class Refusing(Broker):
+        def submit_order(self, request):
+            self.submitted.append(request)
+            raise RuntimeError("insufficient buying power")
+
+    risk = RiskManager(SETTINGS, 45_041.96)
+    trader = SymbolTrader(
+        "NVDA",
+        SETTINGS,
+        risk,
+        Refusing(),
+        TradeParams(),
+        db_path=tmp_path / "phase4.db",
+        log_dir=tmp_path,
+        allocated_capital=100_000,
+    )
+    assert trader.allocated_capital == pytest.approx(45_041.96 * 0.98)
+    _prime_minutes(trader)
+    engine = _engine_for(trader, risk, tmp_path)
+    for second in range(5):
+        stamp = DAY + timedelta(seconds=second)
+        asyncio.run(engine.on_quote(SimpleNamespace(symbol="NVDA", bid_price=100.2, ask_price=100.22, timestamp=stamp)))
+    assert len(trader.client.submitted) == 1
+    assert trader.client.submitted[0].qty * 100.22 <= 45_041.96
+    assert trader.state.value == "IDLE"
+    assert risk.open_positions == 0
+    text = (tmp_path / "live_trader.log").read_text(encoding="utf-8")
+    assert text.count('"reason":"broker_rejected"') == 1
+    close_handlers()
+
+
+def test_repeated_rejections_log_once_per_minute(tmp_path: Path):
+    risk = RiskManager(SETTINGS, 100_000)
+    risk.open_positions = SETTINGS.max_concurrent_positions
+    trader, broker, _risk = _trader(tmp_path, risk=risk)
+    _prime_minutes(trader)
+    engine = _engine_for(trader, risk, tmp_path)
+    for second in range(30):
+        stamp = DAY + timedelta(seconds=second)
+        asyncio.run(engine.on_quote(SimpleNamespace(symbol="NVDA", bid_price=100.2, ask_price=100.22, timestamp=stamp)))
+    asyncio.run(
+        engine.on_quote(SimpleNamespace(symbol="NVDA", bid_price=100.2, ask_price=100.22, timestamp=DAY + timedelta(minutes=1)))
+    )
+    text = (tmp_path / "live_trader.log").read_text(encoding="utf-8")
+    assert text.count('"reason":"max_concurrent_positions"') == 2
+    assert broker.submitted == []
+    close_handlers()
+
+
+def test_session_bars_are_skipped_before_the_open():
+    from live_trader.engine import session_bars
+
+    class Data:
+        def __init__(self) -> None:
+            self.requests = []
+
+        def get_stock_bars(self, request):
+            self.requests.append(request)
+            return SimpleNamespace(data={"NVDA": _session_bars(3)})
+
+    data = Data()
+    early = datetime(DAY.year, DAY.month, DAY.day, 9, 0, tzinfo=ET)
+    assert session_bars({}, SETTINGS, ["NVDA"], early, client=data) == {}
+    assert data.requests == []
+    loaded = session_bars({}, SETTINGS, ["NVDA"], DAY, client=data)
+    assert len(loaded["NVDA"]) == 3
+    assert data.requests[0].feed == DataFeed.SIP
+
+
 def test_watchdog_stall_reconnects_during_market_hours(tmp_path: Path):
     created = []
 

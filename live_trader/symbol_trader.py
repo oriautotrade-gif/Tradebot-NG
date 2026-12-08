@@ -43,58 +43,72 @@ class TradeParams:
     stop_update_delay_sec: int = 2
 
 
+SESSION_OPEN_MINUTE = 9 * 60 + 30
+# Alpaca checks a market order against the price at submit time, so a full-equity
+# order needs room for the quote to move before it is accepted.
+BUYING_POWER_BUFFER = 0.98
+BROKER_RETRY_SEC = 60
+
+
+def regular_minutes(
+    bars: list[tuple[datetime, float, float, float, float]],
+    tz: ZoneInfo,
+) -> list[tuple[datetime, float, float, float, float]]:
+    """Regular-session minute bars, oldest first, one per minute (the last one received wins)."""
+    by_minute: dict[datetime, tuple[datetime, float, float, float, float]] = {}
+    for stamp, open_price, high, low, volume in bars:
+        local = stamp.astimezone(tz) if stamp.tzinfo is not None else stamp.replace(tzinfo=tz)
+        local = local.replace(second=0, microsecond=0)
+        if local.hour * 60 + local.minute < SESSION_OPEN_MINUTE:
+            continue
+        by_minute[local] = (local, float(open_price), float(high), float(low), float(volume))
+    return [by_minute[key] for key in sorted(by_minute)]
+
+
 def latest_bar_levels(
-    bars: list[tuple[datetime, float, float, float]],
+    bars: list[tuple[datetime, float, float, float, float]],
     timeframe: str,
     tz: ZoneInfo,
 ) -> tuple[float | None, float | None, float | None]:
-    """Previous-bin high, previous-bin low, and shifted rvol of the newest minute bar.
+    """Previous-bin high, previous-bin low, and rvol for quotes in the minute after the newest bar.
 
-    Same numbers the simulator uses: rvol is the prior bar's volume over the median
-    of the bars before that, and the high/low come from the previous timeframe bin.
+    These are the values the simulator's `_levels` gives that minute: rvol is the
+    newest bar's volume over the median of the bars before it, rolling_5m uses the
+    five newest bars, and the other timeframes use the newest bin before the
+    quote's bin.
     """
-    regular: list[tuple[datetime, float, float, float]] = []
-    for stamp, high, low, volume in bars:
-        local = stamp.astimezone(tz) if stamp.tzinfo is not None else stamp.replace(tzinfo=tz)
-        if local.hour * 60 + local.minute < 9 * 60 + 30:
-            continue
-        regular.append((local, float(high), float(low), float(volume)))
+    regular = regular_minutes(bars, tz)
     if not regular:
         return None, None, None
-    raw_rvol: list[float] = []
     history: list[float] = []
-    for _local, _high, _low, volume in regular:
+    rvol = 1.0
+    for _local, _open, _high, _low, volume in regular:
         if len(history) < 3 or statistics.median(history) <= 0:
-            raw_rvol.append(1.0)
+            rvol = 1.0
         else:
-            raw_rvol.append(volume / statistics.median(history))
+            rvol = volume / statistics.median(history)
         history.append(volume)
-    shifted = [1.0, *raw_rvol[:-1]]
-    width = {"3m": 3, "4m": 4, "5m": 5, "10m": 10}.get(timeframe, 5)
     if timeframe == "rolling_5m":
-        if len(regular) < 6:
-            prev_high = prev_low = None
+        if len(regular) < 5:
+            return None, None, rvol
+        recent = regular[-5:]
+        return max(row[2] for row in recent), min(row[3] for row in recent), rvol
+    width = {"3m": 3, "4m": 4, "5m": 5, "10m": 10}.get(timeframe, 5)
+    bins: dict[int, tuple[float, float]] = {}
+    for local, _open, high, low, _volume in regular:
+        bin_id = (local.hour * 60 + local.minute - SESSION_OPEN_MINUTE) // width
+        if bin_id in bins:
+            prior_high, prior_low = bins[bin_id]
+            bins[bin_id] = (max(prior_high, high), min(prior_low, low))
         else:
-            prev_high = max(row[1] for row in regular[-6:-1])
-            prev_low = min(row[2] for row in regular[-6:-1])
-    else:
-        bins: dict[int, tuple[float, float]] = {}
-        order: list[int] = []
-        for local, high, low, _volume in regular:
-            minute = local.hour * 60 + local.minute
-            bin_id = (minute - (9 * 60 + 30)) // width
-            if bin_id not in bins:
-                order.append(bin_id)
-                bins[bin_id] = (high, low)
-            else:
-                prior_high, prior_low = bins[bin_id]
-                bins[bin_id] = (max(prior_high, high), min(prior_low, low))
-        earlier = [bin_id for bin_id in order if bin_id < order[-1]]
-        if not earlier:
-            prev_high = prev_low = None
-        else:
-            prev_high, prev_low = bins[earlier[-1]]
-    return prev_high, prev_low, shifted[-1]
+            bins[bin_id] = (high, low)
+    newest = regular[-1][0]
+    quote_bin = (newest.hour * 60 + newest.minute + 1 - SESSION_OPEN_MINUTE) // width
+    earlier = [bin_id for bin_id in bins if bin_id < quote_bin]
+    if not earlier:
+        return None, None, rvol
+    prev_high, prev_low = bins[max(earlier)]
+    return prev_high, prev_low, rvol
 
 
 def params_from_json(payload: str | None) -> TradeParams:
@@ -190,10 +204,16 @@ class SymbolTrader:
         self.prev_high: float | None = None
         self.prev_low: float | None = None
         self.rvol: float | None = None
-        self.allocated_capital = float(
-            allocated_capital if allocated_capital is not None else getattr(risk, "start_equity", 0.0) or 0.0
-        )
-        self._minutes: list[tuple[datetime, float, float, float]] = []
+        equity = float(getattr(risk, "start_equity", 0.0) or 0.0)
+        planned = float(allocated_capital) if allocated_capital is not None else equity
+        self.allocated_capital = min(planned, equity * BUYING_POWER_BUFFER) if equity > 0 else planned
+        self.opening_bar_seen = False
+        self.entry_order_id: str | None = None
+        self.exit_order_id: str | None = None
+        self._exit_reason = "exit"
+        self._retry_after: datetime | None = None
+        self._last_rejection: tuple[str, datetime] | None = None
+        self._minutes: list[tuple[datetime, float, float, float, float]] = []
 
     def request_entry(
         self,
@@ -213,14 +233,14 @@ class SymbolTrader:
         if side not in ("long", "short"):
             raise ValueError("side must be long or short")
         if spread_pct(bid, ask) > self.max_spread_pct:
-            self._signal("entry rejected", {"reason": "spread"})
+            self._reject("spread", now)
             return False
         if move_exceeds(bid, ask, day_open, self.params.overextension_pct, swing):
-            self._signal("entry rejected", {"reason": "overextension"})
+            self._reject("overextension", now)
             return False
         plan = self.risk.plan_entry(ask if side == "long" else bid, available_capital)
         if not plan.allowed:
-            self._signal("entry rejected", {"reason": plan.reason})
+            self._reject(plan.reason, now)
             return False
         order_side = OrderSide.BUY if side == "long" else OrderSide.SELL
         request = MarketOrderRequest(
@@ -229,13 +249,39 @@ class SymbolTrader:
             side=order_side,
             time_in_force=TimeInForce.DAY,
         )
-        submit_order(self.client, request, self.symbol, "market entry", self.log_dir)
+        try:
+            order = submit_order(self.client, request, self.symbol, "market entry", self.log_dir)
+        except Exception:
+            self._retry_after = now + timedelta(seconds=BROKER_RETRY_SEC)
+            self._reject("broker_rejected", now)
+            return False
         self.risk.note_open()
         self.state = TraderState.ENTERING
         self.side = side
         self.qty = plan.qty
+        self.entry_order_id = str(getattr(order, "id", "")) or None
         self._signal("entry signal", {"side": side, "qty": plan.qty})
         return True
+
+    def on_order_update(self, event: str, order_id: str, price: float | None, now: datetime) -> None:
+        """Route a broker order event to the entry, stop, or exit it belongs to."""
+        if event == "fill" and price is not None:
+            if order_id == self.entry_order_id and self.state == TraderState.ENTERING:
+                self.on_entry_fill(price, self.bid, self.ask, now)
+            elif order_id == self.stop_order_id and self.state == TraderState.IN_POSITION:
+                self.on_exit_fill(price, self.bid, self.ask, now, "stop")
+            elif order_id == self.exit_order_id and self.state == TraderState.EXITING:
+                self.on_exit_fill(price, self.bid, self.ask, now, self._exit_reason)
+            return
+        if event in ("rejected", "canceled", "expired") and order_id == self.entry_order_id:
+            if self.state == TraderState.ENTERING:
+                self.state = TraderState.IDLE
+                self.side = None
+                self.qty = 0.0
+                self.entry_order_id = None
+                self.risk.note_close()
+                self._retry_after = now + timedelta(seconds=BROKER_RETRY_SEC)
+                self._reject(f"broker_{event}", now)
 
     def on_entry_fill(self, price: float, bid: float, ask: float, now: datetime) -> None:
         if self.state != TraderState.ENTERING or self.side is None:
@@ -271,11 +317,21 @@ class SymbolTrader:
         emit_log("orders", "INFO", "entry fill", symbol=self.symbol, log_dir=self.log_dir)
 
     def note_bar(self, when: datetime, high: float, low: float, volume: float, open_price: float) -> None:
-        """Store one completed minute bar and refresh the levels quotes are judged against."""
-        if self.day_open <= 0 and open_price > 0:
-            self.day_open = float(open_price)
-        self._minutes.append((when, float(high), float(low), float(volume)))
+        """Store one completed minute bar and refresh the levels quotes are judged against.
+
+        The day open is the open of the earliest regular-session bar, so bars loaded
+        after a restart replace the open a later streamed bar would have implied.
+        """
         tz = ZoneInfo(self.settings.trading_hours.timezone)
+        self._minutes.append((when, float(open_price), float(high), float(low), float(volume)))
+        regular = regular_minutes(self._minutes, tz)
+        if regular:
+            first = regular[0]
+            if first[1] > 0:
+                self.day_open = first[1]
+            self.opening_bar_seen = first[0].hour * 60 + first[0].minute == SESSION_OPEN_MINUTE
+        elif self.day_open <= 0 and open_price > 0:
+            self.day_open = float(open_price)
         self.prev_high, self.prev_low, self.rvol = latest_bar_levels(self._minutes, self.params.timeframe, tz)
 
     def consider_entry(self, bid: float, ask: float, now: datetime) -> bool:
@@ -285,6 +341,11 @@ class SymbolTrader:
         if self.state != TraderState.IDLE:
             return False
         if not self._entry_window(now):
+            return False
+        if self._retry_after is not None and now < self._retry_after:
+            return False
+        if not self.opening_bar_seen:
+            self._reject("no_opening_bar", now)
             return False
         if self.prev_high is None or self.prev_low is None or self.rvol is None or self.day_open <= 0:
             return False
@@ -406,7 +467,8 @@ class SymbolTrader:
             side=exit_side,
             time_in_force=TimeInForce.DAY,
         )
-        submit_order(self.client, request, self.symbol, "market exit", self.log_dir)
+        order = submit_order(self.client, request, self.symbol, "market exit", self.log_dir)
+        self.exit_order_id = str(getattr(order, "id", "")) or None
         self.bid = bid
         self.ask = ask
         self._exit_reason = reason
@@ -433,6 +495,14 @@ class SymbolTrader:
 
     def _signal(self, message: str, context: dict) -> None:
         emit_log("live_trader", "INFO", message, symbol=self.symbol, context=context, log_dir=self.log_dir)
+
+    def _reject(self, reason: str, now: datetime) -> None:
+        """Quotes arrive many times a second, so one line per reason per minute is logged."""
+        minute = now.replace(second=0, microsecond=0)
+        if self._last_rejection == (reason, minute):
+            return
+        self._last_rejection = (reason, minute)
+        self._signal("entry rejected", {"reason": reason})
 
     def _connect(self):
         return connect(self.db_path) if self.db_path is not None else connect()

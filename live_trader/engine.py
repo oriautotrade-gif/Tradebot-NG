@@ -241,9 +241,50 @@ class LiveEngine:
             emit_log("live_trader", "INFO", "bar", symbol=symbol, log_dir=self.log_dir)
 
     async def on_trade_update(self, update) -> None:
+        """Hand fills and broker rejections to the trader that owns the order."""
         now = getattr(update, "timestamp", None)
         if now is not None:
             self.watchdog.note_tick(now)
+        order = getattr(update, "order", None)
+        if order is None:
+            return
+        symbol = str(getattr(order, "symbol", "")).upper()
+        trader = self.by_symbol.get(symbol)
+        if trader is None:
+            return
+        event = getattr(update, "event", "")
+        event = str(getattr(event, "value", event))
+        price = getattr(order, "filled_avg_price", None) or getattr(update, "price", None)
+        tz = ZoneInfo(self.settings.trading_hours.timezone)
+        local = now.astimezone(tz) if now is not None else self._received_at()
+        try:
+            trader.on_order_update(event, str(getattr(order, "id", "")), float(price) if price is not None else None, local)
+        except Exception as exc:
+            emit_log(
+                "live_trader",
+                "ERROR",
+                "trade update failed",
+                symbol=symbol,
+                context={"error": type(exc).__name__, "event": event},
+                log_dir=self.log_dir,
+            )
+
+    def backfill(self, bars_by_symbol: dict[str, list]) -> None:
+        """Load today's earlier minute bars so a mid-session start sees the real open and volume."""
+        for symbol, bars in bars_by_symbol.items():
+            trader = self.by_symbol.get(str(symbol).upper())
+            if trader is None:
+                continue
+            for bar in bars:
+                trader.note_bar(bar.timestamp, float(bar.high), float(bar.low), float(bar.volume), float(bar.open))
+            emit_log(
+                "live_trader",
+                "INFO",
+                "backfill",
+                symbol=trader.symbol,
+                context={"bars": len(bars), "opening_bar": trader.opening_bar_seen},
+                log_dir=self.log_dir,
+            )
 
     def note_tick(self, now: datetime) -> None:
         self.watchdog.note_tick(now)
@@ -350,6 +391,39 @@ def _equity(client) -> float:
     return value
 
 
+def session_bars(environ: dict, settings: Settings, symbols: list[str], now: datetime, client=None) -> dict[str, list]:
+    """Today's regular-session minute bars so far. Empty when the engine starts before the open."""
+    local = _local(now, settings)
+    opened = local.replace(hour=9, minute=30, second=0, microsecond=0)
+    if not symbols or local <= opened:
+        return {}
+    try:
+        if client is None:
+            from alpaca.data.historical.stock import StockHistoricalDataClient
+
+            client = StockHistoricalDataClient(
+                str(environ.get(PAPER_KEY) or "").strip(),
+                str(environ.get(PAPER_SECRET) or "").strip(),
+            )
+        from alpaca.data.requests import StockBarsRequest
+        from alpaca.data.timeframe import TimeFrame
+
+        bar_set = client.get_stock_bars(
+            StockBarsRequest(
+                symbol_or_symbols=list(symbols),
+                timeframe=TimeFrame.Minute,
+                start=opened,
+                end=local,
+                feed=DataFeed.SIP,
+            )
+        )
+        data = getattr(bar_set, "data", bar_set) or {}
+        return {str(symbol).upper(): list(bars) for symbol, bars in data.items()}
+    except Exception as exc:
+        emit_log("live_trader", "ERROR", "backfill failed", context={"error": type(exc).__name__})
+        return {}
+
+
 def serve() -> None:
     """Paper loop. Idle unless Alpaca's clock and the New York session both say open."""
     from dotenv import dotenv_values
@@ -392,6 +466,7 @@ def serve() -> None:
         now = datetime.now(ZoneInfo(settings.trading_hours.timezone))
         engine.poll(now)
         if not launched and engine._session_open(now) and not halt_requested():
+            engine.backfill(session_bars(environ, settings, engine.symbols, now))
             engine.subscribe()
             engine._launch(engine.data_stream)
             engine._launch(engine.trade_stream)
