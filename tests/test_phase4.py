@@ -573,6 +573,9 @@ def test_broker_rejection_backs_off_and_size_fits_the_account(tmp_path: Path):
     assert risk.open_positions == 0
     text = (tmp_path / "live_trader.log").read_text(encoding="utf-8")
     assert text.count('"reason":"broker_rejected"') == 1
+    orders = (tmp_path / "orders.log").read_text(encoding="utf-8")
+    assert '"detail":"insufficient buying power"' in orders
+    assert '"side":"buy"' in orders
     close_handlers()
 
 

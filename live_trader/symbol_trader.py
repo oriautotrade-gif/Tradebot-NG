@@ -149,7 +149,12 @@ def submit_order(client, request, symbol: str, message: str, log_dir: Path | Non
             "broker rejected order",
             symbol=symbol,
             event_type="broker_api_rejection",
-            context={"error": type(exc).__name__},
+            context={
+                "error": type(exc).__name__,
+                "detail": str(exc)[:300],
+                "side": str(getattr(request.side, "value", request.side)),
+                "qty": request.qty,
+            },
             log_dir=log_dir,
         )
         raise
