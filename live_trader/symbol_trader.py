@@ -263,8 +263,17 @@ class SymbolTrader:
         self._signal("entry signal", {"side": side, "qty": plan.qty})
         return True
 
-    def on_order_update(self, event: str, order_id: str, price: float | None, now: datetime) -> None:
+    def on_order_update(
+        self,
+        event: str,
+        order_id: str,
+        price: float | None,
+        now: datetime,
+        replaces: str | None = None,
+    ) -> None:
         """Route a broker order event to the entry, stop, or exit it belongs to."""
+        if replaces and self.stop_order_id and replaces == self.stop_order_id:
+            self.stop_order_id = order_id
         if event == "fill" and price is not None:
             if order_id == self.entry_order_id and self.state == TraderState.ENTERING:
                 self.on_entry_fill(price, self.bid, self.ask, now)
@@ -425,7 +434,11 @@ class SymbolTrader:
         new_stop = self.pending_stop
         replacement = ReplaceOrderRequest(stop_price=new_stop, time_in_force=TimeInForce.DAY)
         started = time.perf_counter()
-        self.client.replace_order_by_id(self.stop_order_id, replacement)
+        replaced = self.client.replace_order_by_id(self.stop_order_id, replacement)
+        # Alpaca answers a replace with a new order id; the old id is closed as "replaced".
+        new_id = str(getattr(replaced, "id", "") or "")
+        if new_id:
+            self.stop_order_id = new_id
         latency_ms = (time.perf_counter() - started) * 1000.0
         self.stop_price = new_stop
         self.pending_stop = None

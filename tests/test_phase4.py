@@ -486,6 +486,64 @@ def test_fills_set_the_stop_and_record_the_paper_trade(tmp_path: Path):
     close_handlers()
 
 
+def test_a_replaced_stop_fill_still_closes_the_trade(tmp_path: Path):
+    class Replacing(Broker):
+        def replace_order_by_id(self, order_id, order_data):
+            self.replaced.append((order_id, order_data))
+            self._n += 1
+            return SimpleNamespace(id=f"replacement-{self._n}")
+
+    risk = RiskManager(SETTINGS, 100_000)
+    broker = Replacing()
+    trader = SymbolTrader(
+        "IBIT",
+        SETTINGS,
+        risk,
+        broker,
+        TradeParams(initial_stop_offset_pct=0.18, trailing_step_pct=0.3, stop_update_delay_sec=0),
+        db_path=tmp_path / "phase4.db",
+        log_dir=tmp_path,
+    )
+    engine = _engine_for(trader, risk, tmp_path)
+    trader.on_quote(26.68, 26.69, DAY)
+    assert trader.request_entry("short", 26.68, 26.69, 26.7, 43_000, DAY)
+
+    def update(event, order, price=None):
+        return SimpleNamespace(event=event, order=order, timestamp=DAY, price=price)
+
+    entry = SimpleNamespace(id=trader.entry_order_id, symbol="IBIT", filled_avg_price=26.683158)
+    asyncio.run(engine.on_trade_update(update("fill", entry, 26.683158)))
+    first_stop = trader.stop_order_id
+
+    async def trail():
+        trader.on_quote(26.58, 26.59, DAY)
+        await trader._stop_task
+
+    asyncio.run(trail())
+    assert broker.replaced[0][0] == first_stop
+    assert trader.stop_order_id != first_stop
+    old = SimpleNamespace(id=first_stop, symbol="IBIT", filled_avg_price=None)
+    asyncio.run(engine.on_trade_update(update("replaced", old)))
+    stop_fill = SimpleNamespace(id=trader.stop_order_id, symbol="IBIT", filled_avg_price=26.68, replaces=first_stop)
+    asyncio.run(engine.on_trade_update(update("fill", stop_fill, 26.68)))
+    assert trader.state.value == "COOLDOWN"
+    assert risk.open_positions == 0
+    conn = connect(tmp_path / "phase4.db")
+    try:
+        row = conn.execute("SELECT exit_price, exit_reason, pnl_usd FROM trades").fetchone()
+    finally:
+        conn.close()
+    assert row["exit_reason"] == "stop"
+    assert row["exit_price"] == 26.68
+    assert row["pnl_usd"] == pytest.approx((26.683158 - 26.68) * trader.qty)
+
+    late = SymbolTrader("IBIT", SETTINGS, RiskManager(SETTINGS, 100_000), Broker(), TradeParams(), db_path=tmp_path / "late.db", log_dir=tmp_path)
+    late.stop_order_id = "stop-1"
+    late.on_order_update("new", "stop-2", None, DAY, replaces="stop-1")
+    assert late.stop_order_id == "stop-2"
+    close_handlers()
+
+
 def test_broker_rejection_backs_off_and_size_fits_the_account(tmp_path: Path):
     class Refusing(Broker):
         def submit_order(self, request):

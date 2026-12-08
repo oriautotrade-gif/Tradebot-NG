@@ -258,7 +258,14 @@ class LiveEngine:
         tz = ZoneInfo(self.settings.trading_hours.timezone)
         local = now.astimezone(tz) if now is not None else self._received_at()
         try:
-            trader.on_order_update(event, str(getattr(order, "id", "")), float(price) if price is not None else None, local)
+            replaces = getattr(order, "replaces", None)
+            trader.on_order_update(
+                event,
+                str(getattr(order, "id", "")),
+                float(price) if price is not None else None,
+                local,
+                replaces=str(replaces) if replaces else None,
+            )
         except Exception as exc:
             emit_log(
                 "live_trader",
