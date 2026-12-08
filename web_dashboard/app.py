@@ -19,7 +19,7 @@ from pydantic import ValidationError
 
 from config.config_manager import DEFAULT_SETTINGS_PATH, Settings, load_settings, save_settings
 from db.database import DEFAULT_DB_PATH, connect
-from live_trader.engine import HALT_PATH, LIVE_KEY, LIVE_SECRET, session_is_open
+from live_trader.engine import HALT_PATH, LIVE_KEY, LIVE_SECRET, PAPER_KEY, PAPER_SECRET, session_is_open
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = Path(__file__).resolve().parent / "static"
@@ -46,6 +46,7 @@ def create_app(
     broker=None,
     cache_dirs: list[Path] | None = None,
     log_dir: Path | None = None,
+    account=None,
 ) -> FastAPI:
     app = FastAPI(title="Deal Machine")
     app.state.settings_path = Path(settings_path) if settings_path is not None else DEFAULT_SETTINGS_PATH
@@ -54,6 +55,9 @@ def create_app(
     app.state.restarter = restarter or _restart_engine
     app.state.halt_path = Path(halt_path) if halt_path is not None else HALT_PATH
     app.state.broker = broker
+    app.state.account = account
+    app.state.cash = (None, 0.0)
+    app.state.cash_lock = threading.Lock()
     app.state.cache_dirs = cache_dirs if cache_dirs is not None else _default_caches()
     app.state.log_dir = Path(log_dir) if log_dir is not None else LOG_DIR
     app.state.jobs = {}
@@ -97,6 +101,7 @@ def create_app(
             "trading_environment": settings.trading_environment,
             "daily_pnl_usd": pnl,
             "daily_pnl_pct": percent,
+            "cash_usd": _paper_cash(app),
             "watchdog": _watchdog(app.state.log_dir, halted),
             "halted": halted,
             "schedule_open": session_is_open(now, settings, None),
@@ -234,6 +239,37 @@ def _env(app: FastAPI) -> dict:
 
     loaded = dotenv_values(ROOT / ".env")
     return {key: value or "" for key, value in loaded.items()}
+
+
+CASH_TTL_SEC = 15.0
+
+
+def _paper_cash(app: FastAPI) -> float | None:
+    """Paper account cash in US dollars, or None when the keys are missing or Alpaca fails.
+
+    The header polls every 5 seconds, so the value is reused for CASH_TTL_SEC to
+    stay well inside Alpaca's request limit.
+    """
+    with app.state.cash_lock:
+        value, fetched_at = app.state.cash
+        if fetched_at and time.monotonic() - fetched_at < CASH_TTL_SEC:
+            return value
+        try:
+            if app.state.account is None:
+                environ = _env(app)
+                key = str(environ.get(PAPER_KEY) or "").strip()
+                secret = str(environ.get(PAPER_SECRET) or "").strip()
+                if not key or not secret:
+                    app.state.cash = (None, time.monotonic())
+                    return None
+                from alpaca.trading.client import TradingClient
+
+                app.state.account = TradingClient(api_key=key, secret_key=secret, paper=True)
+            value = float(app.state.account.get_account().cash)
+        except Exception:
+            value = None
+        app.state.cash = (value, time.monotonic())
+        return value
 
 
 def _dashboard_password(app: FastAPI) -> str:

@@ -310,6 +310,42 @@ def test_chart_uses_the_snapshot_timeframe_and_stepped_stop(tmp_path: Path):
     assert len(override["candles"]) == 6
 
 
+def test_header_shows_paper_cash_beside_daily_pnl(tmp_path: Path):
+    class Account:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get_account(self):
+            self.calls += 1
+            return SimpleNamespace(cash="44022.98", equity="44022.98")
+
+    account = Account()
+    target = tmp_path / "settings.yaml"
+    shutil.copy(Path("config/settings.yaml"), target)
+    app = create_app(
+        settings_path=target,
+        db_path=tmp_path / "phase6.db",
+        environ={"DASHBOARD_PASSWORD": "test-dashboard"},
+        restarter=lambda: None,
+        halt_path=tmp_path / "halt",
+        cache_dirs=[tmp_path / "cache"],
+        log_dir=tmp_path / "logs",
+        account=account,
+    )
+    client = TestClient(app)
+    assert client.post("/api/login", json={"password": "test-dashboard"}).status_code == 200
+    assert client.get("/api/status").json()["cash_usd"] == 44022.98
+    assert client.get("/api/status").json()["cash_usd"] == 44022.98
+    assert account.calls == 1
+    page = client.get("/").text
+    header = page.split("<header", 1)[1].split("</header>", 1)[0]
+    assert header.index(">Daily PnL<") < header.index(">Cash<") < header.index('id="watchdog"')
+    assert 'id="cash"' in header
+    assert "status.cash_usd" in page
+    keyless = _client(tmp_path / "keyless", {}, lambda: None)
+    assert keyless.get("/api/status").json()["cash_usd"] is None
+
+
 def test_live_monitor_trades_are_todays_paper_trades_only(tmp_path: Path):
     day = datetime.now(ET).date().isoformat()
     conn = connect(tmp_path / "phase6.db")

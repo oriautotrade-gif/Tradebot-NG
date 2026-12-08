@@ -21,10 +21,14 @@
   <div id="top-pane" class="sticky top-0 z-40 bg-slate-950">
   <header class="border-b border-slate-800 px-4 py-3 flex flex-wrap items-center gap-3">
     <div id="banner" class="px-3 py-1 rounded font-semibold tracking-wide" title="PAPER simulates orders. LIVE sends them to the real account.">PAPER</div>
-    <div class="flex-1 min-w-48" title="Today's closed paper and live profit in US dollars, and that profit divided by entry price times share count. The percent stays blank if any of those trades is missing a quantity.">
+    <div class="w-64 min-w-48" title="Today's closed paper and live profit in US dollars, and that profit divided by entry price times share count. The percent stays blank if any of those trades is missing a quantity.">
       <div class="text-xs text-slate-400" title="Today's closed paper and live profit. Dollars, then percent of entry notional.">Daily PnL</div>
       <div id="pnl" class="text-lg font-semibold" title="Profit in US dollars. The percent is that amount divided by entry price times quantity, and is blank when quantity is missing.">$0.00</div>
       <div class="h-1.5 bg-slate-800 rounded mt-1" title="How far today's percent has moved toward the daily profit target. The width is a percent of that target."><div id="pnl-bar" class="h-1.5 rounded bg-slate-500" style="width:0%" title="Filled portion of the daily profit target, in percent of that target."></div></div>
+    </div>
+    <div class="flex-1 min-w-32" title="Cash in the Alpaca paper account, in US dollars. Refreshed about every 15 seconds.">
+      <div class="text-xs text-slate-400" title="Paper account cash in US dollars.">Cash</div>
+      <div id="cash" class="text-lg font-semibold" title="Paper account cash in US dollars. Shows unavailable when the paper keys are missing or Alpaca did not answer.">…</div>
     </div>
     <div id="watchdog" class="px-2 py-1 rounded bg-slate-800 text-sm" title="Feed health. ok means ticks are arriving. stalled means the feed went quiet. halted means emergency stop is on.">watchdog</div>
     <button id="stop" class="bg-red-700 hover:bg-red-600 px-3 py-2 rounded font-semibold" title="Market-close open positions and halt new entries. Does not place a new directional trade.">Emergency Stop</button>
@@ -254,6 +258,7 @@
       banner.className = live ? "px-3 py-1 rounded font-semibold bg-red-700" : "px-3 py-1 rounded font-semibold bg-amber-500 text-slate-950";
       const pnlLine = pnlText(status.daily_pnl_usd, status.daily_pnl_pct);
       document.getElementById("pnl").textContent = pnlLine;
+      document.getElementById("cash").textContent = status.cash_usd == null ? "unavailable" : money(status.cash_usd);
       const width = Math.min(100, Math.abs(Number(status.daily_pnl_pct || 0)) / Math.max(status.daily_profit_target_pct, 0.1) * 100);
       const bar = document.getElementById("pnl-bar");
       bar.style.width = width + "%";
