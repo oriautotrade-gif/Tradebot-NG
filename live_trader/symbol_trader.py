@@ -114,6 +114,26 @@ def latest_bar_levels(
     return prev_high, prev_low, rvol
 
 
+def allocated_capital_for(planned: float | None, equity: float) -> float:
+    """The watchlist allocation, never more than Alpaca accepts for a full-equity market order."""
+    planned_value = float(planned) if planned is not None else equity
+    return min(planned_value, equity * BUYING_POWER_BUFFER) if equity > 0 else planned_value
+
+
+def margin_capped_capital(
+    side: str,
+    available_capital: float,
+    margin_requirement: dict[str, float] | None,
+    equity: float,
+) -> float:
+    """The most Alpaca will accept for this side, given the symbol's margin requirement."""
+    requirement = (margin_requirement or {}).get(side)
+    if not requirement or requirement <= 0 or equity <= 0:
+        return available_capital
+    ceiling = equity * BUYING_POWER_BUFFER / (MARKET_ORDER_BUFFER * requirement)
+    return min(float(available_capital), ceiling)
+
+
 def params_from_json(payload: str | None) -> TradeParams:
     raw = json.loads(payload or "{}")
     known = TradeParams.__dataclass_fields__
@@ -214,9 +234,7 @@ class SymbolTrader:
         self.prev_high: float | None = None
         self.prev_low: float | None = None
         self.rvol: float | None = None
-        equity = float(getattr(risk, "start_equity", 0.0) or 0.0)
-        planned = float(allocated_capital) if allocated_capital is not None else equity
-        self.allocated_capital = min(planned, equity * BUYING_POWER_BUFFER) if equity > 0 else planned
+        self.allocated_capital = allocated_capital_for(allocated_capital, float(getattr(risk, "start_equity", 0.0) or 0.0))
         self.opening_bar_seen = False
         self.entry_order_id: str | None = None
         self.exit_order_id: str | None = None
@@ -275,12 +293,8 @@ class SymbolTrader:
 
     def entry_capital(self, side: str, available_capital: float) -> float:
         """The most Alpaca will accept for this side, given the symbol's margin requirement."""
-        requirement = self.margin_requirement.get(side)
         equity = float(getattr(self.risk, "equity", 0.0) or getattr(self.risk, "start_equity", 0.0) or 0.0)
-        if not requirement or requirement <= 0 or equity <= 0:
-            return available_capital
-        ceiling = equity * BUYING_POWER_BUFFER / (MARKET_ORDER_BUFFER * requirement)
-        return min(float(available_capital), ceiling)
+        return margin_capped_capital(side, available_capital, self.margin_requirement, equity)
 
     def on_order_update(
         self,

@@ -140,6 +140,7 @@ def test_open_trade_closes_at_1555_with_a_pnl():
             (5, 0, 100.40, 100.45),
             (5, 1, 100.40, 100.45),
             (385, 0, 100.50, 100.55),
+            (385, 1, 100.60, 100.65),
             (390, 0, 101.00, 101.05),
         ]
     )
@@ -147,7 +148,8 @@ def test_open_trade_closes_at_1555_with_a_pnl():
     assert len(trades) == 1
     trade = trades[0]
     assert trade.exit_reason == "session_flat_1555"
-    assert trade.exit_time == _et(15, 55)
+    assert trade.exit_time == _et(15, 55, 1)
+    assert abs(trade.exit_price - 100.60 * (1 - 0.0002)) < 1e-6
     assert trade.pnl_usd is not None
     assert trade.pnl_pct is not None
     assert trade.entry_time < trade.exit_time
@@ -197,7 +199,113 @@ def test_trailing_stop_waits_for_the_update_delay():
     updates = [event for event in trades[0].events if event.event_type == "stop_update"]
     assert len(updates) == 1
     assert pd.Timestamp(updates[0].timestamp) == pd.Timestamp(_et(9, 35, 3))
-    assert abs(updates[0].stop_price - (100.41 * 1.0002)) < 1e-6
+    assert updates[0].stop_price == round(100.41 * 1.0002, 2)
+    initial = [event for event in trades[0].events if event.event_type == "stop_set"][0]
+    assert initial.stop_price == round(100.40 * 0.995, 2)
+
+    slow = _quotes(
+        [
+            (5, 0, 100.40, 100.41),
+            (5, 1, 100.40, 100.41),
+            (5, 2, 100.55, 100.56),
+            (5, 4, 100.55, 100.56),
+            (5, 5, 100.55, 100.56),
+        ]
+    )
+    replaced = simulate_symbol(_session_bars(), slow, _params(), _physics(), SETTINGS, "NVDA", DAY)
+    moves = [event for event in replaced[0].events if event.event_type == "stop_update"]
+    assert [pd.Timestamp(event.timestamp) for event in moves] == [pd.Timestamp(_et(9, 35, 5))]
+
+
+def _lane(symbol: str, quotes, **params):
+    from optimizer.simulator import SessionLane
+
+    return SessionLane(symbol, _session_bars(), quotes, _params(**params))
+
+
+def test_live_spread_cap_rejects_entries_in_the_replay():
+    from optimizer.simulator import simulate_session
+
+    cap = SETTINGS.target_dna_profile.max_spread_pct
+    wide_ask = round(100.40 * (1 + 2 * cap / 100.0) + 0.01, 2)
+    quotes = _quotes([(5, 0, 100.40, wide_ask), (5, 1, 100.40, wide_ask), (5, 2, 100.40, 100.45), (5, 3, 100.40, 100.45)])
+    session = simulate_session([_lane("NVDA", quotes)], _physics(), SETTINGS, DAY)
+    assert session.rejections["NVDA"]["spread"] == 1
+    assert len(session.trades) == 1
+    assert pd.Timestamp(session.trades[0].entry_time) == pd.Timestamp(_et(9, 35, 3))
+
+
+def test_a_symbol_re_enters_after_its_stop_like_live():
+    quotes = _quotes(
+        [
+            (5, 0, 100.40, 100.45),
+            (5, 1, 100.40, 100.45),
+            (5, 2, 99.00, 99.10),
+            (5, 3, 99.00, 99.10),
+            (5, 4, 100.40, 100.45),
+            (5, 5, 100.40, 100.45),
+            (5, 6, 99.00, 99.10),
+            (5, 7, 99.00, 99.10),
+        ]
+    )
+    trades = simulate_symbol(_session_bars(), quotes, _params(), _physics(), SETTINGS, "NVDA", DAY)
+    assert [trade.exit_reason for trade in trades] == ["stop", "stop"]
+    assert [trade.trade_id for trade in trades] == ["NVDA-2026-12-03-1", "NVDA-2026-12-03-2"]
+    assert all(float(trade.qty).is_integer() for trade in trades)
+
+
+def test_one_position_and_the_daily_trade_total_span_every_symbol():
+    from optimizer.simulator import simulate_session
+
+    first = _quotes([(5, 0, 100.40, 100.45), (5, 1, 100.40, 100.45), (5, 10, 99.00, 99.10), (5, 11, 99.00, 99.10)])
+    second = _quotes(
+        [
+            (5, 2, 100.40, 100.45),
+            (5, 12, 100.40, 100.45),
+            (5, 13, 100.40, 100.45),
+            (6, 0, 99.00, 99.10),
+            (6, 1, 99.00, 99.10),
+        ]
+    )
+    session = simulate_session([_lane("AAA", first), _lane("BBB", second)], _physics(), SETTINGS, DAY)
+    assert [trade.symbol for trade in session.trades] == ["AAA", "BBB"]
+    assert session.rejections["BBB"] == {"max_concurrent_positions": 1}
+    assert pd.Timestamp(session.trades[1].entry_time) == pd.Timestamp(_et(9, 35, 13))
+
+    capped = SETTINGS.model_copy(update={"max_trades_per_day": 1})
+    limited = simulate_session([_lane("AAA", first), _lane("BBB", second)], _physics(), capped, DAY)
+    assert [trade.symbol for trade in limited.trades] == ["AAA"]
+    assert limited.rejections["BBB"]["max_trades_per_day"] == 1
+
+
+def test_size_follows_live_equity_and_margin_rules():
+    import math
+
+    from optimizer.simulator import SimAccount
+
+    quotes = _quotes([(5, 0, 100.40, 100.45), (5, 1, 100.40, 100.45), (6, 0, 99.00, 99.10), (6, 1, 99.00, 99.10)])
+    equity = 44_026.01
+    full = SimAccount(equity=equity, planned_capital=100_000.0, margin={"NVDA": {"long": 1.0, "short": 1.0}})
+    trades = simulate_symbol(_session_bars(), quotes, _params(), _physics(), SETTINGS, "NVDA", DAY, account=full)
+    assert trades[0].qty == math.floor(equity * 0.98 / 1.03 / 100.45)
+    looked_up = []
+
+    def lookup(symbol):
+        looked_up.append(symbol)
+        return {"long": 0.3, "short": 0.3}
+
+    marginable = SimAccount(equity=equity, planned_capital=100_000.0, lookup=lookup)
+    trades = simulate_symbol(_session_bars(), quotes, _params(), _physics(), SETTINGS, "NVDA", DAY, account=marginable)
+    assert trades[0].qty == math.floor(equity * 0.98 / 100.45)
+    assert looked_up == ["NVDA"]
+
+    from optimizer.simulator import SessionLane, simulate_session
+
+    short_quotes = _quotes([(5, 0, 99.45, 99.50), (5, 1, 99.45, 99.50)])
+    blocked = SimAccount(equity=equity, margin={"SOXS": {"long": 1.0, "short": 1.0, "shortable": False}})
+    session = simulate_session([SessionLane("SOXS", _session_bars(), short_quotes, _params())], _physics(), SETTINGS, DAY, account=blocked)
+    assert session.trades == []
+    assert session.rejections["SOXS"] == {"not_shortable": 1}
 
 
 def test_backtest_rows_record_every_stop_move(tmp_path: Path):

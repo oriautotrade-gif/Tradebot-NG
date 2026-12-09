@@ -30,7 +30,7 @@ from data_engine.screener import (
 )
 from db.database import DEFAULT_DB_PATH, connect
 from optimizer.ai_analyst import Candidate, analyze, params_look_overfit
-from optimizer.simulator import SimParams, SimPhysics, persist_backtest, simulate_symbol
+from optimizer.simulator import SessionLane, SimAccount, SimParams, SimPhysics, persist_backtest, simulate_session
 from utils.logger import emit_log
 
 DEBUG_TRIALS = 3
@@ -50,6 +50,7 @@ class TrainResult:
     analyst_source: str
     watchlist_date: str
     walk: list[dict] = field(default_factory=list)
+    session: list[dict] = field(default_factory=list)
 
 
 def simulation_day_count(settings: Settings, debug: bool) -> int:
@@ -146,6 +147,7 @@ def run_trainer(
     analyst=None,
     symbols: list[str] | None = None,
     on_progress=None,
+    account: SimAccount | None = None,
 ) -> TrainResult:
     started = time.perf_counter()
     optuna.logging.set_verbosity(optuna.logging.WARNING)
@@ -196,8 +198,11 @@ def run_trainer(
         raise RuntimeError("no scored symbols")
     trial_count = trials if trials is not None else (DEBUG_TRIALS if debug else 12)
     walk_id = str(time.time_ns())
+    if account is None:
+        account = _sim_account(settings, debug, log_dir)
 
     finished = {"count": 0}
+    kept_params: list[tuple[str, dict]] = []
 
     def evaluate(symbol: str) -> dict:
         _report(on_progress, symbol=symbol, day=days[0].isoformat() if days else "", finished=finished["count"])
@@ -214,12 +219,17 @@ def run_trainer(
                 day=day.isoformat(),
                 finished=finished["count"],
             ),
+            kept=list(kept_params),
+            account=account,
         )
-        closed = _closed_trades(cache, catalog, symbol, days, params, settings)
+        closed = _closed_trades(cache, catalog, symbol, days, params, settings, kept=list(kept_params), account=account)
         finished["count"] += 1
         _report(on_progress, symbol=symbol, day=days[-1].isoformat() if days else "", finished=finished["count"])
+        pct = _best_day_pct(closed)
+        if clears_traded_pnl(pct):
+            kept_params.append((symbol, params))
         return {
-            "pct": _best_day_pct(closed),
+            "pct": pct,
             "pnl_usd": sum(float(trade.pnl_usd) for trade in closed),
             "params": params,
             "trades": closed,
@@ -237,6 +247,7 @@ def run_trainer(
         if step["kept"] and step["pnl_pct"] is not None and step["symbol"] in set(keepers)
     }
     public_walk = [{key: value for key, value in step.items() if key != "trades"} for step in walk]
+    session_summary = _watchlist_session(cache, catalog, keepers, params_by_symbol, days, settings, account, log_dir)
     watch_days = _watchlist_days(settings, days[-1])
     if keepers:
         headlines = {} if debug else _headlines(keepers, log_dir)
@@ -311,6 +322,7 @@ def run_trainer(
         analyst_source=analyst_source,
         watchlist_date=days[-1].isoformat(),
         walk=public_walk,
+        session=session_summary,
     )
 
 
@@ -341,21 +353,115 @@ def _hit(row) -> ScreenHit:
     return ScreenHit(row.symbol, float(row.similarity_score), reason, row.metrics)
 
 
-def _closed_trades(cache, catalog, symbol: str, days, params_dict, settings: Settings):
+def _closed_trades(cache, catalog, symbol: str, days, params_dict, settings: Settings, kept=None, account=None):
+    """The candidate's closed trades when it runs beside the names already kept, as the live engine would run them."""
     physics = SimPhysics.from_settings(settings)
-    params = SimParams(**params_dict)
-    loaded = _load_pairs(cache, catalog, [symbol], days)
+    kept = list(kept or [])
+    loaded = _load_pairs(cache, catalog, [symbol, *[name for name, _ in kept]], days)
     closed = []
     for day in days:
-        pair = loaded.get((symbol, day))
-        if pair is None:
+        lanes = _session_lanes(loaded, day, kept, [(symbol, SimParams(**params_dict))])
+        if lanes is None:
             continue
-        closed.extend(
-            trade
-            for trade in simulate_symbol(pair[0], pair[1], params, physics, settings, symbol, day)
-            if trade.exit_time is not None
-        )
+        session = simulate_session(lanes, physics, settings, day, account=account)
+        closed.extend(trade for trade in session.trades if trade.symbol == symbol.upper() and trade.exit_time is not None)
     return closed
+
+
+def _session_lanes(loaded, day, kept, candidates) -> list[SessionLane] | None:
+    """Kept names first, in watchlist order, then the candidates. None when no candidate has that day."""
+    tried = [(symbol, params) for symbol, params in candidates if (symbol, day) in loaded]
+    if not tried:
+        return None
+    lanes = []
+    for symbol, params in kept:
+        pair = loaded.get((symbol, day))
+        if pair is not None:
+            lanes.append(SessionLane(symbol, pair[0], pair[1], params if isinstance(params, SimParams) else SimParams(**params)))
+    for symbol, params in tried:
+        pair = loaded[(symbol, day)]
+        lanes.append(SessionLane(symbol, pair[0], pair[1], params))
+    return lanes
+
+
+def _sim_account(settings: Settings, debug: bool, log_dir: Path | None) -> SimAccount:
+    """Paper equity and each name's Alpaca margin, as the engine reads them at start. Debug stays offline."""
+    planned = _allocation(settings)
+    if debug:
+        return SimAccount(equity=PAPER_NOTIONAL, planned_capital=planned)
+    try:
+        from alpaca.trading.client import TradingClient
+        from dotenv import dotenv_values
+
+        from live_trader.engine import margin_requirement
+
+        env = dotenv_values(Path(__file__).resolve().parent.parent / ".env")
+        key = (env.get("ALPACA_PAPER_API_KEY") or "").strip()
+        secret = (env.get("ALPACA_PAPER_SECRET_KEY") or "").strip()
+        if not key or not secret:
+            raise RuntimeError("paper keys missing")
+        client = TradingClient(api_key=key, secret_key=secret, paper=True)
+        equity = float(client.get_account().equity)
+        if equity <= 0:
+            raise RuntimeError("account equity is empty")
+        def lookup(symbol: str) -> dict:
+            found = dict(margin_requirement(client, symbol, log_dir) or {"long": 1.0, "short": 1.0})
+            try:
+                found["shortable"] = bool(client.get_asset(symbol).shortable)
+            except Exception:
+                found["shortable"] = True
+            return found
+
+        return SimAccount(equity=equity, planned_capital=planned, lookup=lookup)
+    except Exception as exc:
+        emit_log(
+            "optimizer",
+            "WARNING",
+            "paper account unavailable for sizing",
+            context={"error": type(exc).__name__},
+            log_dir=log_dir,
+        )
+        return SimAccount(
+            equity=PAPER_NOTIONAL,
+            planned_capital=planned,
+            lookup=lambda _symbol: {"long": 1.0, "short": 1.0},
+        )
+
+
+def _watchlist_session(cache, catalog, keepers, params_by_symbol, days, settings: Settings, account, log_dir) -> list[dict]:
+    """Every kept name together on each replayed day, the way the engine will run the watchlist."""
+    if not keepers:
+        return []
+    physics = SimPhysics.from_settings(settings)
+    lanes_params = []
+    for symbol in keepers:
+        try:
+            lanes_params.append((symbol, SimParams(**params_by_symbol[symbol])))
+        except (KeyError, TypeError):
+            continue
+    loaded = _load_pairs(cache, catalog, [symbol for symbol, _ in lanes_params], days)
+    summary = []
+    for day in days:
+        lanes = _session_lanes(loaded, day, [], lanes_params)
+        if lanes is None:
+            continue
+        session = simulate_session(lanes, physics, settings, day, account=account)
+        row = {
+            "day": day.isoformat(),
+            "trades": len(session.trades),
+            "pnl_usd": round(sum(float(trade.pnl_usd) for trade in session.trades), 2),
+            "by_symbol": {
+                symbol: {
+                    "trades": sum(1 for trade in session.trades if trade.symbol == symbol),
+                    "pnl_usd": round(sum(float(trade.pnl_usd) for trade in session.trades if trade.symbol == symbol), 2),
+                }
+                for symbol, _ in lanes_params
+            },
+            "rejections": session.rejections,
+        }
+        summary.append(row)
+        emit_log("optimizer", "INFO", "watchlist session replay", context=row, log_dir=log_dir)
+    return summary
 
 
 def _persist_walk(db_path, days: list[date], walk: list[dict], walk_id: str) -> None:
@@ -426,28 +532,36 @@ def _optimize(
     settings: Settings,
     trials: int,
     on_day=None,
+    kept=None,
+    account: SimAccount | None = None,
 ):
+    """Tune the candidates' parameters with the kept names trading beside them under one account."""
     physics = SimPhysics.from_settings(settings)
-    loaded = _load_pairs(cache, catalog, symbols, days)
+    kept = list(kept or [])
+    loaded = _load_pairs(cache, catalog, [*symbols, *[name for name, _ in kept]], days)
+    wanted = {symbol.upper() for symbol in symbols}
 
     def objective(trial: optuna.Trial) -> float:
         params = _suggest(trial, settings)
         scores: list[float] = []
-        for (symbol, day), (bars, quotes) in loaded.items():
-            if on_day is not None:
-                on_day(day)
-            trades = simulate_symbol(
-                bars,
-                quotes,
-                params,
-                physics,
-                settings,
-                symbol,
-                day,
-                on_pulse=None if on_day is None else (lambda: on_day(day)),
-            )
-            if trades:
-                scores.append(sum(trade.pnl_pct for trade in trades) / len(trades))
+        for day in days:
+            for symbol in symbols:
+                lanes = _session_lanes(loaded, day, kept, [(symbol, params)])
+                if lanes is None:
+                    continue
+                if on_day is not None:
+                    on_day(day)
+                session = simulate_session(
+                    lanes,
+                    physics,
+                    settings,
+                    day,
+                    account=account,
+                    on_pulse=None if on_day is None else (lambda: on_day(day)),
+                )
+                trades = [trade for trade in session.trades if trade.symbol in wanted]
+                if trades:
+                    scores.append(sum(trade.pnl_pct for trade in trades) / len(trades))
         if not scores:
             return -0.01
         return float(sum(scores) / len(scores))

@@ -111,7 +111,7 @@ def _engine(trader, risk, clock):
         Stream(),
         data_factory=Stream,
         trade_factory=Stream,
-        log_dir=None,
+        log_dir=trader.log_dir,
         clock_getter=clock,
     )
 

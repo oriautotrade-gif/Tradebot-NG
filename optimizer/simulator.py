@@ -1,22 +1,31 @@
 """Intraday backtest over 1-minute bars and 1-second bid/ask snapshots.
 
-Orders are market and stop-market only. One symbol is simulated at a time so the
-2GB VPS never holds more than one session of quotes.
+Orders are market and stop-market only. The replay uses the live engine's own rules:
+the spread cap, the overextension check, the shared RiskManager (one position at a
+time, max_trades_per_day for the whole account), margin-aware size, cent stops that
+are replaced after the update delay, re-entry after an exit, and the 15:55 flatten.
+Every symbol of a session runs on one clock so those account limits apply across names.
 """
 
 from __future__ import annotations
 
 import json
 import statistics
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 
 from config.config_manager import Settings
+from live_trader.risk_manager import RiskManager
+from live_trader.symbol_trader import allocated_capital_for, margin_capped_capital, move_exceeds, spread_pct
 
 TIMEFRAMES = {"3m": 3, "4m": 4, "5m": 5, "10m": 10, "rolling_5m": 5}
+DEFAULT_SIM_EQUITY = 100_000.0
+SESSION_OPEN_MINUTE = 9 * 60 + 30
 
 
 @dataclass(frozen=True)
@@ -44,6 +53,30 @@ class SimPhysics:
             measured_slippage_pct=physics.measured_slippage_pct,
             stop_slippage_multiplier=physics.stop_slippage_multiplier,
         )
+
+
+@dataclass
+class SimAccount:
+    """The account as the live engine sees it at the open: equity, watchlist allocation, margin per symbol."""
+
+    equity: float = DEFAULT_SIM_EQUITY
+    planned_capital: float | None = None
+    margin: dict[str, dict[str, float] | None] = field(default_factory=dict)
+    lookup: Callable[[str], dict[str, float] | None] | None = None
+
+    def requirement(self, symbol: str) -> dict[str, float] | None:
+        key = symbol.upper()
+        if key not in self.margin and self.lookup is not None:
+            self.margin[key] = self.lookup(key)
+        return self.margin.get(key)
+
+
+@dataclass(frozen=True)
+class SessionLane:
+    symbol: str
+    bars: pd.DataFrame
+    quotes: pd.DataFrame
+    params: SimParams
 
 
 @dataclass
@@ -78,6 +111,14 @@ class SimTrade:
     events: list[SimEvent] = field(default_factory=list)
 
 
+@dataclass
+class SimSession:
+    """Closed trades in entry order, and for each symbol the minutes each live rejection reason fired."""
+
+    trades: list[SimTrade]
+    rejections: dict[str, dict[str, int]]
+
+
 def simulate_symbol(
     bars: pd.DataFrame,
     quotes: pd.DataFrame,
@@ -87,124 +128,198 @@ def simulate_symbol(
     symbol: str,
     day: date,
     on_pulse=None,
+    account: SimAccount | None = None,
 ) -> list[SimTrade]:
-    """Replay one regular session. Returns closed trades only."""
-    if params.timeframe not in TIMEFRAMES:
-        raise ValueError(f"unsupported timeframe: {params.timeframe}")
+    """Replay one regular session for one symbol. Returns closed trades only."""
+    lane = SessionLane(symbol, bars, quotes, params)
+    return simulate_session([lane], physics, settings, day, account=account, on_pulse=on_pulse).trades
+
+
+def simulate_session(
+    lanes: list[SessionLane],
+    physics: SimPhysics,
+    settings: Settings,
+    day: date,
+    account: SimAccount | None = None,
+    on_pulse=None,
+) -> SimSession:
+    """Replay one regular session for every lane on one clock with one shared RiskManager."""
+    account = account or SimAccount()
     tz = ZoneInfo(settings.trading_hours.timezone)
-    prepared_bars = _prepare(bars, tz)
-    prepared_quotes = _prepare(quotes, tz)
-    if prepared_bars.empty or prepared_quotes.empty:
-        return []
-    levels = _levels(prepared_bars, params.timeframe)
-    day_open = float(prepared_bars.iloc[0]["open"])
-    session_open = datetime(day.year, day.month, day.day, 9, 30, tzinfo=tz)
-    session_close = datetime(day.year, day.month, day.day, 16, 0, tzinfo=tz)
-    flat_at = datetime(day.year, day.month, day.day, 15, 55, tzinfo=tz)
-    entry_after = session_open + timedelta(minutes=params.open_buffer_mins)
-    latency = timedelta(milliseconds=physics.measured_latency_ms)
-    slip = physics.measured_slippage_pct / 100.0
-    stop_slip = slip * physics.stop_slippage_multiplier
-    step = params.trailing_step_pct / 100.0
-    offset = params.initial_stop_offset_pct / 100.0
-
-    times = list(prepared_quotes["timestamp"])
-    bids = prepared_quotes["bid"].to_numpy(dtype=float)
-    asks = prepared_quotes["ask"].to_numpy(dtype=float)
-    minutes = prepared_quotes["timestamp"].dt.floor("min")
-    prev_high = minutes.map(levels["prev_high"]).to_numpy(dtype=float)
-    prev_low = minutes.map(levels["prev_low"]).to_numpy(dtype=float)
-    rvol = minutes.map(levels["rvol"]).to_numpy(dtype=float)
-
-    trades: list[SimTrade] = []
-    position: dict | None = None
-    pending_entry: dict | None = None
-    pending_exit: dict | None = None
-    max_trades = settings.max_trades_per_day
-
+    clock = _Clock(settings, physics, day, tz)
+    risk = RiskManager(settings, account.equity)
+    allocated = allocated_capital_for(account.planned_capital, account.equity)
+    states = []
+    for lane in lanes:
+        if lane.params.timeframe not in TIMEFRAMES:
+            raise ValueError(f"unsupported timeframe: {lane.params.timeframe}")
+        state = _lane_state(lane, settings, tz, day, allocated)
+        if state is not None:
+            states.append(state)
+    session = SimSession([], {})
     if on_pulse is not None:
         on_pulse()
-    for index, now in enumerate(times):
-        if on_pulse is not None and index % 4000 == 0:
+    if not states:
+        return session
+    stamps = np.concatenate([state["ns"] for state in states])
+    owners = np.concatenate([np.full(len(state["ns"]), number) for number, state in enumerate(states)])
+    rows = np.concatenate([np.arange(len(state["ns"])) for state in states])
+    order = np.lexsort((owners, stamps))
+    flattened = False
+    for step, position_in_order in enumerate(order):
+        if on_pulse is not None and step % 4000 == 0:
             on_pulse()
-        if now < session_open or now > session_close:
+        state = states[int(owners[position_in_order])]
+        index = int(rows[position_in_order])
+        now = state["times"][index]
+        if now < clock.session_open or now > clock.session_close:
             continue
-        bid = float(bids[index])
-        ask = float(asks[index])
+        bid = float(state["bids"][index])
+        ask = float(state["asks"][index])
         if bid <= 0 or ask <= 0:
             continue
+        if not flattened and now >= clock.flat_at:
+            flattened = True
+            risk.entries_halted = True
+            risk.trading_halted = True
+            for other in states:
+                if other["position"] is not None and other["pending_exit"] is None:
+                    other["pending_exit"] = {"time": now + clock.latency, "reason": "session_flat_1555", "slip": clock.slip}
+        _step(state, now, bid, ask, index, clock, risk, account, settings, session)
 
-        position, pending_entry, opened_now = _fill_entry(
-            position, pending_entry, now, bid, ask, slip, offset, settings, params, symbol, day, len(trades) + 1
-        )
-        if opened_now:
+    for state in states:
+        if state["position"] is None:
             continue
-
-        position = _apply_stop_update(position, now, bid, ask)
-        position, pending_exit, closed = _fill_exit(position, pending_exit, now, bid, ask, stop_slip)
-        if closed:
-            trades.append(closed)
-            continue
-
-        if position is not None and pending_exit is None and _stop_hit(position["side"], bid, ask, position["stop"]):
-            pending_exit = {"time": now + latency, "reason": "stop", "slip": stop_slip}
-            position, pending_exit, closed = _fill_exit(position, pending_exit, now, bid, ask, stop_slip)
-            if closed:
-                trades.append(closed)
-                continue
-
-        if position is not None and pending_exit is None and now < flat_at:
-            _arm_trail(position, now, bid, ask, step)
-
-        if position is not None and now >= flat_at and pending_exit is None:
-            pending_exit = {"time": now, "reason": "session_flat_1555", "slip": slip}
-            position, pending_exit, closed = _fill_exit(position, pending_exit, now, bid, ask, slip)
-            if closed:
-                trades.append(closed)
-            continue
-
-        if (
-            position is None
-            and pending_entry is None
-            and len(trades) < max_trades
-            and entry_after <= now < flat_at
-        ):
-            side = _signal(
-                bid,
-                ask,
-                prev_high[index],
-                prev_low[index],
-                rvol[index],
-                day_open,
-                params,
-            )
-            if side:
-                pending_entry = {"side": side, "time": now + latency}
-                position, pending_entry, _opened = _fill_entry(
-                    position,
-                    pending_entry,
-                    now,
-                    bid,
-                    ask,
-                    slip,
-                    offset,
-                    settings,
-                    params,
-                    symbol,
-                    day,
-                    len(trades) + 1,
-                )
-
-    if position is not None:
+        times = state["times"]
         chosen = len(times) - 1
         for index, stamp in enumerate(times):
-            if stamp >= flat_at:
+            if stamp >= clock.flat_at:
                 chosen = index
                 break
-        reason = "session_flat_1555" if times[chosen] >= flat_at else "session_close"
-        _close_position(position, times[chosen], float(bids[chosen]), float(asks[chosen]), slip, reason)
-        trades.append(_finish(position))
-    return trades
+        reason = "session_flat_1555" if times[chosen] >= clock.flat_at else "session_close"
+        _close_position(state["position"], times[chosen], float(state["bids"][chosen]), float(state["asks"][chosen]), clock.slip, reason)
+        _record_close(state, state["position"]["trade"], risk, session)
+    session.trades.sort(key=lambda trade: trade.entry_time)
+    session.rejections = {
+        state["symbol"]: {reason: len(minutes) for reason, minutes in state["rejected"].items()}
+        for state in states
+        if state["rejected"]
+    }
+    return session
+
+
+class _Clock:
+    def __init__(self, settings: Settings, physics: SimPhysics, day: date, tz: ZoneInfo) -> None:
+        self.session_open = datetime(day.year, day.month, day.day, 9, 30, tzinfo=tz)
+        self.session_close = datetime(day.year, day.month, day.day, 16, 0, tzinfo=tz)
+        self.flat_at = datetime(day.year, day.month, day.day, 15, 55, tzinfo=tz)
+        self.latency = timedelta(milliseconds=physics.measured_latency_ms)
+        self.slip = physics.measured_slippage_pct / 100.0
+        self.stop_slip = self.slip * physics.stop_slippage_multiplier
+        self.max_spread_pct = settings.target_dna_profile.max_spread_pct
+
+
+def _lane_state(lane: SessionLane, settings: Settings, tz: ZoneInfo, day: date, allocated: float) -> dict | None:
+    bars = _prepare(lane.bars, tz)
+    quotes = _prepare(lane.quotes, tz)
+    if bars.empty or quotes.empty:
+        return None
+    levels = _levels(bars, lane.params.timeframe)
+    minute_of_day = bars["timestamp"].dt.hour * 60 + bars["timestamp"].dt.minute
+    regular = bars.loc[minute_of_day >= SESSION_OPEN_MINUTE]
+    first = regular.iloc[0] if not regular.empty else bars.iloc[0]
+    minutes = quotes["timestamp"].dt.floor("min")
+    session_open = datetime(day.year, day.month, day.day, 9, 30, tzinfo=tz)
+    return {
+        "symbol": lane.symbol.upper(),
+        "params": lane.params,
+        "day": day,
+        "times": list(quotes["timestamp"]),
+        "ns": quotes["timestamp"].dt.tz_convert("UTC").dt.tz_localize(None).to_numpy().astype("int64"),
+        "bids": quotes["bid"].to_numpy(dtype=float),
+        "asks": quotes["ask"].to_numpy(dtype=float),
+        "prev_high": minutes.map(levels["prev_high"]).to_numpy(dtype=float),
+        "prev_low": minutes.map(levels["prev_low"]).to_numpy(dtype=float),
+        "rvol": minutes.map(levels["rvol"]).to_numpy(dtype=float),
+        "day_open": float(first["open"]),
+        "opening_bar": int(first["timestamp"].hour * 60 + first["timestamp"].minute) == SESSION_OPEN_MINUTE,
+        "entry_after": session_open + timedelta(minutes=lane.params.open_buffer_mins),
+        "allocated": allocated,
+        "position": None,
+        "pending_entry": None,
+        "pending_exit": None,
+        "count": 0,
+        "rejected": {},
+    }
+
+
+def _step(state, now, bid, ask, index, clock: _Clock, risk: RiskManager, account: SimAccount, settings, session) -> None:
+    """One quote for one symbol, in the live order: fills, stop replace, stop trigger, trail, then entry."""
+    pending_entry = state["pending_entry"]
+    if pending_entry is not None and state["position"] is None and now >= pending_entry["time"]:
+        state["position"] = _open_position(state, pending_entry, now, bid, ask, clock.slip)
+        state["pending_entry"] = None
+        if risk.trading_halted:
+            state["pending_exit"] = {"time": now + clock.latency, "reason": "session_flat_1555", "slip": clock.slip}
+        return
+
+    position = state["position"]
+    if position is not None and not risk.trading_halted:
+        _apply_stop_update(position, now, bid, ask)
+    if _fill_exit(state, now, bid, ask, clock.stop_slip):
+        _record_close(state, position["trade"], risk, session)
+        return
+    if position is not None and state["pending_exit"] is None and _stop_hit(position["side"], bid, ask, position["stop"]):
+        state["pending_exit"] = {"time": now + clock.latency, "reason": "stop", "slip": clock.stop_slip}
+        if _fill_exit(state, now, bid, ask, clock.stop_slip):
+            _record_close(state, position["trade"], risk, session)
+        return
+    if position is not None:
+        if state["pending_exit"] is None and not risk.trading_halted:
+            _arm_trail(position, now, bid, ask, state["params"].trailing_step_pct / 100.0, clock.latency)
+        return
+    if pending_entry is not None or risk.entries_halted:
+        return
+    if not (state["entry_after"] <= now < clock.flat_at):
+        return
+    if not state["opening_bar"]:
+        _reject(state, "no_opening_bar", now)
+        return
+    params: SimParams = state["params"]
+    side = _signal(bid, ask, state["prev_high"][index], state["prev_low"][index], state["rvol"][index], state["day_open"], params)
+    if side is None:
+        return
+    if spread_pct(bid, ask) > clock.max_spread_pct:
+        _reject(state, "spread", now)
+        return
+    if move_exceeds(bid, ask, state["day_open"], params.overextension_pct):
+        _reject(state, "overextension", now)
+        return
+    requirement = account.requirement(state["symbol"])
+    if side == "short" and requirement is not None and requirement.get("shortable") is False:
+        _reject(state, "not_shortable", now)
+        return
+    capital = margin_capped_capital(side, state["allocated"], requirement, risk.equity)
+    plan = risk.plan_entry(ask if side == "long" else bid, capital)
+    if not plan.allowed:
+        _reject(state, plan.reason, now)
+        return
+    risk.note_open()
+    state["pending_entry"] = {"side": side, "time": now + clock.latency, "qty": plan.qty}
+    if clock.latency <= timedelta(0):
+        state["position"] = _open_position(state, state["pending_entry"], now, bid, ask, clock.slip)
+        state["pending_entry"] = None
+
+
+def _reject(state, reason: str, now: datetime) -> None:
+    state["rejected"].setdefault(reason, set()).add(now.replace(second=0, microsecond=0))
+
+
+def _record_close(state, trade: SimTrade, risk: RiskManager, session: SimSession) -> None:
+    session.trades.append(trade)
+    risk.note_close()
+    state["position"] = None
+    state["pending_exit"] = None
 
 
 def persist_backtest(conn, trades: list[SimTrade]) -> None:
@@ -319,16 +434,22 @@ def _within(price: float, reference: float, limit_pct: float) -> bool:
     return abs(price - reference) / reference * 100.0 <= limit_pct
 
 
-def _open_position(side, now, bid, ask, slip, offset, settings: Settings, params: SimParams, symbol, day, number):
+def _open_position(state, pending_entry, now, bid, ask, slip):
+    """Fill the market entry and place the stop in cents from the quote the fill arrived on, as live does."""
+    params: SimParams = state["params"]
+    side = pending_entry["side"]
+    offset = params.initial_stop_offset_pct / 100.0
     if side == "long":
         entry = ask * (1.0 + slip)
-        stop = bid * (1.0 - offset)
+        stop = round(bid * (1.0 - offset), 2)
     else:
         entry = bid * (1.0 - slip)
-        stop = ask * (1.0 + offset)
-    qty = settings.min_position_value_usd / entry if entry > 0 else 0.0
+        stop = round(ask * (1.0 + offset), 2)
+    state["count"] += 1
+    symbol = state["symbol"]
+    day = state["day"]
     trade = SimTrade(
-        trade_id=f"{symbol}-{day.isoformat()}-{number}",
+        trade_id=f"{symbol}-{day.isoformat()}-{state['count']}",
         symbol=symbol,
         day=day,
         side=side,
@@ -336,7 +457,7 @@ def _open_position(side, now, bid, ask, slip, offset, settings: Settings, params
         entry_price=entry,
         entry_bid=bid,
         entry_ask=ask,
-        qty=qty,
+        qty=float(pending_entry["qty"]),
         slippage_est=abs(entry - (ask if side == "long" else bid)),
         params_snapshot={
             "timeframe": params.timeframe,
@@ -363,34 +484,28 @@ def _open_position(side, now, bid, ask, slip, offset, settings: Settings, params
     }
 
 
-def _fill_entry(position, pending_entry, now, bid, ask, slip, offset, settings, params, symbol, day, number):
-    if pending_entry is None or position is not None or now < pending_entry["time"]:
-        return position, pending_entry, False
-    opened = _open_position(pending_entry["side"], now, bid, ask, slip, offset, settings, params, symbol, day, number)
-    return opened, None, True
-
-
-def _apply_stop_update(position, now, bid, ask):
-    if position is None or position.get("pending_stop_time") is None or now < position["pending_stop_time"]:
-        return position
+def _apply_stop_update(position, now, bid, ask) -> None:
+    """The replace lands after the update delay plus the broker round trip; the old stop works until then."""
+    if position.get("pending_stop_time") is None or now < position["pending_stop_time"]:
+        return
     new_stop = float(position["pending_stop"])
-    if _stop_improves(position["side"], position["stop"], new_stop):
-        position["stop"] = new_stop
-        position["events"].append(SimEvent(now, "stop_update", new_stop, bid, ask, new_stop, "trailing stop applied"))
+    position["stop"] = new_stop
+    position["events"].append(SimEvent(now, "stop_update", new_stop, bid, ask, new_stop, "trailing stop applied"))
     position["pending_stop_time"] = None
     position["pending_stop"] = None
-    return position
 
 
-def _fill_exit(position, pending_exit, now, bid, ask, default_slip):
+def _fill_exit(state, now, bid, ask, default_slip) -> bool:
+    position = state["position"]
+    pending_exit = state["pending_exit"]
     if position is None or pending_exit is None or now < pending_exit["time"]:
-        return position, pending_exit, None
-    slip = pending_exit.get("slip", default_slip)
-    _close_position(position, now, bid, ask, slip, pending_exit["reason"])
-    return None, None, position["trade"]
+        return False
+    _close_position(position, now, bid, ask, pending_exit.get("slip", default_slip), pending_exit["reason"])
+    return True
 
 
-def _arm_trail(position, now, bid, ask, step) -> None:
+def _arm_trail(position, now, bid, ask, step, latency: timedelta) -> None:
+    """Live trailing: whole steps of gain from the fill price, stops in cents, one replace in flight at a time."""
     if step <= 0:
         return
     if position["side"] == "long":
@@ -405,15 +520,15 @@ def _arm_trail(position, now, bid, ask, step) -> None:
     position["steps_armed"] = steps
     moved = (steps - 1) * step
     if position["side"] == "long":
-        proposed = position["entry"] * (1.0 + moved)
+        proposed = round(position["entry"] * (1.0 + moved), 2)
     else:
-        proposed = position["entry"] * (1.0 - moved)
+        proposed = round(position["entry"] * (1.0 - moved), 2)
     if not _stop_improves(position["side"], position["stop"], proposed):
         return
     position["pending_stop"] = proposed
     if position["pending_stop_time"] is None:
         delay = int(position["trade"].params_snapshot["stop_update_delay_sec"])
-        position["pending_stop_time"] = now + timedelta(seconds=delay)
+        position["pending_stop_time"] = now + timedelta(seconds=delay) + latency
 
 
 def _stop_improves(side: str, current: float, proposed: float) -> bool:
@@ -441,10 +556,6 @@ def _close_position(position, now, bid, ask, slip, reason: str) -> None:
     trade.exit_reason = reason
     trade.pnl_usd = trade.pnl_pct / 100.0 * trade.entry_price * trade.qty
     trade.events.append(SimEvent(now, "exit", exit_price, bid, ask, position["stop"], reason))
-
-
-def _finish(position) -> SimTrade:
-    return position["trade"]
 
 
 def _iso(value: datetime) -> str:
