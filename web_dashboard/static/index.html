@@ -62,7 +62,7 @@
       <article class="bg-slate-900 rounded p-3 md:col-span-2" title="Today's paper and live trades placed by the engine. Backtests are not listed here.">
         <h2 class="font-semibold mb-2" title="Today's paper and live trades, one row per trade.">Trades</h2>
         <p class="text-sm text-slate-400 mb-2" title="What this table lists and where backtests are.">Trades the engine placed today (New York date), one row per trade. Backtest results are only in the optimizer table.</p>
-        <div id="card-trades" class="text-sm text-slate-300 overflow-x-auto" title="Symbol, side, quantity, entry, exit and stop prices, profit in dollars and percent, time, and why the trade closed.">Loading</div>
+        <div id="card-trades" class="text-sm text-slate-300 overflow-x-auto" title="Symbol, side, quantity, entry, exit and stop prices, the dollar amounts of the opening and closing fills, profit in dollars and percent, time, and why the trade closed.">Loading</div>
       </article>
       <article class="bg-slate-900 rounded p-3 md:col-span-2" title="Session state and the caps that stop new trades. Percents here are limits, not today's profit."><h2 class="font-semibold mb-2" title="Environment, schedule, halt flag, and the risk caps.">Risk</h2><div id="card-risk" class="text-sm text-slate-300" title="paper or live, whether the New York session is open, halt state, daily loss cap in percent of equity, trade count cap, and how many positions may be open at once.">Loading</div></article>
       <article class="bg-slate-900 rounded p-3 md:col-span-2" title="The optimizer walks the similarity list, one stock at a time, including DNA references. It keeps a name when the best day is at least 0.5% of entry notional, otherwise it drops that name and tries the next, until the daily stock limit is filled or the list ends.">
@@ -202,6 +202,15 @@
     function priceText(value) {
       return value == null || value === "" ? "" : money(value);
     }
+    function amountText(value) {
+      if (value == null || value === "" || Number.isNaN(Number(value))) return "";
+      const number = Number(value);
+      return (number < 0 ? "-$" : "$") + Math.abs(number).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+    function fillAmount(verb, qty, price, amount) {
+      if (amount == null) return ["", "No fill yet."];
+      return [verb + " " + amountText(amount), verb + " " + qty + " shares at $" + Number(price) + " = " + amountText(amount) + "."];
+    }
     function renderTrades(rows) {
       const box = document.getElementById("card-trades");
       box.innerHTML = "";
@@ -216,6 +225,8 @@
         ["Entry", "Average fill price when the trade opened, in US dollars."],
         ["Exit", "Average fill price when the trade closed, in US dollars. Blank while still open."],
         ["Stop", "Last protective stop price, in US dollars. The trailing stop moves it as price goes the trade's way."],
+        ["Opening amount", "Dollars of the opening fill: shares times the exact fill price. Bought for a long, sold for a short."],
+        ["Closing amount", "Dollars of the closing fill: shares times the exact fill price. Sold for a long, bought back for a short. The gap between the two amounts is the profit."],
         ["PnL $", "Profit or loss in US dollars."],
         ["PnL %", "Profit divided by entry price times share count. Blank when quantity is missing."],
         ["Time (New York)", "When the trade opened, then when it closed, in New York time."],
@@ -239,6 +250,7 @@
         const opened = nyClock(row.entry_time);
         const closed = nyClock(row.exit_time);
         const side = row.side === "short" ? "Short" : row.side === "long" ? "Long" : row.side;
+        const isShort = row.side === "short";
         const values = [
           [row.symbol, row.mode === "live" ? "Live account trade." : "Paper account trade."],
           [side, row.side === "short" ? "Sold first, buys back to close." : "Bought first, sells to close."],
@@ -246,6 +258,8 @@
           [priceText(row.entry_price), "Entry fill price in US dollars."],
           [priceText(row.exit_price), row.exit_price == null ? "No exit yet." : "Exit fill price in US dollars."],
           [priceText(row.stop_price), row.stop_price == null ? "No stop was recorded for this trade." : "Last protective stop price in US dollars."],
+          fillAmount(isShort ? "Sold" : "Bought", row.qty, row.entry_price, row.entry_amount_usd),
+          fillAmount(isShort ? "Bought back" : "Sold", row.qty, row.exit_price, row.exit_amount_usd),
           [row.pnl_usd == null ? "" : money(row.pnl_usd), "Profit or loss in US dollars."],
           [percentText(row.pnl_on_notional_pct), qtyMissing || row.pnl_on_notional_pct == null ? "Quantity is missing, so the percent is blank." : "Profit divided by entry price times quantity, in percent."],
           [closed ? opened + " → " + closed : opened, "Opened, then closed, in New York time."],

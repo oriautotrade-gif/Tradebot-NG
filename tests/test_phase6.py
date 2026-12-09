@@ -471,7 +471,11 @@ def test_live_monitor_trades_are_todays_paper_trades_only(tmp_path: Path):
     assert trade["stop_price"] == 194.1
     assert trade["exit_reason"] == "session_flat_1555"
     assert trade["pnl_on_notional_pct"] == -1016.52 / (193.53 * 516) * 100.0
+    assert abs(trade["entry_amount_usd"] - 516 * 193.53) < 1e-6
+    assert abs(trade["exit_amount_usd"] - 516 * 195.5) < 1e-6
     page = client.get("/").text
+    for label in ('"Opening amount"', '"Closing amount"', '"Bought back"', '"Sold"', '"Bought"'):
+        assert label in page
     assert 'get("/api/trades/today")' in page
     assert "No paper trade today." in page
     assert "Backtest results are only in the optimizer table." in page

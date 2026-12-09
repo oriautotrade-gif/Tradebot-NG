@@ -1025,8 +1025,17 @@ def _session_trades(db_path: Path, day: str) -> list[dict]:
     for row in rows:
         item = dict(row)
         item["pnl_on_notional_pct"] = pnl_percent(item.get("pnl_usd"), item.get("entry_price"), item.get("qty"))
+        item["entry_amount_usd"] = _fill_amount(item.get("qty"), item.get("entry_price"))
+        item["exit_amount_usd"] = _fill_amount(item.get("qty"), item.get("exit_price"))
         loaded.append(item)
     return loaded
+
+
+def _fill_amount(qty, price) -> float | None:
+    """Shares times the unrounded fill price, so the two amounts differ by the real profit."""
+    if qty is None or price is None:
+        return None
+    return float(qty) * float(price)
 
 
 def _journal(db_path: Path) -> list[dict]:
