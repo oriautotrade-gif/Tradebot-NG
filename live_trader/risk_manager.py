@@ -69,7 +69,8 @@ class RiskManager:
             return capital / self.settings.max_concurrent_positions
         return capital / self.settings.max_daily_stocks
 
-    def plan_entry(self, price: float, available_capital: float) -> EntryPlan:
+    def plan_entry(self, price: float, available_capital: float, ceiling: float = math.inf) -> EntryPlan:
+        """Size = available capital / slots, then no more than `ceiling` (the broker's margin cap)."""
         if self.trading_halted or self.entries_halted:
             return EntryPlan(False, "halted", 0.0, 0.0)
         if self.open_positions >= self.settings.max_concurrent_positions:
@@ -78,7 +79,7 @@ class RiskManager:
             return EntryPlan(False, "max_trades_per_day", 0.0, 0.0)
         if price <= 0:
             return EntryPlan(False, "price", 0.0, 0.0)
-        notional = self.allocation(available_capital)
+        notional = min(self.allocation(available_capital), max(float(ceiling), 0.0))
         if notional < self.settings.min_position_value_usd:
             return EntryPlan(False, "min_position_value_usd", 0.0, notional)
         qty = math.floor(notional / price)

@@ -285,7 +285,7 @@ def test_size_follows_live_equity_and_margin_rules():
 
     quotes = _quotes([(5, 0, 100.40, 100.45), (5, 1, 100.40, 100.45), (6, 0, 99.00, 99.10), (6, 1, 99.00, 99.10)])
     equity = 44_026.01
-    full = SimAccount(equity=equity, planned_capital=100_000.0, margin={"NVDA": {"long": 1.0, "short": 1.0}})
+    full = SimAccount(equity=equity, margin={"NVDA": {"long": 1.0, "short": 1.0}})
     trades = simulate_symbol(_session_bars(), quotes, _params(), _physics(), SETTINGS, "NVDA", DAY, account=full)
     assert trades[0].qty == math.floor(equity * 0.98 / 1.03 / 100.45)
     looked_up = []
@@ -294,10 +294,15 @@ def test_size_follows_live_equity_and_margin_rules():
         looked_up.append(symbol)
         return {"long": 0.3, "short": 0.3}
 
-    marginable = SimAccount(equity=equity, planned_capital=100_000.0, lookup=lookup)
+    marginable = SimAccount(equity=equity, lookup=lookup)
     trades = simulate_symbol(_session_bars(), quotes, _params(), _physics(), SETTINGS, "NVDA", DAY, account=marginable)
-    assert trades[0].qty == math.floor(equity * 0.98 / 100.45)
+    assert trades[0].qty == math.floor(equity / 100.45)
     assert looked_up == ["NVDA"]
+
+    four = SETTINGS.model_copy(update={"max_concurrent_positions": 4})
+    split = SimAccount(equity=equity, margin={"NVDA": {"long": 1.0, "short": 1.0}})
+    trades = simulate_symbol(_session_bars(), quotes, _params(), _physics(), four, "NVDA", DAY, account=split)
+    assert trades[0].qty == math.floor(equity / 4 / 100.45)
 
     from optimizer.simulator import SessionLane, simulate_session
 

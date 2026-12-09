@@ -379,7 +379,6 @@ def build_traders(rows: list[dict], settings: Settings, risk: RiskManager, clien
                 params,
                 db_path=db_path,
                 log_dir=log_dir,
-                allocated_capital=row.get("allocated_capital"),
                 margin_requirement=margin_requirement(client, row["symbol"], log_dir),
             )
         )

@@ -114,24 +114,12 @@ def latest_bar_levels(
     return prev_high, prev_low, rvol
 
 
-def allocated_capital_for(planned: float | None, equity: float) -> float:
-    """The watchlist allocation, never more than Alpaca accepts for a full-equity market order."""
-    planned_value = float(planned) if planned is not None else equity
-    return min(planned_value, equity * BUYING_POWER_BUFFER) if equity > 0 else planned_value
-
-
-def margin_capped_capital(
-    side: str,
-    available_capital: float,
-    margin_requirement: dict[str, float] | None,
-    equity: float,
-) -> float:
-    """The most Alpaca will accept for this side, given the symbol's margin requirement."""
+def margin_ceiling(side: str, margin_requirement: dict[str, float] | None, equity: float) -> float:
+    """The most Alpaca accepts for one market order on this side: equity × 0.98 / (1.03 × requirement)."""
     requirement = (margin_requirement or {}).get(side)
     if not requirement or requirement <= 0 or equity <= 0:
-        return available_capital
-    ceiling = equity * BUYING_POWER_BUFFER / (MARKET_ORDER_BUFFER * requirement)
-    return min(float(available_capital), ceiling)
+        return math.inf
+    return equity * BUYING_POWER_BUFFER / (MARKET_ORDER_BUFFER * requirement)
 
 
 def params_from_json(payload: str | None) -> TradeParams:
@@ -198,7 +186,6 @@ class SymbolTrader:
         db_path: Path | None = None,
         log_dir: Path | None = None,
         max_spread_pct: float | None = None,
-        allocated_capital: float | None = None,
         margin_requirement: dict[str, float] | None = None,
     ) -> None:
         self.symbol = symbol.upper()
@@ -234,7 +221,6 @@ class SymbolTrader:
         self.prev_high: float | None = None
         self.prev_low: float | None = None
         self.rvol: float | None = None
-        self.allocated_capital = allocated_capital_for(allocated_capital, float(getattr(risk, "start_equity", 0.0) or 0.0))
         self.opening_bar_seen = False
         self.entry_order_id: str | None = None
         self.exit_order_id: str | None = None
@@ -266,7 +252,11 @@ class SymbolTrader:
         if move_exceeds(bid, ask, day_open, self.params.overextension_pct, swing):
             self._reject("overextension", now)
             return False
-        plan = self.risk.plan_entry(ask if side == "long" else bid, self.entry_capital(side, available_capital))
+        plan = self.risk.plan_entry(
+            ask if side == "long" else bid,
+            available_capital,
+            margin_ceiling(side, self.margin_requirement, self.available_cash()),
+        )
         if not plan.allowed:
             self._reject(plan.reason, now)
             return False
@@ -291,10 +281,9 @@ class SymbolTrader:
         self._signal("entry signal", {"side": side, "qty": plan.qty})
         return True
 
-    def entry_capital(self, side: str, available_capital: float) -> float:
-        """The most Alpaca will accept for this side, given the symbol's margin requirement."""
-        equity = float(getattr(self.risk, "equity", 0.0) or getattr(self.risk, "start_equity", 0.0) or 0.0)
-        return margin_capped_capital(side, available_capital, self.margin_requirement, equity)
+    def available_cash(self) -> float:
+        """Account equity at the open (cash while flat). Short proceeds would inflate Alpaca's cash field."""
+        return float(getattr(self.risk, "equity", 0.0) or getattr(self.risk, "start_equity", 0.0) or 0.0)
 
     def on_order_update(
         self,
@@ -400,7 +389,7 @@ class SymbolTrader:
         side = _signal(bid, ask, self.prev_high, self.prev_low, self.rvol, self.day_open, self.params)
         if side is None:
             return False
-        return self.request_entry(side, bid, ask, self.day_open, self.allocated_capital, now)
+        return self.request_entry(side, bid, ask, self.day_open, self.available_cash(), now)
 
     def _entry_window(self, now: datetime) -> bool:
         tz = ZoneInfo(self.settings.trading_hours.timezone)

@@ -21,7 +21,7 @@ import pandas as pd
 
 from config.config_manager import Settings
 from live_trader.risk_manager import RiskManager
-from live_trader.symbol_trader import allocated_capital_for, margin_capped_capital, move_exceeds, spread_pct
+from live_trader.symbol_trader import margin_ceiling, move_exceeds, spread_pct
 
 TIMEFRAMES = {"3m": 3, "4m": 4, "5m": 5, "10m": 10, "rolling_5m": 5}
 DEFAULT_SIM_EQUITY = 100_000.0
@@ -57,10 +57,9 @@ class SimPhysics:
 
 @dataclass
 class SimAccount:
-    """The account as the live engine sees it at the open: equity, watchlist allocation, margin per symbol."""
+    """The account as the live engine sees it at the open: equity and margin per symbol."""
 
     equity: float = DEFAULT_SIM_EQUITY
-    planned_capital: float | None = None
     margin: dict[str, dict[str, float] | None] = field(default_factory=dict)
     lookup: Callable[[str], dict[str, float] | None] | None = None
 
@@ -148,12 +147,11 @@ def simulate_session(
     tz = ZoneInfo(settings.trading_hours.timezone)
     clock = _Clock(settings, physics, day, tz)
     risk = RiskManager(settings, account.equity)
-    allocated = allocated_capital_for(account.planned_capital, account.equity)
     states = []
     for lane in lanes:
         if lane.params.timeframe not in TIMEFRAMES:
             raise ValueError(f"unsupported timeframe: {lane.params.timeframe}")
-        state = _lane_state(lane, settings, tz, day, allocated)
+        state = _lane_state(lane, settings, tz, day)
         if state is not None:
             states.append(state)
     session = SimSession([], {})
@@ -219,7 +217,7 @@ class _Clock:
         self.max_spread_pct = settings.target_dna_profile.max_spread_pct
 
 
-def _lane_state(lane: SessionLane, settings: Settings, tz: ZoneInfo, day: date, allocated: float) -> dict | None:
+def _lane_state(lane: SessionLane, settings: Settings, tz: ZoneInfo, day: date) -> dict | None:
     bars = _prepare(lane.bars, tz)
     quotes = _prepare(lane.quotes, tz)
     if bars.empty or quotes.empty:
@@ -244,7 +242,6 @@ def _lane_state(lane: SessionLane, settings: Settings, tz: ZoneInfo, day: date, 
         "day_open": float(first["open"]),
         "opening_bar": int(first["timestamp"].hour * 60 + first["timestamp"].minute) == SESSION_OPEN_MINUTE,
         "entry_after": session_open + timedelta(minutes=lane.params.open_buffer_mins),
-        "allocated": allocated,
         "position": None,
         "pending_entry": None,
         "pending_exit": None,
@@ -299,8 +296,7 @@ def _step(state, now, bid, ask, index, clock: _Clock, risk: RiskManager, account
     if side == "short" and requirement is not None and requirement.get("shortable") is False:
         _reject(state, "not_shortable", now)
         return
-    capital = margin_capped_capital(side, state["allocated"], requirement, risk.equity)
-    plan = risk.plan_entry(ask if side == "long" else bid, capital)
+    plan = risk.plan_entry(ask if side == "long" else bid, risk.equity, margin_ceiling(side, requirement, risk.equity))
     if not plan.allowed:
         _reject(state, plan.reason, now)
         return

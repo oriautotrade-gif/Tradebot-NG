@@ -559,9 +559,8 @@ def test_broker_rejection_backs_off_and_size_fits_the_account(tmp_path: Path):
         TradeParams(),
         db_path=tmp_path / "phase4.db",
         log_dir=tmp_path,
-        allocated_capital=100_000,
     )
-    assert trader.allocated_capital == pytest.approx(45_041.96 * 0.98)
+    assert trader.available_cash() == pytest.approx(45_041.96)
     _prime_minutes(trader)
     engine = _engine_for(trader, risk, tmp_path)
     for second in range(5):
@@ -669,7 +668,7 @@ def test_a_full_margin_symbol_is_sized_inside_alpaca_buying_power(tmp_path: Path
         log_dir=tmp_path,
         margin_requirement={"long": 1.0, "short": 1.0},
     )
-    assert full.request_entry("long", 92.48, 92.54, 92.5, full.allocated_capital, DAY)
+    assert full.request_entry("long", 92.48, 92.54, 92.5, full.available_cash(), DAY)
     assert full.qty * 92.54 * MARKET_ORDER_BUFFER <= equity
     assert full.qty == 452
 
@@ -683,8 +682,26 @@ def test_a_full_margin_symbol_is_sized_inside_alpaca_buying_power(tmp_path: Path
         log_dir=tmp_path,
         margin_requirement={"long": 0.3, "short": 0.3},
     )
-    assert marginable.request_entry("short", 26.68, 26.69, 26.7, marginable.allocated_capital, DAY)
-    assert marginable.qty == 1617
+    assert marginable.request_entry("short", 26.68, 26.69, 26.7, marginable.available_cash(), DAY)
+    assert marginable.qty == 1650
+
+    four = SETTINGS.model_copy(update={"max_concurrent_positions": 4})
+    for symbol, requirement, side, bid, ask, qty in (
+        ("IBIT", 0.3, "short", 26.68, 26.69, 412),
+        ("NBIS", 1.0, "long", 92.48, 92.54, 118),
+    ):
+        slot = SymbolTrader(
+            symbol,
+            four,
+            RiskManager(four, equity),
+            Broker(),
+            TradeParams(),
+            db_path=tmp_path / "phase4.db",
+            log_dir=tmp_path,
+            margin_requirement={"long": requirement, "short": requirement},
+        )
+        assert slot.request_entry(side, bid, ask, (bid + ask) / 2, slot.available_cash(), DAY)
+        assert slot.qty == qty
 
     class Assets:
         def get_asset(self, symbol):

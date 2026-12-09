@@ -296,6 +296,7 @@ def run_trainer(
                 review,
                 settings,
                 params_by_symbol=params_by_symbol,
+                equity=account.equity,
             )
         analyst_source = review.source
     else:
@@ -386,9 +387,8 @@ def _session_lanes(loaded, day, kept, candidates) -> list[SessionLane] | None:
 
 def _sim_account(settings: Settings, debug: bool, log_dir: Path | None) -> SimAccount:
     """Paper equity and each name's Alpaca margin, as the engine reads them at start. Debug stays offline."""
-    planned = _allocation(settings)
     if debug:
-        return SimAccount(equity=PAPER_NOTIONAL, planned_capital=planned)
+        return SimAccount(equity=PAPER_NOTIONAL)
     try:
         from alpaca.trading.client import TradingClient
         from dotenv import dotenv_values
@@ -412,7 +412,7 @@ def _sim_account(settings: Settings, debug: bool, log_dir: Path | None) -> SimAc
                 found["shortable"] = True
             return found
 
-        return SimAccount(equity=equity, planned_capital=planned, lookup=lookup)
+        return SimAccount(equity=equity, lookup=lookup)
     except Exception as exc:
         emit_log(
             "optimizer",
@@ -423,7 +423,6 @@ def _sim_account(settings: Settings, debug: bool, log_dir: Path | None) -> SimAc
         )
         return SimAccount(
             equity=PAPER_NOTIONAL,
-            planned_capital=planned,
             lookup=lambda _symbol: {"long": 1.0, "short": 1.0},
         )
 
@@ -727,8 +726,9 @@ def _save_watchlist(
     review,
     settings: Settings,
     params_by_symbol: dict | None = None,
+    equity: float = PAPER_NOTIONAL,
 ) -> None:
-    allocated = _allocation(settings)
+    allocated = _allocation(settings, equity)
     by_symbol = {hit.symbol: hit for hit in screened}
     kept = [str(symbol) for symbol in symbols]
     conn = connect(db_path) if db_path is not None else connect()
@@ -771,10 +771,11 @@ def _save_watchlist(
         conn.close()
 
 
-def _allocation(settings: Settings) -> float:
+def _allocation(settings: Settings, equity: float = PAPER_NOTIONAL) -> float:
+    """The per-slot cash before the margin cap, as RiskManager.allocation computes it live."""
     if settings.capital_allocation_mode == "dynamic_concurrent":
-        return PAPER_NOTIONAL / settings.max_concurrent_positions
-    return PAPER_NOTIONAL / settings.max_daily_stocks
+        return equity / settings.max_concurrent_positions
+    return equity / settings.max_daily_stocks
 
 
 def _midpoint_params(settings: Settings) -> dict:
