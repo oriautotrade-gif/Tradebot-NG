@@ -86,9 +86,14 @@
         </select>
         <select id="trade" class="bg-slate-900 border border-slate-700 rounded px-2 py-1" title="Trade to draw. Entry, exit, bid, ask, and the stepped stop come from the saved fill."></select>
         <div id="frames" class="flex gap-1" title="Candle width in minutes. Prices are US dollars. Bid and ask are sampled onto those candles, not drawn once per second."></div>
+        <div class="flex gap-1" title="Zoom the time axis. The mouse wheel and the slider under the chart zoom too.">
+          <button id="zoom-in" class="px-2 py-1 rounded bg-slate-800" title="Show fewer candles around the middle of the view.">Zoom in</button>
+          <button id="zoom-out" class="px-2 py-1 rounded bg-slate-800" title="Show more candles around the middle of the view.">Zoom out</button>
+          <button id="zoom-reset" class="px-2 py-1 rounded bg-slate-800" title="Show the whole session again.">Reset zoom</button>
+        </div>
       </div>
       <p id="chart-note" class="text-sm text-amber-300 mb-2" title="Why the chart is empty, or which symbol and bar size are drawn."></p>
-      <div id="tv" class="h-[480px] bg-slate-900 rounded" title="Five-minute candles by default, or the width you pick. Bid, ask, entry, exit, and the stepped stop share that scale. Hover shows open, high, low, close, bid, and ask in US dollars."></div>
+      <div id="tv" class="h-[480px] bg-slate-900 rounded" title="Five-minute candles by default, or the width you pick. Bid, ask, entry, exit, and the stepped stop share that scale. The lighter band is the time the trade was open. Hover shows open, high, low, close, bid, and ask in US dollars. Scroll or drag the slider to zoom."></div>
     </section>
     <section id="dna" class="hidden">
       <div id="dna-conclusion" class="mb-4 bg-slate-900 rounded p-3" title="What the last DNA calibration wrote: the targets and the floors every later pick uses.">
@@ -546,6 +551,39 @@
       if (value == null || Number.isNaN(Number(value))) return "—";
       return Number(value).toFixed(2);
     }
+    function openBand(span, candles, labels, minutes) {
+      if (!span || span.start == null || !candles.length) return [];
+      const width = minutes * 60;
+      const end = span.end == null ? candles[candles.length - 1].time + width : span.end;
+      const inside = [];
+      candles.forEach((candle, index) => {
+        if (candle.time + width > span.start && candle.time <= end) inside.push(index);
+      });
+      if (!inside.length) return [];
+      return [[
+        { name: "Trade open", xAxis: labels[inside[0]] },
+        { xAxis: labels[inside[inside.length - 1]] }
+      ]];
+    }
+    function zoomBy(factor) {
+      if (!priceChart) return;
+      const option = priceChart.getOption();
+      const zoom = (option.dataZoom || [])[0] || {};
+      const start = zoom.start == null ? 0 : zoom.start;
+      const end = zoom.end == null ? 100 : zoom.end;
+      const middle = (start + end) / 2;
+      const half = Math.min(50, Math.max(1, ((end - start) / 2) * factor));
+      let from = middle - half;
+      let to = middle + half;
+      if (from < 0) { to -= from; from = 0; }
+      if (to > 100) { from -= to - 100; to = 100; }
+      priceChart.dispatchAction({ type: "dataZoom", start: Math.max(0, from), end: Math.min(100, to) });
+    }
+    document.getElementById("zoom-in").addEventListener("click", () => zoomBy(0.5));
+    document.getElementById("zoom-out").addEventListener("click", () => zoomBy(2));
+    document.getElementById("zoom-reset").addEventListener("click", () => {
+      if (priceChart) priceChart.dispatchAction({ type: "dataZoom", start: 0, end: 100 });
+    });
     function renderChart(data) {
       const host = document.getElementById("tv");
       if (!priceChart) priceChart = echarts.init(host);
@@ -592,7 +630,11 @@
             ].join("<br>");
           }
         },
-        grid: { left: 56, right: 24, top: 36, bottom: 40 },
+        grid: { left: 56, right: 24, top: 36, bottom: 72 },
+        dataZoom: [
+          { type: "inside", xAxisIndex: 0, start: 0, end: 100 },
+          { type: "slider", xAxisIndex: 0, start: 0, end: 100, height: 20, bottom: 12, textStyle: { color: "#94a3b8" } }
+        ],
         xAxis: { type: "category", data: labels, axisLabel: { color: "#94a3b8" } },
         yAxis: { scale: true, axisLabel: { color: "#94a3b8" } },
         series: [
@@ -602,7 +644,13 @@
             barWidth: "70%",
             data: candles.map((candle) => [candle.open, candle.close, candle.low, candle.high]),
             itemStyle: { color: "#26a69a", color0: "#ef5350", borderColor: "#26a69a", borderColor0: "#ef5350" },
-            markPoint: { symbolSize: 42, data: marks }
+            markPoint: { symbolSize: 42, data: marks },
+            markArea: {
+              silent: true,
+              itemStyle: { color: "rgba(226, 232, 240, 0.08)" },
+              label: { color: "#cbd5e1", position: "insideTop" },
+              data: openBand(data.open_window, candles, labels, minutes)
+            }
           },
           { name: "Bid", type: "line", showSymbol: false, data: bid, lineStyle: { color: "#60a5fa", width: 1 } },
           { name: "Ask", type: "line", showSymbol: false, data: ask, lineStyle: { color: "#c084fc", width: 1 } },
@@ -668,7 +716,7 @@
       min_position_value_usd: "Smallest order size, in US dollars.",
       max_daily_stocks: "How many names the optimizer keeps once each has cleared 0.5% of entry notional. A count.",
       max_concurrent_positions: "How many positions may be open at once. A count.",
-      capital_allocation_mode: "dynamic_concurrent splits buying power across open slots. fixed_per_stock uses a set dollar amount per name.",
+      capital_allocation_mode: "How cash is split across entries. The margin cap applies after the split.",
       trading_hours: "The clock window when the bot may trade.",
       "trading_hours.start": "Session open, 24-hour HH:MM in the timezone below.",
       "trading_hours.end": "Session close, 24-hour HH:MM. Positions are flattened at 15:55 before this.",
@@ -706,6 +754,7 @@
       return HINTS[path] || ("Setting " + path + ".");
     }
     let settingsPayload = null;
+    let settingChoices = {};
     function dnaNumber(value, digits) {
       if (value == null || value === "" || Number.isNaN(Number(value))) return "";
       return Number(value).toLocaleString("en-US", {maximumFractionDigits: digits, minimumFractionDigits: digits});
@@ -771,7 +820,7 @@
       }
     }
     async function loadSettings() {
-      settingsPayload = await get("/api/settings");
+      [settingsPayload, settingChoices] = await Promise.all([get("/api/settings"), get("/api/settings/choices")]);
       const form = document.getElementById("settings-form");
       form.innerHTML = "";
       Object.keys(settingsPayload).forEach((key) => form.appendChild(field(key, settingsPayload[key])));
@@ -801,6 +850,7 @@
       label.textContent = path;
       const hint = describe(path);
       label.title = hint;
+      if (settingChoices[path]) return choiceControl(label, path, value, hint, settingChoices[path]);
       const input = document.createElement("input");
       input.dataset.path = path;
       input.title = hint;
@@ -819,15 +869,44 @@
       label.appendChild(input);
       return label;
     }
+    function choiceControl(label, path, value, hint, choice) {
+      const chosen = new Set(Array.isArray(value) ? value : [value]);
+      const select = document.createElement("select");
+      select.dataset.path = path;
+      select.multiple = choice.multiple;
+      if (choice.multiple) select.size = choice.values.length;
+      select.className = "mt-1 w-full bg-slate-950 border border-slate-700 rounded px-2 py-1";
+      select.title = [hint].concat(choice.values.map((item) => item.value + ": " + item.help)).join("\n");
+      choice.values.forEach((item) => {
+        const option = document.createElement("option");
+        option.value = item.value;
+        option.textContent = item.value;
+        option.title = item.help;
+        option.selected = chosen.has(item.value);
+        select.appendChild(option);
+      });
+      const meaning = document.createElement("span");
+      meaning.className = "block mt-1 text-xs text-slate-400 choice-help";
+      const explain = () => {
+        const picked = choice.values.filter((item) => Array.from(select.selectedOptions).some((option) => option.value === item.value));
+        meaning.textContent = picked.map((item) => item.value + ": " + item.help).join(" ") || "Pick at least one value.";
+      };
+      select.addEventListener("change", explain);
+      explain();
+      label.appendChild(select);
+      label.appendChild(meaning);
+      return label;
+    }
     function collect(source) {
       const next = JSON.parse(JSON.stringify(source));
-      document.querySelectorAll("#settings-form input").forEach((input) => {
+      document.querySelectorAll("#settings-form input, #settings-form select").forEach((input) => {
         const parts = input.dataset.path.split(".");
         let cursor = next;
         for (let i = 0; i < parts.length - 1; i += 1) cursor = cursor[parts[i]];
         const leaf = parts[parts.length - 1];
         const original = cursor[leaf];
-        if (typeof original === "boolean") cursor[leaf] = input.checked;
+        if (input.tagName === "SELECT" && input.multiple) cursor[leaf] = Array.from(input.selectedOptions).map((option) => option.value);
+        else if (typeof original === "boolean") cursor[leaf] = input.checked;
         else if (Array.isArray(original)) cursor[leaf] = input.value.split(",").map((item) => item.trim()).filter(Boolean);
         else if (typeof original === "number") cursor[leaf] = Number(input.value);
         else if (original && typeof original === "object") cursor[leaf] = JSON.parse(input.value || "{}");

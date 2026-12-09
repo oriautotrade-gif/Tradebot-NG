@@ -17,7 +17,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import ValidationError
 
-from config.config_manager import DEFAULT_SETTINGS_PATH, Settings, load_settings, save_settings
+from config.config_manager import DEFAULT_SETTINGS_PATH, Settings, load_settings, save_settings, setting_choices
 from db.database import DEFAULT_DB_PATH, connect
 from live_trader.engine import HALT_PATH, LIQUIDATE_AT, LIVE_KEY, LIVE_SECRET, PAPER_KEY, PAPER_SECRET, session_is_open
 
@@ -134,6 +134,10 @@ def create_app(
     @app.get("/api/settings")
     def get_settings():
         return load_settings(app.state.settings_path).model_dump()
+
+    @app.get("/api/settings/choices")
+    def get_setting_choices():
+        return setting_choices()
 
     @app.post("/api/settings")
     def post_settings(body: dict):
@@ -1167,7 +1171,20 @@ def _chart_data(app: FastAPI, trade_id: str, timeframe: str | None) -> dict:
         "ask": ask,
         "stops": stops,
         "markers": markers,
+        "open_window": {"start": _unix_or_none(trade["entry_time"]), "end": _unix_or_none(trade["exit_time"])},
     }
+
+
+def _unix_or_none(value) -> int | None:
+    if value in (None, ""):
+        return None
+    try:
+        stamp = pd.Timestamp(value)
+    except (TypeError, ValueError):
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.tz_localize("UTC")
+    return int(stamp.timestamp())
 
 
 def _ohlcv(frame: pd.DataFrame, minutes: int) -> pd.DataFrame:

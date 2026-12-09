@@ -196,6 +196,42 @@ class Settings(BaseModel):
         return _clean_symbols(value)
 
 
+TIMEFRAME_HELP = {
+    "3m": "Breakout levels are the high and low of the previous completed 3-minute bar.",
+    "4m": "Breakout levels are the high and low of the previous completed 4-minute bar.",
+    "5m": "Breakout levels are the high and low of the previous completed 5-minute bar.",
+    "10m": "Breakout levels are the high and low of the previous completed 10-minute bar.",
+    "rolling_5m": "Breakout levels are the high and low of the last five 1-minute bars, updated every minute.",
+}
+
+# Every enumerated setting the dashboard edits: dotted path -> allowed value -> what it does.
+# Keys must match the Literal types and ALLOWED_TIMEFRAMES exactly.
+SETTING_CHOICES: dict[str, dict[str, str]] = {
+    "trading_environment": {
+        "paper": "Orders go to the Alpaca paper account; no real money moves.",
+        "live": "Orders go to the Alpaca live account with real money. Saving asks twice and restarts the engine.",
+    },
+    "capital_allocation_mode": {
+        "dynamic_concurrent": "Each entry gets the cash divided by max_concurrent_positions "
+        "(1 slot uses all of it), then the margin cap.",
+        "fixed_per_stock": "Each entry gets the cash divided by max_daily_stocks, "
+        "whether or not other positions are open, then the margin cap.",
+    },
+    "optimizer_bounds.timeframe_options": TIMEFRAME_HELP,
+}
+MULTI_CHOICE_SETTINGS = frozenset({"optimizer_bounds.timeframe_options"})
+
+
+def setting_choices() -> dict[str, dict]:
+    return {
+        path: {
+            "multiple": path in MULTI_CHOICE_SETTINGS,
+            "values": [{"value": value, "help": text} for value, text in meanings.items()],
+        }
+        for path, meanings in SETTING_CHOICES.items()
+    }
+
+
 def _minutes(value: str) -> int:
     hour, minute = value.split(":")
     return int(hour) * 60 + int(minute)

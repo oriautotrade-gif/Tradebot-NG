@@ -305,6 +305,10 @@ def test_chart_uses_the_snapshot_timeframe_and_stepped_stop(tmp_path: Path):
     assert [point["value"] for point in payload["stops"]][:1] == [9.5]
     assert payload["stops"][-1]["value"] == 10.4
     assert len(payload["markers"]) == 2
+    assert payload["open_window"] == {
+        "start": int(start.timestamp()),
+        "end": int((start + pd.Timedelta(minutes=5)).timestamp()),
+    }
     override = client.get("/api/chart-data", params={"trade_id": "t1", "timeframe": "1m"}).json()
     assert override["timeframe"] == "1m"
     assert len(override["candles"]) == 6
@@ -542,8 +546,48 @@ def test_simulation_days_default_to_ten_and_chart_uses_echarts(tmp_path: Path):
     assert "Strategy" in page
     for label in ("1m", "3m", "4m", "5m", "10m"):
         assert label in page
+    for marker in ('id="zoom-in"', 'id="zoom-out"', 'id="zoom-reset"', "markArea", "dataZoom", "Trade open"):
+        assert marker in page
     digest = hashlib.sha256(Path("config/settings.yaml").read_bytes()).hexdigest()
     assert digest == SETTINGS_HASH
+
+
+def test_every_enumerated_setting_is_a_combo_with_meanings(tmp_path: Path):
+    import typing
+
+    from pydantic import BaseModel
+
+    from config.config_manager import ALLOWED_TIMEFRAMES, SETTING_CHOICES, Settings
+
+    def literals(model, prefix=""):
+        found = {}
+        for name, info in model.model_fields.items():
+            path = prefix + name
+            annotation = info.annotation
+            if typing.get_origin(annotation) is typing.Literal:
+                found[path] = list(typing.get_args(annotation))
+            elif isinstance(annotation, type) and issubclass(annotation, BaseModel):
+                found.update(literals(annotation, path + "."))
+        return found
+
+    expected = literals(Settings)
+    expected["optimizer_bounds.timeframe_options"] = list(ALLOWED_TIMEFRAMES)
+    assert {path: list(meanings) for path, meanings in SETTING_CHOICES.items()} == expected
+    for meanings in SETTING_CHOICES.values():
+        assert all(text.strip() for text in meanings.values())
+
+    client = _client(tmp_path, {}, lambda: None)
+    choices = client.get("/api/settings/choices").json()
+    mode = choices["capital_allocation_mode"]
+    assert mode["multiple"] is False
+    assert [item["value"] for item in mode["values"]] == ["dynamic_concurrent", "fixed_per_stock"]
+    assert "max_concurrent_positions" in mode["values"][0]["help"]
+    assert "max_daily_stocks" in mode["values"][1]["help"]
+    assert choices["optimizer_bounds.timeframe_options"]["multiple"] is True
+    page = client.get("/").text
+    assert "/api/settings/choices" in page
+    assert "choiceControl" in page
+    assert "#settings-form select" in page
 
 
 def test_optimizer_results_group_the_latest_backtest(tmp_path: Path):
