@@ -87,6 +87,11 @@ EXPECTED_COLUMNS = {
         "parameter_adjustments_json",
         "applied_automatically",
     ],
+    "live_monitor_state": [
+        "symbol",
+        "updated_at",
+        "payload_json",
+    ],
     "symbol_execution_stats": [
         "symbol",
         "total_live_trades",

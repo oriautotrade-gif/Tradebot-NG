@@ -57,6 +57,14 @@
   </div>
   <main class="p-4">
     <section id="monitor" class="grid md:grid-cols-2 gap-3">
+      <article class="bg-slate-900 rounded p-3 md:col-span-2" title="Live quote levels and entry or exit rules from the trading engine. Refreshes every few seconds.">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+          <h2 class="font-semibold" title="Bid, ask, spread, volume, and what must pass before the engine can enter or exit.">Symbol live levels</h2>
+          <p id="live-monitor-meta" class="text-xs text-slate-400" title="When the engine last wrote these numbers and whether the feed is active.">Loading</p>
+        </div>
+        <p id="live-monitor-banner" class="text-sm text-slate-400 mb-2 hidden" title="Explains missing data when the engine has not published yet."></p>
+        <div id="live-monitor-symbols" class="flex flex-col gap-3" title="One card per watchlist symbol."></div>
+      </article>
       <article class="bg-slate-900 rounded p-3" title="Names chosen for today and their DNA similarity, from 0 to 100. This card does not show profit."><h2 class="font-semibold mb-2" title="Names chosen for today and their DNA similarity, from 0 to 100. This card does not show profit.">Watchlist</h2><div id="card-watchlist" class="text-sm text-slate-300" title="Each name is followed by its DNA similarity score, 0 to 100. Not a profit figure.">Loading</div></article>
       <article class="bg-slate-900 rounded p-3" title="Sum of today's closed paper and live profit in US dollars. Percent uses entry notional and stays blank if any of those trades is missing a quantity."><h2 class="font-semibold mb-2" title="Today's closed paper and live profit in US dollars, then percent of entry notional.">Daily PnL</h2><div id="card-pnl" class="text-sm text-slate-300" title="Dollar profit, then percent of entry price times quantity. Percent is blank when quantity is missing.">Loading</div></article>
       <article class="bg-slate-900 rounded p-3 md:col-span-2" title="Today's paper and live trades placed by the engine. Backtests are not listed here.">
@@ -280,6 +288,142 @@
         table.appendChild(line);
       });
       box.appendChild(table);
+    }
+    function pct4(value) {
+      if (value == null || Number.isNaN(Number(value))) return "";
+      return Number(value).toFixed(4) + "%";
+    }
+    function renderEntryChecks(title, block) {
+      const wrap = document.createElement("div");
+      const head = document.createElement("p");
+      head.className = "text-xs uppercase tracking-wide text-slate-500 mb-1";
+      head.textContent = title;
+      head.title = title === "Long entry" ? "Rules for buying when price breaks above the prior bar high." : "Rules for selling short when price breaks below the prior bar low.";
+      wrap.appendChild(head);
+      if (!block || !block.checks) {
+        const idle = document.createElement("p");
+        idle.className = "text-sm text-slate-400";
+        idle.textContent = "Levels not ready.";
+        wrap.appendChild(idle);
+        return wrap;
+      }
+      const list = document.createElement("ul");
+      list.className = "text-sm space-y-1";
+      block.checks.forEach((item) => {
+        const row = document.createElement("li");
+        row.title = item.detail || "";
+        const mark = item.pass ? "✓" : "✗";
+        row.className = item.pass ? "text-emerald-400" : "text-amber-300";
+        row.textContent = mark + " " + item.label + (item.pass ? "" : " — " + (item.detail || ""));
+        list.appendChild(row);
+      });
+      wrap.appendChild(list);
+      return wrap;
+    }
+    function renderLiveSymbolCard(sym) {
+      const card = document.createElement("article");
+      card.className = "border border-slate-800 rounded p-3 bg-slate-950/40";
+      const cur = sym.current || {};
+      const entry = sym.entry || {};
+      const header = document.createElement("div");
+      header.className = "flex flex-wrap items-baseline justify-between gap-2 mb-2";
+      const h = document.createElement("h3");
+      h.className = "text-lg font-semibold";
+      h.textContent = sym.symbol;
+      h.title = "Ticker on today's watchlist.";
+      const stamp = document.createElement("span");
+      stamp.className = "text-xs text-slate-500";
+      stamp.textContent = sym.updated_at ? "Engine " + nyClock(sym.updated_at) + " NY" : "";
+      stamp.title = "When the trading engine last wrote this card (New York clock).";
+      header.appendChild(h);
+      header.appendChild(stamp);
+      card.appendChild(header);
+      const quote = document.createElement("div");
+      quote.className = "grid sm:grid-cols-3 md:grid-cols-6 gap-2 text-sm mb-3";
+      const quoteFields = [
+        ["Bid", cur.bid, "Best price buyers are offering right now."],
+        ["Ask", cur.ask, "Best price sellers want right now."],
+        ["Last (mid)", cur.last, "Midpoint between bid and ask; used when there is no last sale."],
+        ["Spread", pct4(cur.spread_pct), "Bid–ask width as a percent of the mid. Must stay under the cap to enter."],
+        ["Day range", (cur.day_low != null && cur.day_high != null) ? money(cur.day_low) + " – " + money(cur.day_high) : "", "Lowest and highest trade so far in today's regular session."],
+        ["Day open", cur.day_open, "First regular-session open price today."],
+        ["Rel. volume", cur.relative_volume != null ? Number(cur.relative_volume).toFixed(2) : "", "Today's volume pace versus recent bars at this time of day."],
+        ["Need vol ≥", cur.min_relative_volume, "Minimum relative volume the strategy requires before an entry."],
+        ["Bar size", cur.timeframe, "Minute bar size used to build breakout levels."]
+      ];
+      quoteFields.forEach(([label, val, hint]) => {
+        const cell = document.createElement("div");
+        cell.title = hint;
+        cell.innerHTML = "<span class=\"text-slate-500\">" + label + "</span><br>" + (val === "" || val == null ? "—" : (typeof val === "number" ? (label.includes("Spread") || label.includes("Need") ? val : money(val)) : val));
+        quote.appendChild(cell);
+      });
+      card.appendChild(quote);
+      const status = document.createElement("p");
+      status.className = "text-sm font-medium text-slate-200 mb-1";
+      status.textContent = (entry.status || "Watching") + (entry.detail ? " — " + entry.detail : "");
+      status.title = "One-line summary of what the engine is waiting on or what blocks a trade.";
+      card.appendChild(status);
+      const triggers = document.createElement("p");
+      triggers.className = "text-xs text-slate-400 mb-2";
+      const lt = entry.long_trigger != null ? money(entry.long_trigger) : "—";
+      const st = entry.short_trigger != null ? money(entry.short_trigger) : "—";
+      const cap = entry.spread_cap_pct != null ? pct4(entry.spread_cap_pct) : "—";
+      const ext = entry.overextension_cap_pct != null ? pct4(entry.overextension_cap_pct) : "—";
+      triggers.textContent = "Long above " + lt + " · Short below " + st + " · Spread cap " + cap + " · Overextension cap " + ext;
+      triggers.title = "Breakout trigger prices from the latest completed bar, plus spread and overextension limits from the strategy.";
+      card.appendChild(triggers);
+      const grids = document.createElement("div");
+      grids.className = "grid md:grid-cols-2 gap-3";
+      grids.appendChild(renderEntryChecks("Long entry", entry.long));
+      grids.appendChild(renderEntryChecks("Short entry", entry.short));
+      card.appendChild(grids);
+      if (sym.exit) {
+        const ex = sym.exit;
+        const exitBox = document.createElement("div");
+        exitBox.className = "mt-3 pt-3 border-t border-slate-800 text-sm";
+        exitBox.title = "Open position management from the engine.";
+        const flat = ex.session_flatten ? nyClock(ex.session_flatten) : "15:55";
+        exitBox.innerHTML = "<p class=\"font-medium mb-1\">Open position</p>"
+          + "<p>Side " + ex.side + " · " + ex.qty + " shares · entry " + money(ex.entry_price) + "</p>"
+          + "<p>Stop now " + money(ex.stop_price) + (ex.pending_stop ? " (update pending)" : "") + "</p>"
+          + "<p title=\"Price must reach this level before the stop steps again.\">Next trail trigger " + (ex.next_trail_trigger_price != null ? money(ex.next_trail_trigger_price) : "—")
+          + " · step " + pct4(ex.trailing_step_pct) + " · steps armed " + ex.steps_armed + "</p>"
+          + "<p title=\"All open trades are flattened at this New York time.\">Session flatten " + flat + " NY</p>";
+        card.appendChild(exitBox);
+      }
+      return card;
+    }
+    async function loadLiveMonitor() {
+      const box = document.getElementById("live-monitor-symbols");
+      const meta = document.getElementById("live-monitor-meta");
+      const banner = document.getElementById("live-monitor-banner");
+      if (!box) return;
+      try {
+        const data = await get("/api/live/monitor");
+        const fetched = new Date();
+        const ageSec = data.newest_at ? Math.round((fetched.getTime() - new Date(data.newest_at).getTime()) / 1000) : null;
+        meta.textContent = data.feed_ok
+          ? "Updated " + (ageSec != null ? ageSec + "s ago" : "just now") + " · refreshed from engine"
+          : "No live feed";
+        meta.title = data.newest_at
+          ? "Engine snapshot at " + data.newest_at + ". Dashboard polls every 3 seconds."
+          : "The engine writes snapshots every 3 seconds while the market is open.";
+        if (!data.feed_ok && data.message) {
+          banner.textContent = data.message;
+          banner.classList.remove("hidden");
+        } else {
+          banner.classList.add("hidden");
+        }
+        box.innerHTML = "";
+        if (!data.symbols || !data.symbols.length) {
+          box.textContent = data.watchlist && data.watchlist.length ? "Waiting for the engine to publish levels…" : "No symbols on today's watchlist.";
+          return;
+        }
+        data.symbols.forEach((sym) => box.appendChild(renderLiveSymbolCard(sym)));
+      } catch (error) {
+        meta.textContent = "Live monitor failed to load";
+        box.textContent = "Could not load live levels.";
+      }
     }
     function setLight(id, text, tone, hint) {
       const node = document.getElementById(id);
@@ -1124,8 +1268,10 @@
       document.getElementById("app").classList.remove("hidden");
       show("monitor");
       refreshHeader();
+      loadLiveMonitor();
       loadPick();
       if (!window._dashTimer) window._dashTimer = setInterval(refreshHeader, 5000);
+      if (!window._liveMonitorTimer) window._liveMonitorTimer = setInterval(loadLiveMonitor, 3000);
       if (!window._optimizerTimer) window._optimizerTimer = setInterval(loadOptimizerResults, 2000);
     }
     startApp();

@@ -14,6 +14,7 @@ TABLES = (
     "trade_events",
     "daily_summary",
     "learning_journal",
+    "live_monitor_state",
     "symbol_execution_stats",
 )
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import threading
 import time as time_module
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -181,6 +181,7 @@ class LiveEngine:
         self.market_open = False
         self._seen_quotes: set[str] = set()
         self._seen_bars: set[str] = set()
+        self._monitor_next: datetime | None = None
 
     def subscribe(self) -> None:
         if not self.symbols:
@@ -317,6 +318,30 @@ class LiveEngine:
             )
             self.reconnect()
             self.watchdog.note_tick(now)
+        self._maybe_publish_monitor(now)
+
+    def _maybe_publish_monitor(self, now: datetime) -> None:
+        if not self.market_open:
+            return
+        tz = ZoneInfo(self.settings.trading_hours.timezone)
+        local = now.astimezone(tz) if now.tzinfo else now.replace(tzinfo=tz)
+        if self._monitor_next is None or local >= self._monitor_next:
+            self._monitor_next = local + timedelta(seconds=3)
+            db_path = next((trader.db_path for trader in self.traders if trader.db_path), None)
+            if db_path is None:
+                return
+            try:
+                from live_trader.monitor_snapshot import publish_monitor_state
+
+                publish_monitor_state(db_path, self.risk, self.traders, local)
+            except Exception as exc:
+                emit_log(
+                    "live_trader",
+                    "WARNING",
+                    "live monitor publish failed",
+                    context={"error": type(exc).__name__},
+                    log_dir=self.log_dir,
+                )
 
     def flatten_open(self, now: datetime, reason: str) -> int:
         """Market-close every open position and halt new entries. No limit orders."""

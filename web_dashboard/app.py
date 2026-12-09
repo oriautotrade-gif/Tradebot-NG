@@ -238,6 +238,18 @@ def create_app(
         day = datetime.now(ZoneInfo(settings.trading_hours.timezone)).date().isoformat()
         return {"day": day, "rows": _session_trades(app.state.db_path, day)}
 
+    @app.get("/api/live/monitor")
+    def live_monitor():
+        settings = load_settings(app.state.settings_path)
+        day = datetime.now(ZoneInfo(settings.trading_hours.timezone)).date().isoformat()
+        from live_trader.monitor_snapshot import load_monitor_state
+
+        symbols = [row["symbol"] for row in _watchlist(app.state.db_path, day)]
+        payload = load_monitor_state(app.state.db_path, symbols)
+        payload["day"] = day
+        payload["watchlist"] = symbols
+        return payload
+
     @app.get("/api/chart-data")
     def chart_data(trade_id: str, timeframe: str | None = None):
         return _chart_data(app, trade_id, timeframe)

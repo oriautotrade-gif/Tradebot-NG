@@ -70,6 +70,12 @@ CREATE TABLE IF NOT EXISTS learning_journal (
     applied_automatically INTEGER NOT NULL DEFAULT 0 CHECK (applied_automatically IN (0, 1))
 );
 
+CREATE TABLE IF NOT EXISTS live_monitor_state (
+    symbol TEXT PRIMARY KEY,
+    updated_at TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS symbol_execution_stats (
     symbol TEXT PRIMARY KEY,
     total_live_trades INTEGER,

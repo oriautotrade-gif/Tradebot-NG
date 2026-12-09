@@ -552,6 +552,48 @@ def test_live_monitor_trades_are_todays_paper_trades_only(tmp_path: Path):
     assert '["Mode", "paper, live, or backtest."]' not in page
 
 
+def test_live_monitor_api_returns_engine_snapshots(tmp_path: Path):
+    import json
+
+    day = datetime.now(ET).date().isoformat()
+    db = tmp_path / "phase6.db"
+    conn = connect(db)
+    conn.execute(
+        "INSERT INTO daily_watchlist (date, symbol, similarity_score) VALUES (?, 'IBIT', 88.0)",
+        (day,),
+    )
+    sample = {
+        "symbol": "IBIT",
+        "updated_at": f"{day}T15:00:00-05:00",
+        "current": {"bid": 50.1, "ask": 50.2, "last": 50.15, "spread_pct": 0.02},
+        "entry": {
+            "status": "Waiting for a long breakout",
+            "detail": "test",
+            "long": {"checks": [{"label": "Spread", "pass": True, "detail": ""}]},
+            "short": {"checks": []},
+        },
+        "exit": None,
+        "engine_state": "cooldown",
+    }
+    conn.execute(
+        """
+        INSERT INTO live_monitor_state (symbol, updated_at, payload_json)
+        VALUES ('IBIT', ?, ?)
+        """,
+        (sample["updated_at"], json.dumps(sample)),
+    )
+    conn.close()
+    client = _client(tmp_path, {}, lambda: None)
+    data = client.get("/api/live/monitor").json()
+    assert data["day"] == day
+    assert data["watchlist"] == ["IBIT"]
+    assert data["feed_ok"] is True
+    assert data["symbols"][0]["entry"]["status"] == "Waiting for a long breakout"
+    page = client.get("/").text
+    assert "Symbol live levels" in page
+    assert "loadLiveMonitor" in page
+
+
 def test_pnl_percent_is_blank_without_qty_and_controls_have_titles(tmp_path: Path):
     assert pnl_percent(10, 50, 4) == 5.0
     assert pnl_percent(10, 50, None) is None
