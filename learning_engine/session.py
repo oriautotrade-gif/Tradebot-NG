@@ -74,6 +74,7 @@ def _report() -> None:
     conn = connect()
     try:
         trades = _chart_trades(conn, day)
+        _fetch_missing(trades, day, now)
         bars, quotes = _cached_frames(trades, day)
         log_path = ROOT / "logs" / "errors_and_alerts.log"
         log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
@@ -120,6 +121,43 @@ def _chart_trades(conn, day) -> list[dict]:
         trade["stops"] = [(event["timestamp"], event["stop_price"]) for event in events]
         trades.append(trade)
     return trades
+
+
+def _fetch_missing(trades: list[dict], day, now: datetime, downloader_factory=None, log_dir: Path = ROOT / "logs") -> list[str]:
+    """Download the day's minute bars and 1-second quotes for traded names the cache lacks.
+
+    Nothing else downloads the session that just closed, so without this a traded
+    name has no chart in the email. A failure is logged and the report still goes out.
+    """
+    roots = _cache_roots()
+    missing = sorted(
+        {
+            trade["symbol"]
+            for trade in trades
+            if _find(roots, trade["symbol"], day.isoformat(), "bars") is None
+            or _find(roots, trade["symbol"], day.isoformat(), "quotes_1s") is None
+        }
+    )
+    if not missing:
+        return []
+    try:
+        if downloader_factory is None:
+            from data_engine.downloader import DataDownloader
+
+            downloader_factory = DataDownloader
+        downloader = downloader_factory(log_dir=log_dir)
+        sessions = [session for session in downloader.recent_sessions(1, now) if session.day == day]
+        if sessions:
+            downloader.ensure(missing, sessions)
+    except Exception as exc:
+        emit_log(
+            "learning",
+            "WARNING",
+            "eod chart data download failed",
+            context={"error": type(exc).__name__, "symbols": missing},
+            log_dir=log_dir,
+        )
+    return missing
 
 
 def _cached_frames(trades: list[dict], day) -> tuple[dict, dict]:

@@ -24,9 +24,12 @@ RESEND_URL = "https://api.resend.com/emails"
 DEFAULT_FROM = "onboarding@resend.dev"
 PROJECT_ENV = Path(__file__).resolve().parent.parent / ".env"
 INTERACTIVE_NAME = "interactive-report.html"
+# Inlined so the attachment renders from disk with no network; Apache 2.0, header kept.
+CHART_LIBRARY = Path(__file__).resolve().parent / "vendor" / "lightweight-charts.standalone.production.js"
 CHART_CDN = "https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"
 
 EOD_CLOCK = time(16, 10)
+CHART_TIMEZONE = "America/New_York"
 
 _BREAKDOWN_FIELDS = (
     ("adr_pct", re.compile(r"ADR\s+([0-9.]+)%")),
@@ -40,6 +43,12 @@ _CHART_SCRIPT = """
 (function () {
   if (typeof LightweightCharts === "undefined") return;
   var specs = __SPECS__;
+  var nyClock = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York", hour: "2-digit", minute: "2-digit", hour12: false
+  });
+  function clock(time) {
+    return nyClock.format(new Date(time * 1000));
+  }
   specs.forEach(function (spec) {
     var el = document.getElementById(spec.id);
     var legend = document.getElementById("legend-" + spec.id);
@@ -47,11 +56,12 @@ _CHART_SCRIPT = """
     var chart = LightweightCharts.createChart(el, {
       width: el.clientWidth || 900,
       height: 440,
-      layout: { background: { color: "#0f172a" }, textColor: "#e2e8f0" },
+      layout: { background: { color: "transparent" }, textColor: "#e2e8f0" },
       grid: { vertLines: { color: "#1e293b" }, horzLines: { color: "#1e293b" } },
       crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
       rightPriceScale: { borderColor: "#334155" },
-      timeScale: { borderColor: "#334155", timeVisible: true, secondsVisible: false },
+      timeScale: { borderColor: "#334155", timeVisible: true, secondsVisible: false, tickMarkFormatter: clock },
+      localization: { timeFormatter: clock },
       handleScroll: true,
       handleScale: true
     });
@@ -116,7 +126,42 @@ _CHART_SCRIPT = """
       if (askBar && askBar.value !== undefined) text += "  ask " + askBar.value;
       legend.textContent = text;
     });
-    chart.timeScale().fitContent();
+    var scale = chart.timeScale();
+    var band = document.getElementById("band-" + spec.id);
+    function placeBand() {
+      if (!band || !spec.open) return;
+      var first = scale.logicalToCoordinate(spec.open.from);
+      var last = scale.logicalToCoordinate(spec.open.to);
+      var next = scale.logicalToCoordinate(spec.open.to + 1);
+      if (first === null || last === null) return;
+      var half = next === null ? 0 : Math.abs(next - last) / 2;
+      var plotWidth = el.clientWidth - chart.priceScale("right").width();
+      var left = Math.max(first - half, 0);
+      var right = Math.min(last + half, plotWidth);
+      band.style.display = right > left ? "block" : "none";
+      band.style.left = left + "px";
+      band.style.width = Math.max(right - left, 0) + "px";
+      band.style.bottom = scale.height() + "px";
+    }
+    scale.subscribeVisibleLogicalRangeChange(placeBand);
+    scale.fitContent();
+    placeBand();
+    function zoom(factor) {
+      var range = scale.getVisibleLogicalRange();
+      if (!range) return;
+      var middle = (range.from + range.to) / 2;
+      var half = Math.max((range.to - range.from) * factor / 2, 3);
+      scale.setVisibleLogicalRange({ from: middle - half, to: middle + half });
+    }
+    var buttons = document.querySelectorAll('[data-chart="' + spec.id + '"]');
+    Array.prototype.forEach.call(buttons, function (button) {
+      button.addEventListener("click", function () {
+        var action = button.getAttribute("data-zoom");
+        if (action === "in") zoom(0.5);
+        else if (action === "out") zoom(2);
+        else scale.fitContent();
+      });
+    });
   });
 })();
 """
@@ -136,6 +181,7 @@ def render_trade_png(bars, trade: dict, path: Path, quotes=None) -> Path:
     import mplfinance as mpf
     import pandas as pd
     from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
 
     frame = bars.copy()
     frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True)
@@ -143,10 +189,13 @@ def render_trade_png(bars, trade: dict, path: Path, quotes=None) -> Path:
     ohlc = frame.rename(columns={"open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"})
     ohlc = ohlc[["Open", "High", "Low", "Close", "Volume"]]
     size = len(ohlc)
-    entry = _series(size, _nearest(ohlc.index, trade["entry_time"]), trade["entry_price"])
-    exit_ = _series(size, _nearest(ohlc.index, trade.get("exit_time")), trade.get("exit_price"))
-    stop = _stepped(ohlc.index, trade.get("stops") or [(ohlc.index[0], trade["entry_price"])])
+    entry_at = _nearest(ohlc.index, trade["entry_time"])
+    exit_at = _nearest(ohlc.index, trade.get("exit_time"))
+    entry = _series(size, entry_at, trade["entry_price"])
+    exit_ = _series(size, exit_at, trade.get("exit_price"))
+    stop = _stepped(ohlc.index, trade.get("stops") or [(ohlc.index[0], trade["entry_price"])], trade.get("exit_time"))
     bid_ask = _bid_ask_on_index(ohlc.index, quotes)
+    ohlc.index = ohlc.index.tz_convert(CHART_TIMEZONE).tz_localize(None)
     plots = [
         mpf.make_addplot(entry, type="scatter", marker="^", markersize=90, color="green"),
         mpf.make_addplot(exit_, type="scatter", marker="v", markersize=90, color="red"),
@@ -173,9 +222,14 @@ def render_trade_png(bars, trade: dict, path: Path, quotes=None) -> Path:
         figsize=(10, 6.2),
         warn_too_much_data=size + 1,
         datetime_format="%H:%M",
+        xlabel="New York time",
     )
     price_ax = axes[0]
+    if entry_at is not None:
+        last = exit_at if exit_at is not None else size - 1
+        price_ax.axvspan(entry_at - 0.5, last + 0.5, color="#cbd5e1", alpha=0.35, zorder=0, lw=0)
     handles = [
+        Patch(facecolor="#cbd5e1", alpha=0.6, label="trade open"),
         Line2D([0], [0], marker="^", color="none", markerfacecolor="green", markersize=9, label="entry"),
         Line2D([0], [0], marker="v", color="none", markerfacecolor="red", markersize=9, label="exit"),
         Line2D([0], [0], color="darkorange", lw=2, label="trailing stop"),
@@ -238,9 +292,10 @@ def build_html(
     shown = [_enrich(dict(item)) for item in watchlist]
     rows = "".join(_watchlist_row(item) for item in shown)
     audit_rows = "".join(
-        f"<tr><td>{_esc(item['symbol'])}</td><td>{_esc(item['mode'])}</td><td>{_esc(item['pnl_usd'])}</td></tr>"
+        f"<tr><td>{_esc(item['symbol'])}</td><td>{_esc(item['mode'])}</td><td>{_esc(item.get('trades'))}</td>"
+        f"<td>{_esc('not stored' if item['pnl_usd'] is None else _money(item['pnl_usd']))}</td></tr>"
         for item in audit
-    )
+    ) or f'<tr><td colspan="4">No closed trades on {_esc(day.isoformat())}.</td></tr>'
     lesson_items = "".join(f"<li>{_esc(lesson)}</li>" for lesson in lessons) or "<li>none</li>"
     parts = [
         f"<h1>EOD {day.isoformat()}</h1>",
@@ -254,12 +309,12 @@ def build_html(
         parts.append("<h2>Charts</h2>")
         parts.append(_image_html(images))
     if quote_notes:
-        parts.append("<h2>Quotes</h2>")
+        parts.append("<h2>Chart notes</h2>")
         parts.extend(f"<p>{_esc(note)}</p>" for note in quote_notes)
     parts.extend(
         [
             "<h2>Reality audit</h2>",
-            f"<table><tr><th>Symbol</th><th>Mode</th><th>PnL</th></tr>{audit_rows}</table>",
+            f"<table><tr><th>Symbol</th><th>Mode</th><th>Trades</th><th>PnL</th></tr>{audit_rows}</table>",
             "<h2>Log health</h2>",
             f"<p>broker errors {health['broker_errors']}; stalls {health['stalls']}</p>",
             f"<h2>Lessons</h2><ul>{lesson_items}</ul>",
@@ -280,16 +335,25 @@ def build_interactive_html(
     quotes_by_symbol: dict | None = None,
     quote_notes: list[str] | None = None,
 ) -> str:
-    """One browser file. Charts come from a CDN so this process does not load Plotly."""
+    """One self-contained browser file: the chart library is inlined, so it opens offline."""
     fragment = build_html(
         day, watchlist, audit, health, lessons, trades=trades, images=None, quote_notes=quote_notes
     )
     specs = _chart_specs(bars_by_symbol, chart_trades, quotes_by_symbol)
     blocks = []
     for spec in specs:
+        chart_id = _esc(spec["id"])
         blocks.append(
             f"<h3>{_esc(spec['symbol'])}</h3>"
-            f'<div id="{_esc(spec["id"])}" class="interactive-chart"></div>'
+            '<div class="zoom">'
+            f'<button type="button" data-chart="{chart_id}" data-zoom="in">Zoom in</button>'
+            f'<button type="button" data-chart="{chart_id}" data-zoom="out">Zoom out</button>'
+            f'<button type="button" data-chart="{chart_id}" data-zoom="reset">Reset zoom</button>'
+            "</div>"
+            '<div class="chart-wrap">'
+            f'<div id="{chart_id}" class="interactive-chart"></div>'
+            f'<div id="band-{chart_id}" class="open-band" title="Trade open"></div>'
+            "</div>"
             f'<div id="legend-{_esc(spec["id"])}" class="ohlc-legend">hover a candle</div>'
         )
     if not blocks:
@@ -300,18 +364,24 @@ def build_interactive_html(
     return (
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
         f"<title>EOD {day.isoformat()}</title>"
-        f"<script src=\"{CHART_CDN}\"></script>"
+        f"{_chart_library_tag()}"
         "<style>"
         "body{font-family:sans-serif;margin:24px;color:#0f172a;background:#f8fafc;}"
         "table{border-collapse:collapse;margin-bottom:16px;}"
         "td,th{border:1px solid #cbd5e1;padding:4px 8px;vertical-align:top;text-align:left;}"
         ".interactive-chart{height:440px;margin:8px 0 4px;}"
+        ".zoom button{margin-right:6px;padding:4px 10px;}"
+        ".chart-wrap{position:relative;isolation:isolate;background:#0f172a;}"
+        ".open-band{position:absolute;top:0;z-index:0;display:none;pointer-events:none;"
+        "background:rgba(226,232,240,0.14);border-left:1px solid rgba(226,232,240,0.35);"
+        "border-right:1px solid rgba(226,232,240,0.35);}"
         ".ohlc-legend{font-family:ui-monospace,monospace;min-height:1.4em;margin:0 0 28px;color:#334155;}"
         "</style></head><body>"
         f"{fragment}"
         "<h2>Interactive charts</h2>"
-        "<p>Open this file in a browser. Scroll to zoom, drag to pan, and hover for the crosshair, "
-        "OHLC, the trailing stop, bid, and ask. Mail apps block this script, so the email itself keeps the PNG charts.</p>"
+        "<p>Scroll or use the zoom buttons, drag to pan, and hover for the crosshair, "
+        "OHLC, the trailing stop, bid, and ask. The lighter band is the time the trade was open. "
+        "The email itself keeps the PNG charts.</p>"
         f"{chart_html}"
         f"<script>{script}</script>"
         "</body></html>"
@@ -353,6 +423,7 @@ def _send_via_resend(html, images, smtp_config, subject, env, api_key, http_clie
                 "filename": image.name,
                 "content": base64.b64encode(image.read_bytes()).decode("ascii"),
                 "content_id": image.stem,
+                "content_type": "image/png",
             }
         )
     for extra in extra_files or []:
@@ -360,6 +431,7 @@ def _send_via_resend(html, images, smtp_config, subject, env, api_key, http_clie
             {
                 "filename": extra.name,
                 "content": base64.b64encode(extra.read_bytes()).decode("ascii"),
+                "content_type": _attachment_type(extra),
             }
         )
     if attachments:
@@ -396,9 +468,10 @@ def _send_via_smtp(html, images, smtp_config, smtp_factory, subject, extra_files
     for image in images:
         message.add_attachment(image.read_bytes(), maintype="image", subtype="png", filename=image.name)
     for extra in extra_files or []:
-        subtype = "html" if extra.suffix.lower() == ".html" else "octet-stream"
-        maintype = "text" if subtype == "html" else "application"
-        message.add_attachment(extra.read_bytes(), maintype=maintype, subtype=subtype, filename=extra.name)
+        if _attachment_type(extra) == "text/html":
+            message.add_attachment(extra.read_text(encoding="utf-8"), subtype="html", filename=extra.name)
+        else:
+            message.add_attachment(extra.read_bytes(), maintype="application", subtype="octet-stream", filename=extra.name)
     smtp = smtp_factory(smtp_config["host"], int(smtp_config["port"]))
     try:
         user = smtp_config.get("user") or ""
@@ -476,6 +549,10 @@ def deliver_eod(
         extra_files=[interactive],
     )
     return html
+
+
+def _attachment_type(path: Path) -> str:
+    return "text/html" if path.suffix.lower() in (".html", ".htm") else "application/octet-stream"
 
 
 def _mail_env(environ: dict | None) -> dict:
@@ -641,8 +718,10 @@ def _image_html(images: list[Path]) -> str:
         parts.append(f'<p><img src="cid:{_esc(image.stem)}" alt="{_esc(alt)}"></p>')
     parts.append(
         "<p>PNG charts in this email show candles, volume, the entry, the exit, the trailing stop, "
-        "and bid and ask where quotes were stored. "
-        "The attached interactive-report.html opens in a browser for zoom, pan, and hover.</p>"
+        "and bid and ask where quotes were stored. The lighter band is the time the trade was open.</p>"
+        f"<p>The attached {INTERACTIVE_NAME} is a web page for zoom, pan, and hover. "
+        "Mail previews (Gmail included) show attached web pages as code, so download it "
+        "and open the saved file in a browser.</p>"
     )
     return "".join(parts)
 
@@ -775,6 +854,7 @@ def _chart_specs(bars_by_symbol: dict, trades: list[dict], quotes_by_symbol: dic
                 "volume": volume,
                 "stops": stops,
                 "markers": markers,
+                "open": _open_band(candles, trade),
                 "bid": bid_line,
                 "ask": ask_line,
             }
@@ -789,10 +869,11 @@ def _quote_gap_notes(trades: list[dict], bars_by_symbol: dict, quotes_by_symbol:
         symbol = str(trade.get("symbol") or "")
         if not symbol or symbol in seen:
             continue
+        seen.add(symbol)
         bars = bars_by_symbol.get(symbol)
         if bars is None or getattr(bars, "empty", True) or "timestamp" not in bars.columns:
+            notes.append(f"{symbol} had no stored minute bars for this day, so its chart was not drawn.")
             continue
-        seen.add(symbol)
         if _aligned_bid_ask(bars["timestamp"], (quotes_by_symbol or {}).get(symbol)) is None:
             notes.append(f"{symbol} lacked quotes, so bid and ask were not drawn.")
     return notes
@@ -868,7 +949,7 @@ def _stop_series(frame, trade: dict) -> list[dict]:
         if trade.get("entry_price") is None:
             return []
         points = [(frame["timestamp"].iloc[0], trade["entry_price"])]
-    values = _stepped(frame["timestamp"], points)
+    values = _stepped(frame["timestamp"], points, trade.get("exit_time"))
     stops = []
     for stamp, value in zip(frame["timestamp"], values):
         if isinstance(value, float) and math.isnan(value):
@@ -894,6 +975,24 @@ def _chart_id(trade: dict, index: int, used: set[str]) -> str:
     return candidate
 
 
+def _open_band(candles: list[dict], trade: dict) -> dict | None:
+    """Candle positions of the entry and the exit (the last candle while the trade is open)."""
+    if trade.get("entry_time") is None:
+        return None
+    times = [row["time"] for row in candles]
+    start = times.index(_snap(candles, trade["entry_time"]))
+    end = times.index(_snap(candles, trade["exit_time"])) if trade.get("exit_time") is not None else len(times) - 1
+    return {"from": start, "to": max(start, end)}
+
+
+def _chart_library_tag() -> str:
+    try:
+        source = CHART_LIBRARY.read_text(encoding="utf-8")
+    except OSError:
+        return f'<script src="{CHART_CDN}"></script>'
+    return "<script>" + source.replace("</script", "<\\/script") + "</script>"
+
+
 def _snap(candles: list[dict], stamp) -> int:
     target = int(_as_utc(stamp).timestamp())
     return min((row["time"] for row in candles), key=lambda item: abs(item - target))
@@ -908,19 +1007,22 @@ def _series(size: int, index: int | None, price) -> list[float]:
     return values
 
 
-def _stepped(index, stops: list[tuple]) -> list[float]:
+def _stepped(index, stops: list[tuple], until=None) -> list[float]:
+    """The stop in force at each bar, ending at `until` (the exit). Stamps mix UTC offsets, so sort by instant."""
     values = [math.nan] * len(index)
     if not stops:
         values[0] = math.nan
         return values
-    ordered = sorted(stops, key=lambda item: item[0])
+    ordered = sorted(stops, key=lambda item: _as_utc(item[0]))
+    end = _as_utc(until) if until is not None else None
     cursor = 0
     current = math.nan
     for position, stamp in enumerate(index):
-        while cursor < len(ordered) and _as_utc(ordered[cursor][0]) <= _as_utc(stamp):
+        moment = _as_utc(stamp)
+        while cursor < len(ordered) and _as_utc(ordered[cursor][0]) <= moment:
             current = float(ordered[cursor][1])
             cursor += 1
-        values[position] = current
+        values[position] = math.nan if end is not None and moment > end else current
     if all(math.isnan(value) for value in values):
         values[0] = float(ordered[0][1])
     return values

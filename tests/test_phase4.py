@@ -1134,6 +1134,15 @@ def test_resend_email_includes_pnl_percent_explanation_and_chart(tmp_path: Path)
     assert 'class="interactive-chart"' in decoded
     assert "lightweight-charts" in decoded
     assert "subscribeCrosshairMove" in decoded
+    assert html_files[0]["content_type"] == "text/html"
+    assert decoded.startswith("<!DOCTYPE html>")
+    assert "unpkg.com" not in decoded
+    assert "Lightweight Charts" in decoded
+    assert 'data-zoom="in"' in decoded and 'data-zoom="out"' in decoded
+    assert '"open":{"from":' in decoded
+    assert 'id="band-chart-NVDA-1"' in decoded
+    assert "<td>NVDA</td><td>paper</td><td>1</td><td>+$42.50</td>" in body["html"]
+    assert "Mail previews (Gmail included) show attached web pages as code" in body["html"]
     assert "0.47%" in decoded
     assert "passed the DNA filters" in decoded
     pngs = [item for item in body["attachments"] if item["filename"].endswith(".png")]
@@ -1263,6 +1272,61 @@ def test_watchdog_timer_thresholds():
     assert watchdog.stalled(start + timedelta(seconds=60), True) is False
     assert watchdog.stalled(start + timedelta(seconds=61), True) is True
     assert watchdog.stalled(start + timedelta(seconds=120), False) is False
+
+
+def test_report_explains_a_missing_chart_and_an_empty_audit(tmp_path: Path):
+    html = build_html(
+        DAY.date(),
+        [],
+        [],
+        {"broker_errors": 0, "stalls": 0},
+        [],
+        images=[],
+        quote_notes=["IBIT had no stored minute bars for this day, so its chart was not drawn."],
+    )
+    assert '<td colspan="4">No closed trades on 2026-12-04.</td>' in html
+    assert "<h2>Chart notes</h2>" in html
+    assert "IBIT had no stored minute bars" in html
+
+
+def test_eod_downloads_the_closed_session_for_uncharted_trades(tmp_path: Path):
+    from learning_engine import session as eod_session
+
+    cache = tmp_path / "cache"
+    (cache / "NVDA").mkdir(parents=True)
+    for kind in ("bars", "quotes_1s"):
+        (cache / "NVDA" / f"2026-12-04_{kind}.parquet").write_bytes(b"")
+    calls = []
+
+    class Downloader:
+        def __init__(self, log_dir):
+            calls.append(("init", log_dir))
+
+        def recent_sessions(self, count, now):
+            return [SimpleNamespace(day=DAY.date() - timedelta(days=1)), SimpleNamespace(day=DAY.date())][-count:]
+
+        def ensure(self, symbols, sessions):
+            calls.append(("ensure", symbols, [item.day for item in sessions]))
+
+    original = eod_session._cache_roots
+    eod_session._cache_roots = lambda: [cache]
+    try:
+        trades = [{"symbol": "NVDA"}, {"symbol": "IBIT"}, {"symbol": "IBIT"}]
+        now = datetime(2026, 12, 4, 16, 10, tzinfo=ET)
+        missing = eod_session._fetch_missing(trades, DAY.date(), now, Downloader, log_dir=tmp_path)
+        assert missing == ["IBIT"]
+        assert calls[-1] == ("ensure", ["IBIT"], [DAY.date()])
+
+        class Broken(Downloader):
+            def recent_sessions(self, count, now):
+                raise RuntimeError("calendar down")
+
+        assert eod_session._fetch_missing(trades, DAY.date(), now, Broken, log_dir=tmp_path) == ["IBIT"]
+        assert "eod chart data download failed" in (tmp_path / "learning.log").read_text(encoding="utf-8")
+        assert eod_session._fetch_missing([{"symbol": "NVDA"}], DAY.date(), now, Broken, log_dir=tmp_path) == []
+    finally:
+        eod_session._cache_roots = original
+        close_handlers()
 
 
 def _candles() -> pd.DataFrame:
