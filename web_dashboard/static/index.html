@@ -293,6 +293,79 @@
       if (value == null || Number.isNaN(Number(value))) return "";
       return Number(value).toFixed(4) + "%";
     }
+    function refPrice(cur) {
+      if (!cur) return null;
+      const last = Number(cur.last);
+      const bid = Number(cur.bid);
+      const ask = Number(cur.ask);
+      if (last > 0) return last;
+      if (bid > 0 && ask > 0) return (bid + ask) / 2;
+      if (bid > 0) return bid;
+      if (ask > 0) return ask;
+      return null;
+    }
+    function signedMoney(delta) {
+      const n = Number(delta);
+      if (!Number.isFinite(n)) return "";
+      if (n === 0) return "$0.00";
+      return (n > 0 ? "+" : "−") + money(Math.abs(n));
+    }
+    function distanceFromPrice(ref, level) {
+      if (ref == null || level == null || !Number.isFinite(ref) || !Number.isFinite(level) || ref <= 0) {
+        return { pct: null, usd: null, near: false };
+      }
+      const usd = level - ref;
+      const pct = (usd / ref) * 100;
+      return { pct, usd, near: Math.abs(pct) <= 0.1 };
+    }
+    function distancePhrase(ref, level, role, side) {
+      const d = distanceFromPrice(ref, level);
+      if (d.pct == null) return { text: "", near: false };
+      const pctAbs = Math.abs(d.pct).toFixed(2);
+      const usdAbs = money(Math.abs(d.usd));
+      let text = "";
+      if (role === "long") {
+        text = d.usd > 0
+          ? "above long trigger by " + usdAbs + " (" + pctAbs + "%)"
+          : "needs " + signedMoney(-d.usd) + " (" + pctAbs + "%) to go long";
+      } else if (role === "short") {
+        text = d.usd < 0
+          ? "below short trigger by " + usdAbs + " (" + pctAbs + "%)"
+          : "needs " + signedMoney(-d.usd) + " (" + pctAbs + "%) to go short";
+      } else if (role === "stop") {
+        text = d.usd < 0
+          ? "stop is " + usdAbs + " (" + pctAbs + "%) below"
+          : "stop is " + usdAbs + " (" + pctAbs + "%) above";
+      } else if (role === "trail") {
+        const isLong = side === "long";
+        if (isLong ? d.usd > 0 : d.usd < 0) {
+          text = "needs " + signedMoney(isLong ? d.usd : -d.usd) + " (" + pctAbs + "%) to arm next trail step";
+        } else {
+          text = "at or past next trail trigger";
+        }
+      }
+      return { text, near: d.near };
+    }
+    function renderLevelLine(label, level, phrase, hint, near) {
+      const row = document.createElement("div");
+      row.className = "flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-sm mb-1";
+      const name = document.createElement("span");
+      name.className = "text-slate-400";
+      name.textContent = label + " ";
+      name.title = hint;
+      const price = document.createElement("span");
+      price.className = near ? "font-semibold text-cyan-300" : "font-medium text-slate-100";
+      price.textContent = level == null ? "—" : money(level);
+      price.title = hint;
+      const gap = document.createElement("span");
+      gap.className = near ? "text-cyan-200/90" : "text-slate-400";
+      gap.textContent = phrase ? " · " + phrase : "";
+      gap.title = "Distance from the current reference price (last or mid).";
+      row.appendChild(name);
+      row.appendChild(price);
+      row.appendChild(gap);
+      return row;
+    }
     function renderEntryChecks(title, block) {
       const wrap = document.createElement("div");
       const head = document.createElement("p");
@@ -338,12 +411,31 @@
       header.appendChild(h);
       header.appendChild(stamp);
       card.appendChild(header);
+      const ref = refPrice(cur);
+      const hero = document.createElement("div");
+      hero.className = "grid grid-cols-3 gap-2 mb-4";
+      [
+        ["Last", cur.last, "Reference price: last sale, or the bid–ask midpoint when no last is available."],
+        ["Bid", cur.bid, "Best price buyers are offering right now. Long entries use the bid against the long trigger."],
+        ["Ask", cur.ask, "Best price sellers want right now. Short entries use the ask against the short trigger."]
+      ].forEach(([label, val, hint]) => {
+        const cell = document.createElement("div");
+        cell.className = "rounded-lg bg-slate-900/80 border border-slate-800 px-3 py-2 text-center";
+        cell.title = hint;
+        const cap = document.createElement("p");
+        cap.className = "text-xs uppercase tracking-wide text-slate-500";
+        cap.textContent = label;
+        const big = document.createElement("p");
+        big.className = "text-2xl md:text-3xl font-bold tabular-nums text-slate-50";
+        big.textContent = val == null || val === "" ? "—" : money(val);
+        cell.appendChild(cap);
+        cell.appendChild(big);
+        hero.appendChild(cell);
+      });
+      card.appendChild(hero);
       const quote = document.createElement("div");
       quote.className = "grid sm:grid-cols-3 md:grid-cols-6 gap-2 text-sm mb-3";
       const quoteFields = [
-        ["Bid", cur.bid, "Best price buyers are offering right now."],
-        ["Ask", cur.ask, "Best price sellers want right now."],
-        ["Last (mid)", cur.last, "Midpoint between bid and ask; used when there is no last sale."],
         ["Spread", pct4(cur.spread_pct), "Bid–ask width as a percent of the mid. Must stay under the cap to enter."],
         ["Day range", (cur.day_low != null && cur.day_high != null) ? money(cur.day_low) + " – " + money(cur.day_high) : "", "Lowest and highest trade so far in today's regular session."],
         ["Day open", cur.day_open, "First regular-session open price today."],
@@ -363,15 +455,33 @@
       status.textContent = (entry.status || "Watching") + (entry.detail ? " — " + entry.detail : "");
       status.title = "One-line summary of what the engine is waiting on or what blocks a trade.";
       card.appendChild(status);
-      const triggers = document.createElement("p");
-      triggers.className = "text-xs text-slate-400 mb-2";
-      const lt = entry.long_trigger != null ? money(entry.long_trigger) : "—";
-      const st = entry.short_trigger != null ? money(entry.short_trigger) : "—";
+      const levels = document.createElement("div");
+      levels.className = "mb-3 p-2 rounded border border-slate-800 bg-slate-900/50";
+      levels.title = "Trigger and risk prices compared to the current reference price.";
+      const longPhrase = distancePhrase(ref, entry.long_trigger, "long");
+      const shortPhrase = distancePhrase(ref, entry.short_trigger, "short");
+      levels.appendChild(renderLevelLine(
+        "Long trigger",
+        entry.long_trigger,
+        longPhrase.text,
+        "Price the bid must clear for a long breakout.",
+        longPhrase.near
+      ));
+      levels.appendChild(renderLevelLine(
+        "Short trigger",
+        entry.short_trigger,
+        shortPhrase.text,
+        "Price the ask must break below for a short entry.",
+        shortPhrase.near
+      ));
+      const caps = document.createElement("p");
+      caps.className = "text-xs text-slate-500 mt-1";
       const cap = entry.spread_cap_pct != null ? pct4(entry.spread_cap_pct) : "—";
       const ext = entry.overextension_cap_pct != null ? pct4(entry.overextension_cap_pct) : "—";
-      triggers.textContent = "Long above " + lt + " · Short below " + st + " · Spread cap " + cap + " · Overextension cap " + ext;
-      triggers.title = "Breakout trigger prices from the latest completed bar, plus spread and overextension limits from the strategy.";
-      card.appendChild(triggers);
+      caps.textContent = "Spread cap " + cap + " · Overextension cap " + ext;
+      caps.title = "Maximum spread and overextension allowed by the strategy.";
+      levels.appendChild(caps);
+      card.appendChild(levels);
       const grids = document.createElement("div");
       grids.className = "grid md:grid-cols-2 gap-3";
       grids.appendChild(renderEntryChecks("Long entry", entry.long));
@@ -382,13 +492,37 @@
         const exitBox = document.createElement("div");
         exitBox.className = "mt-3 pt-3 border-t border-slate-800 text-sm";
         exitBox.title = "Open position management from the engine.";
+        const head = document.createElement("p");
+        head.className = "font-medium mb-2";
+        head.textContent = "Open position — " + ex.side + " " + ex.qty + " shares · entry " + money(ex.entry_price)
+          + (ex.pending_stop ? " · stop update pending" : "");
+        exitBox.appendChild(head);
+        const stopPhrase = distancePhrase(ref, ex.stop_price, "stop", ex.side);
+        exitBox.appendChild(renderLevelLine(
+          "Stop now",
+          ex.stop_price,
+          stopPhrase.text,
+          "Protective stop the engine is working at the broker.",
+          stopPhrase.near
+        ));
+        const trailPhrase = distancePhrase(ref, ex.next_trail_trigger_price, "trail", ex.side);
+        exitBox.appendChild(renderLevelLine(
+          "Next trail trigger",
+          ex.next_trail_trigger_price,
+          trailPhrase.text,
+          "Price must reach this level before the stop steps again.",
+          trailPhrase.near
+        ));
+        const trailMeta = document.createElement("p");
+        trailMeta.className = "text-xs text-slate-500 mb-1";
+        trailMeta.textContent = "Trail step " + pct4(ex.trailing_step_pct) + " · steps armed " + ex.steps_armed;
+        exitBox.appendChild(trailMeta);
         const flat = ex.session_flatten ? nyClock(ex.session_flatten) : "15:55";
-        exitBox.innerHTML = "<p class=\"font-medium mb-1\">Open position</p>"
-          + "<p>Side " + ex.side + " · " + ex.qty + " shares · entry " + money(ex.entry_price) + "</p>"
-          + "<p>Stop now " + money(ex.stop_price) + (ex.pending_stop ? " (update pending)" : "") + "</p>"
-          + "<p title=\"Price must reach this level before the stop steps again.\">Next trail trigger " + (ex.next_trail_trigger_price != null ? money(ex.next_trail_trigger_price) : "—")
-          + " · step " + pct4(ex.trailing_step_pct) + " · steps armed " + ex.steps_armed + "</p>"
-          + "<p title=\"All open trades are flattened at this New York time.\">Session flatten " + flat + " NY</p>";
+        const flatRow = document.createElement("p");
+        flatRow.className = "text-slate-400";
+        flatRow.textContent = "Session flatten at " + flat + " New York (time-based close-out, not a price level).";
+        flatRow.title = "All open trades are flattened at this clock time in New York.";
+        exitBox.appendChild(flatRow);
         card.appendChild(exitBox);
       }
       return card;

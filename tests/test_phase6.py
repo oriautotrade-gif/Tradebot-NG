@@ -592,6 +592,8 @@ def test_live_monitor_api_returns_engine_snapshots(tmp_path: Path):
     page = client.get("/").text
     assert "Symbol live levels" in page
     assert "loadLiveMonitor" in page
+    assert "distancePhrase" in page
+    assert "to go long" in page
 
 
 def test_pnl_percent_is_blank_without_qty_and_controls_have_titles(tmp_path: Path):
