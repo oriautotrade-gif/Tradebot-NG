@@ -597,6 +597,143 @@ def test_repeated_rejections_log_once_per_minute(tmp_path: Path):
     close_handlers()
 
 
+def test_alternating_rejection_reasons_still_log_once_per_minute(tmp_path: Path):
+    risk = RiskManager(SETTINGS, 100_000)
+    risk.open_positions = SETTINGS.max_concurrent_positions
+    trader, broker, _risk = _trader(tmp_path, risk=risk)
+    _prime_minutes(trader)
+    engine = _engine_for(trader, risk, tmp_path)
+    for second in range(30):
+        ask = 101.5 if second % 2 else 100.22
+        stamp = DAY + timedelta(seconds=second)
+        asyncio.run(engine.on_quote(SimpleNamespace(symbol="NVDA", bid_price=100.2, ask_price=ask, timestamp=stamp)))
+    text = (tmp_path / "live_trader.log").read_text(encoding="utf-8")
+    assert text.count('"reason":"max_concurrent_positions"') == 1
+    assert text.count('"reason":"spread"') == 1
+    assert broker.submitted == []
+    close_handlers()
+
+
+def test_a_symbol_trades_again_after_its_stop_fills(tmp_path: Path):
+    trader, broker, risk = _trader(tmp_path)
+    _prime_minutes(trader)
+    engine = _engine_for(trader, risk, tmp_path)
+
+    def quote(stamp):
+        asyncio.run(engine.on_quote(SimpleNamespace(symbol="NVDA", bid_price=100.2, ask_price=100.22, timestamp=stamp)))
+
+    def fill(order_id, price, stamp):
+        order = SimpleNamespace(id=order_id, symbol="NVDA", filled_avg_price=price)
+        asyncio.run(engine.on_trade_update(SimpleNamespace(event="fill", order=order, timestamp=stamp, price=price)))
+
+    quote(DAY)
+    fill(trader.entry_order_id, 100.22, DAY)
+    fill(trader.stop_order_id, 99.9, DAY + timedelta(seconds=5))
+    assert trader.state.value == "COOLDOWN"
+    quote(DAY + timedelta(seconds=6))
+    entries = [order for order in broker.submitted if isinstance(order, MarketOrderRequest)]
+    assert len(entries) == 2
+    assert trader.state.value == "ENTERING"
+    assert risk.trades_today == 2
+
+    fill(trader.entry_order_id, 100.22, DAY + timedelta(seconds=7))
+    risk.entries_halted = True
+    fill(trader.stop_order_id, 99.9, DAY + timedelta(seconds=8))
+    assert trader.state.value == "HALTED"
+    quote(DAY + timedelta(seconds=9))
+    assert len([order for order in broker.submitted if isinstance(order, MarketOrderRequest)]) == 2
+
+    capped, capped_broker, capped_risk = _trader(tmp_path / "capped")
+    _prime_minutes(capped)
+    capped_risk.trades_today = SETTINGS.max_trades_per_day
+    capped.state = capped.state.COOLDOWN
+    capped_engine = _engine_for(capped, capped_risk, tmp_path / "capped")
+    asyncio.run(capped_engine.on_quote(SimpleNamespace(symbol="NVDA", bid_price=100.2, ask_price=100.22, timestamp=DAY)))
+    assert capped_broker.submitted == []
+    assert '"reason":"max_trades_per_day"' in (tmp_path / "capped" / "live_trader.log").read_text(encoding="utf-8")
+    close_handlers()
+
+
+def test_a_full_margin_symbol_is_sized_inside_alpaca_buying_power(tmp_path: Path):
+    from live_trader.engine import margin_requirement
+    from live_trader.symbol_trader import MARKET_ORDER_BUFFER
+
+    equity = 44_026.01
+    full = SymbolTrader(
+        "NBIS",
+        SETTINGS,
+        RiskManager(SETTINGS, equity),
+        Broker(),
+        TradeParams(),
+        db_path=tmp_path / "phase4.db",
+        log_dir=tmp_path,
+        margin_requirement={"long": 1.0, "short": 1.0},
+    )
+    assert full.request_entry("long", 92.48, 92.54, 92.5, full.allocated_capital, DAY)
+    assert full.qty * 92.54 * MARKET_ORDER_BUFFER <= equity
+    assert full.qty == 452
+
+    marginable = SymbolTrader(
+        "IBIT",
+        SETTINGS,
+        RiskManager(SETTINGS, equity),
+        Broker(),
+        TradeParams(),
+        db_path=tmp_path / "phase4.db",
+        log_dir=tmp_path,
+        margin_requirement={"long": 0.3, "short": 0.3},
+    )
+    assert marginable.request_entry("short", 26.68, 26.69, 26.7, marginable.allocated_capital, DAY)
+    assert marginable.qty == 1617
+
+    class Assets:
+        def get_asset(self, symbol):
+            if symbol == "GONE":
+                raise RuntimeError("asset not found")
+            return SimpleNamespace(margin_requirement_long="100", margin_requirement_short="", maintenance_margin_requirement=100.0)
+
+    assert margin_requirement(Assets(), "NBIS", tmp_path) == {"long": 1.0, "short": 1.0}
+    assert margin_requirement(Assets(), "GONE", tmp_path) == {"long": 1.0, "short": 1.0}
+    assert margin_requirement(Broker(), "NBIS", tmp_path) is None
+    assert "asset lookup failed" in (tmp_path / "live_trader.log").read_text(encoding="utf-8")
+    close_handlers()
+
+
+def test_a_refused_stop_update_is_logged_and_keeps_the_live_stop(tmp_path: Path):
+    class Refusing(Broker):
+        def replace_order_by_id(self, order_id, order_data):
+            raise RuntimeError('{"code":42210000,"message":"order already replaced"}')
+
+    risk = RiskManager(SETTINGS, 100_000)
+    trader = SymbolTrader(
+        "IBIT",
+        SETTINGS,
+        risk,
+        Refusing(),
+        TradeParams(initial_stop_offset_pct=0.18, trailing_step_pct=0.3, stop_update_delay_sec=0),
+        db_path=tmp_path / "phase4.db",
+        log_dir=tmp_path,
+    )
+    trader.on_quote(26.68, 26.69, DAY)
+    assert trader.request_entry("short", 26.68, 26.69, 26.7, 43_000, DAY)
+    trader.on_entry_fill(26.68, 26.68, 26.69, DAY)
+    first_stop = trader.stop_order_id
+    stop_price = trader.stop_price
+
+    async def trail():
+        trader.on_quote(26.58, 26.59, DAY)
+        await trader._stop_task
+
+    asyncio.run(trail())
+    assert trader.stop_order_id == first_stop
+    assert trader.stop_price == stop_price
+    assert trader.state.value == "IN_POSITION"
+    orders = (tmp_path / "orders.log").read_text(encoding="utf-8")
+    assert "broker rejected stop update" in orders
+    assert "order already replaced" in orders
+    close_handlers()
+
+
 def test_session_bars_are_skipped_before_the_open():
     from live_trader.engine import session_bars
 

@@ -33,12 +33,15 @@ class RiskManager:
             raise ValueError("start_equity must be positive")
         self.settings = settings
         self.start_equity = float(start_equity)
+        self.equity = float(start_equity)
         self.entries_halted = False
         self.trading_halted = False
         self.open_positions = 0
         self.trades_today = 0
 
     def mark(self, equity_now: float) -> RiskSnapshot:
+        if equity_now > 0:
+            self.equity = float(equity_now)
         pnl_pct = (float(equity_now) - self.start_equity) / self.start_equity * 100.0
         flatten = False
         reason = "ok"

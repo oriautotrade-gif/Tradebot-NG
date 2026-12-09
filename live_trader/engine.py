@@ -380,9 +380,42 @@ def build_traders(rows: list[dict], settings: Settings, risk: RiskManager, clien
                 db_path=db_path,
                 log_dir=log_dir,
                 allocated_capital=row.get("allocated_capital"),
+                margin_requirement=margin_requirement(client, row["symbol"], log_dir),
             )
         )
     return traders
+
+
+def margin_requirement(client, symbol: str, log_dir: Path | None = None) -> dict[str, float] | None:
+    """Alpaca's initial margin per side as a fraction (1.0 means no leverage). Unknown means 1.0."""
+    lookup = getattr(client, "get_asset", None)
+    if lookup is None:
+        return None
+    try:
+        asset = lookup(symbol)
+    except Exception as exc:
+        emit_log(
+            "live_trader",
+            "ERROR",
+            "asset lookup failed",
+            symbol=symbol,
+            context={"error": type(exc).__name__},
+            log_dir=log_dir,
+        )
+        return {"long": 1.0, "short": 1.0}
+    fallback = getattr(asset, "maintenance_margin_requirement", None)
+    result = {}
+    for side, field in (("long", "margin_requirement_long"), ("short", "margin_requirement_short")):
+        raw = getattr(asset, field, None)
+        if raw in (None, ""):
+            raw = fallback
+        try:
+            value = float(raw) / 100.0
+        except (TypeError, ValueError):
+            value = 1.0
+        result[side] = value if value > 0 else 1.0
+    emit_log("live_trader", "INFO", "margin requirement", symbol=symbol, context=result, log_dir=log_dir)
+    return result
 
 
 def _clock(value: str) -> time:

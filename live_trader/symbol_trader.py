@@ -47,6 +47,9 @@ SESSION_OPEN_MINUTE = 9 * 60 + 30
 # Alpaca checks a market order against the price at submit time, so a full-equity
 # order needs room for the quote to move before it is accepted.
 BUYING_POWER_BUFFER = 0.98
+# Alpaca checks a market order at 3% above the quote (7 Dec 2026: a $100k NBIS buy was
+# costed at $103,027.13), and a symbol with a 100% margin requirement gets only 1x equity.
+MARKET_ORDER_BUFFER = 1.03
 BROKER_RETRY_SEC = 60
 
 
@@ -176,8 +179,10 @@ class SymbolTrader:
         log_dir: Path | None = None,
         max_spread_pct: float | None = None,
         allocated_capital: float | None = None,
+        margin_requirement: dict[str, float] | None = None,
     ) -> None:
         self.symbol = symbol.upper()
+        self.margin_requirement = dict(margin_requirement or {})
         self.settings = settings
         self.risk = risk
         self.client = client
@@ -217,7 +222,7 @@ class SymbolTrader:
         self.exit_order_id: str | None = None
         self._exit_reason = "exit"
         self._retry_after: datetime | None = None
-        self._last_rejection: tuple[str, datetime] | None = None
+        self._last_rejection: dict[str, datetime] = {}
         self._minutes: list[tuple[datetime, float, float, float, float]] = []
 
     def request_entry(
@@ -243,7 +248,7 @@ class SymbolTrader:
         if move_exceeds(bid, ask, day_open, self.params.overextension_pct, swing):
             self._reject("overextension", now)
             return False
-        plan = self.risk.plan_entry(ask if side == "long" else bid, available_capital)
+        plan = self.risk.plan_entry(ask if side == "long" else bid, self.entry_capital(side, available_capital))
         if not plan.allowed:
             self._reject(plan.reason, now)
             return False
@@ -267,6 +272,15 @@ class SymbolTrader:
         self.entry_order_id = str(getattr(order, "id", "")) or None
         self._signal("entry signal", {"side": side, "qty": plan.qty})
         return True
+
+    def entry_capital(self, side: str, available_capital: float) -> float:
+        """The most Alpaca will accept for this side, given the symbol's margin requirement."""
+        requirement = self.margin_requirement.get(side)
+        equity = float(getattr(self.risk, "equity", 0.0) or getattr(self.risk, "start_equity", 0.0) or 0.0)
+        if not requirement or requirement <= 0 or equity <= 0:
+            return available_capital
+        ceiling = equity * BUYING_POWER_BUFFER / (MARKET_ORDER_BUFFER * requirement)
+        return min(float(available_capital), ceiling)
 
     def on_order_update(
         self,
@@ -352,6 +366,10 @@ class SymbolTrader:
         """Ask for a paper entry when the simulator rules pass. Otherwise leave the book alone."""
         if self.settings.trading_environment != "paper":
             return False
+        if self.state == TraderState.COOLDOWN:
+            # The simulator re-enters on the next quote after an exit; the daily trade cap,
+            # the concurrency cap, and the loss and profit halts still apply.
+            self.state = TraderState.IDLE
         if self.state != TraderState.IDLE:
             return False
         if not self._entry_window(now):
@@ -439,7 +457,19 @@ class SymbolTrader:
         new_stop = self.pending_stop
         replacement = ReplaceOrderRequest(stop_price=new_stop, time_in_force=TimeInForce.DAY)
         started = time.perf_counter()
-        replaced = self.client.replace_order_by_id(self.stop_order_id, replacement)
+        try:
+            replaced = self.client.replace_order_by_id(self.stop_order_id, replacement)
+        except Exception as exc:
+            emit_log(
+                "orders",
+                "ERROR",
+                "broker rejected stop update",
+                symbol=self.symbol,
+                event_type="broker_api_rejection",
+                context={"error": type(exc).__name__, "detail": str(exc)[:300], "stop": new_stop},
+                log_dir=self.log_dir,
+            )
+            return
         # Alpaca answers a replace with a new order id; the old id is closed as "replaced".
         new_id = str(getattr(replaced, "id", "") or "")
         if new_id:
@@ -505,6 +535,10 @@ class SymbolTrader:
         emit_log("orders", "INFO", "exit fill", symbol=self.symbol, log_dir=self.log_dir, context={"reason": reason})
         self.risk.note_close()
         self.stop_order_id = None
+        self.exit_order_id = None
+        self.entry_order_id = None
+        self.pending_stop = None
+        self.steps_armed = 0
         self.state = TraderState.HALTED if self.risk.entries_halted else TraderState.COOLDOWN
 
     def halt(self) -> None:
@@ -517,9 +551,9 @@ class SymbolTrader:
     def _reject(self, reason: str, now: datetime) -> None:
         """Quotes arrive many times a second, so one line per reason per minute is logged."""
         minute = now.replace(second=0, microsecond=0)
-        if self._last_rejection == (reason, minute):
+        if self._last_rejection.get(reason) == minute:
             return
-        self._last_rejection = (reason, minute)
+        self._last_rejection[reason] = minute
         self._signal("entry rejected", {"reason": reason})
 
     def _connect(self):
