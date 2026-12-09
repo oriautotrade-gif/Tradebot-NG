@@ -192,6 +192,40 @@ class DataDownloader:
     def load_quotes(self, symbol: str, day: date) -> pd.DataFrame:
         return pd.read_parquet(self._path(symbol.upper(), day, "quotes"))
 
+    def session_for_day(self, day: date, now: datetime | None = None) -> Session:
+        """Calendar open to close, or open through now when the session is still in progress."""
+        tz = ZoneInfo(self.settings.trading_hours.timezone)
+        moment = now or datetime.now(tz)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=tz)
+        else:
+            moment = moment.astimezone(tz)
+        calendar = self._call(
+            "CAL",
+            "calendar",
+            lambda: self.trading_client.get_calendar(GetCalendarRequest(start=day, end=day)),
+        )
+        if not calendar:
+            raise RuntimeError(f"no calendar session for {day.isoformat()}")
+        opened = calendar[0].open.replace(tzinfo=tz).astimezone(timezone.utc)
+        closed = calendar[0].close.replace(tzinfo=tz).astimezone(timezone.utc)
+        end = closed if moment.astimezone(tz).date() > day or moment >= calendar[0].close.replace(tzinfo=tz) else moment.astimezone(timezone.utc)
+        if end <= opened:
+            end = opened + timedelta(seconds=1)
+        return Session(day, opened, end)
+
+    def ensure_symbol_day(self, symbol: str, day: date, now: datetime | None = None) -> DownloadReport:
+        """Minute bars and the 1-second quote tape for one symbol and session into the cache."""
+        name = symbol.upper()
+        have_bars = day in self.cached_dates(name, "bars")
+        have_quotes = day in self.cached_dates(name, "quotes_1s")
+        if have_bars and have_quotes:
+            report = DownloadReport()
+            report.cached.append((name, day))
+            return report
+        session = self.session_for_day(day, now)
+        return self.ensure([name], [session])
+
     def recent_sessions(self, count: int, now: datetime | None = None) -> list[Session]:
         tz = ZoneInfo(self.settings.trading_hours.timezone)
         moment = now or datetime.now(tz)

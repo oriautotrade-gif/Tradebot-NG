@@ -1092,6 +1092,7 @@ def _chart_data(app: FastAPI, trade_id: str, timeframe: str | None) -> dict:
         raise HTTPException(status_code=422, detail="unsupported timeframe")
     symbol = str(trade["symbol"])
     day = str(trade["date"])
+    _ensure_trade_session_cache(app, symbol, day)
     bars_path = _find_parquet(app.state.cache_dirs, symbol, day, "bars")
     quotes_path = _find_parquet(app.state.cache_dirs, symbol, day, "quotes_1s")
     note = ""
@@ -1238,6 +1239,28 @@ def _unix(value) -> int:
     else:
         stamp = stamp.tz_convert("UTC")
     return int(stamp.timestamp())
+
+
+def _ensure_trade_session_cache(app: FastAPI, symbol: str, day: str) -> None:
+    """Pull one symbol-day into the cache when the chart needs it and the tape is missing."""
+    if _find_parquet(app.state.cache_dirs, symbol, day, "bars") and _find_parquet(
+        app.state.cache_dirs, symbol, day, "quotes_1s"
+    ):
+        return
+    factory = getattr(app.state, "chart_downloader_factory", None)
+    try:
+        from datetime import date as date_cls
+
+        if factory is None:
+            from data_engine.downloader import DataDownloader
+
+            root = _first_cache(app.state.cache_dirs)
+            downloader = DataDownloader(cache_dir=root, settings_path=app.state.settings_path)
+        else:
+            downloader = factory(app)
+        downloader.ensure_symbol_day(symbol, date_cls.fromisoformat(day))
+    except Exception:
+        return
 
 
 def _find_parquet(cache_dirs, symbol: str, day: str, kind: str) -> Path | None:

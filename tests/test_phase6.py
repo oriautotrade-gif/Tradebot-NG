@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import shutil
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -312,6 +312,69 @@ def test_chart_uses_the_snapshot_timeframe_and_stepped_stop(tmp_path: Path):
     override = client.get("/api/chart-data", params={"trade_id": "t1", "timeframe": "1m"}).json()
     assert override["timeframe"] == "1m"
     assert len(override["candles"]) == 6
+
+
+def test_chart_fetches_a_missing_traded_session(tmp_path: Path):
+    cache = tmp_path / "cache"
+    conn = connect(tmp_path / "phase6.db")
+    conn.execute(
+        """
+        INSERT INTO trades (
+            trade_id, mode, date, symbol, side, entry_time, entry_price, exit_time, exit_price,
+            qty, pnl_usd, params_snapshot_json
+        ) VALUES (?, 'paper', '2026-12-09', 'IBIT', 'short', ?, 28.5, ?, 28.6, 100, -10, '{}')
+        """,
+        ("today-1", FRIDAY.isoformat(), FLAT_AT.isoformat()),
+    )
+    conn.close()
+    calls = []
+
+    class FakeDownloader:
+        def __init__(self, _app) -> None:
+            pass
+
+        def ensure_symbol_day(self, symbol, day, now=None):
+            calls.append((symbol, day))
+            folder = cache / symbol
+            folder.mkdir(parents=True, exist_ok=True)
+            start = pd.Timestamp("2026-12-09 14:30", tz="UTC")
+            pd.DataFrame(
+                {
+                    "timestamp": pd.date_range(start, periods=3, freq="1min"),
+                    "open": [28.4, 28.5, 28.6],
+                    "high": [28.5, 28.6, 28.7],
+                    "low": [28.3, 28.4, 28.5],
+                    "close": [28.45, 28.55, 28.65],
+                    "volume": [100, 100, 100],
+                }
+            ).to_parquet(folder / "2026-12-09_bars.parquet")
+            pd.DataFrame(
+                {
+                    "timestamp": pd.date_range(start, periods=2, freq="1s"),
+                    "bid": [28.4, 28.5],
+                    "ask": [28.42, 28.52],
+                }
+            ).to_parquet(folder / "2026-12-09_quotes_1s.parquet")
+            return SimpleNamespace(cached=[], fetched=[(symbol, day)])
+
+    target = tmp_path / "settings.yaml"
+    shutil.copy(Path("config/settings.yaml"), target)
+    app = create_app(
+        settings_path=target,
+        db_path=tmp_path / "phase6.db",
+        environ={"DASHBOARD_PASSWORD": "test-dashboard"},
+        restarter=lambda: None,
+        cache_dirs=[cache],
+        log_dir=tmp_path / "logs",
+    )
+    app.state.chart_downloader_factory = lambda _app: FakeDownloader(_app)
+    client = TestClient(app)
+    login = client.post("/api/login", json={"password": "test-dashboard"})
+    assert login.status_code == 200
+    payload = client.get("/api/chart-data", params={"trade_id": "today-1"}).json()
+    assert calls == [("IBIT", date(2026, 12, 9))]
+    assert payload["candles"]
+    assert "no cached bars" not in payload["note"]
 
 
 def test_header_shows_paper_cash_beside_daily_pnl(tmp_path: Path):
