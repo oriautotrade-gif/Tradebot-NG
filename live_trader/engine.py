@@ -185,6 +185,12 @@ class LiveEngine:
 
     def subscribe(self) -> None:
         if not self.symbols:
+            emit_log(
+                "live_trader",
+                "ERROR",
+                "engine cannot subscribe: watchlist has zero symbols",
+                log_dir=self.log_dir,
+            )
             return
         self.data_stream.subscribe_quotes(self.on_quote, *self.symbols)
         self.data_stream.subscribe_bars(self.on_bar, *self.symbols)
@@ -514,6 +520,13 @@ def serve() -> None:
         rows = load_watchlist(conn, datetime.now(ZoneInfo(settings.trading_hours.timezone)).date(), settings)
     finally:
         conn.close()
+    if not rows:
+        emit_log(
+            "live_trader",
+            "ERROR",
+            "engine started with zero watchlist symbols for today",
+            context={"day": datetime.now(ZoneInfo(settings.trading_hours.timezone)).date().isoformat()},
+        )
     traders = build_traders(rows, settings, risk, client, DEFAULT_DB_PATH, None)
     engine = LiveEngine(
         settings,

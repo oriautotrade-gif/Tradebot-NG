@@ -508,16 +508,7 @@ def run_trainer(
         analyst_source = review.source
     else:
         for watch_day in watch_days:
-            _save_watchlist(
-                db_path,
-                watch_day,
-                [],
-                [],
-                {},
-                {},
-                None,
-                settings,
-            )
+            _carry_forward_watchlist(db_path, watch_day, log_dir)
         analyst_source = "quantitative"
     runtime = time.perf_counter() - started
     peak_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
@@ -952,6 +943,92 @@ def _report(callback, **fields) -> None:
         return
 
 
+def _carry_forward_watchlist(db_path, target_day: date, log_dir: Path | None) -> list[str]:
+    """When the walk keeps no names, copy the newest prior day instead of clearing."""
+    path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
+    conn = connect(path)
+    copied: list[str] = []
+    try:
+        row = conn.execute(
+            """
+            SELECT date FROM daily_watchlist
+            WHERE date < ?
+            GROUP BY date
+            ORDER BY date DESC
+            LIMIT 1
+            """,
+            (target_day.isoformat(),),
+        ).fetchone()
+        if row is None:
+            emit_log(
+                "optimizer",
+                "ERROR",
+                "walk had zero keepers and no prior watchlist to carry forward",
+                context={"target_day": target_day.isoformat()},
+                log_dir=log_dir,
+            )
+            return []
+        source = date.fromisoformat(str(row["date"]))
+        if source == target_day:
+            return []
+        rows = conn.execute(
+            """
+            SELECT symbol, similarity_score, backtest_score, allocated_capital,
+                   selection_reason_json, optimized_params_json
+            FROM daily_watchlist
+            WHERE date = ?
+            ORDER BY similarity_score DESC
+            """,
+            (source.isoformat(),),
+        ).fetchall()
+        age_days = (target_day - source).days
+        conn.execute("DELETE FROM daily_watchlist WHERE date = ?", (target_day.isoformat(),))
+        for item in rows:
+            reason = json.loads(item["selection_reason_json"] or "{}")
+            reason["carried_forward"] = True
+            reason["carried_forward_from"] = source.isoformat()
+            reason["carried_forward_age_days"] = age_days
+            reason["carried_forward_note"] = (
+                f"Carried forward from {source.isoformat()} ({age_days} days old) "
+                "because the walk had zero keepers."
+            )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO daily_watchlist (
+                    date, symbol, similarity_score, backtest_score, ai_verdict,
+                    allocated_capital, selection_reason_json, optimized_params_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    target_day.isoformat(),
+                    item["symbol"],
+                    item["similarity_score"],
+                    item["backtest_score"],
+                    "carried_forward",
+                    item["allocated_capital"],
+                    json.dumps(reason, sort_keys=True),
+                    item["optimized_params_json"],
+                ),
+            )
+            copied.append(str(item["symbol"]))
+        conn.commit()
+    finally:
+        conn.close()
+    emit_log(
+        "optimizer",
+        "ERROR",
+        "zero keepers: watchlist carried forward from prior session",
+        context={
+            "target_day": target_day.isoformat(),
+            "source_day": source.isoformat(),
+            "age_days": age_days,
+            "symbols": copied,
+        },
+        log_dir=log_dir,
+    )
+    return copied
+
+
 def _save_watchlist(
     db_path,
     day: date,
@@ -975,8 +1052,6 @@ def _save_watchlist(
                 f"DELETE FROM daily_watchlist WHERE date = ? AND symbol NOT IN ({marks})",
                 (day.isoformat(), *kept),
             )
-        else:
-            conn.execute("DELETE FROM daily_watchlist WHERE date = ?", (day.isoformat(),))
         for symbol in symbols:
             hit = by_symbol[symbol]
             reason = selection_payload(

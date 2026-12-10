@@ -46,6 +46,7 @@
     <div id="watchdog" class="px-2 py-1 rounded bg-slate-800 text-sm" title="Feed health. ok means ticks are arriving. stalled means the feed went quiet. halted means emergency stop is on.">watchdog</div>
     <button id="stop" class="bg-red-700 hover:bg-red-600 px-3 py-2 rounded font-semibold" title="Market-close open positions and halt new entries. Does not place a new directional trade.">Emergency Stop</button>
   </header>
+  <div id="alert-banner" class="hidden px-4 py-2 text-sm font-medium border-b" role="alert" title="Watchlist or engine alerts."></div>
   <div id="optimizer-run-banner" class="hidden px-4 py-2 text-sm font-medium bg-amber-900 text-amber-100 border-b border-amber-800" role="status" title="Premarket optimizer or dashboard optimizer job progress."></div>
   <nav class="flex flex-wrap gap-2 px-4 py-3 border-b border-slate-800">
     <button class="tab bg-slate-800 px-3 py-1 rounded" data-tab="monitor" title="Today's watchlist, trades, profit, and risk limits.">Live monitor</button>
@@ -619,6 +620,21 @@
         setLight("trading-state", "unavailable", "bad", "The status check failed.");
       }
     }
+    function paintAlertBanner(alert) {
+      const node = document.getElementById("alert-banner");
+      if (!node) return;
+      if (!alert || !alert.message) {
+        node.classList.add("hidden");
+        return;
+      }
+      node.textContent = alert.message;
+      node.classList.remove("hidden");
+      if (alert.level === "error") {
+        node.className = "px-4 py-2 text-sm font-semibold border-b bg-red-900 text-red-100 border-red-800";
+      } else {
+        node.className = "px-4 py-2 text-sm font-medium border-b bg-amber-900 text-amber-100 border-amber-800";
+      }
+    }
     function paintOptimizerBanner(payload) {
       const node = document.getElementById("optimizer-run-banner");
       if (!node) return;
@@ -666,6 +682,7 @@
       document.getElementById("pnl").textContent = pnlLine;
       document.getElementById("cash").textContent = status.cash_usd == null ? "unavailable" : money(status.cash_usd);
       renderStatusLights(status);
+      paintAlertBanner(status.alert_banner);
       const width = Math.min(100, Math.abs(Number(status.daily_pnl_pct || 0)) / Math.max(status.daily_profit_target_pct, 0.1) * 100);
       const bar = document.getElementById("pnl-bar");
       bar.style.width = width + "%";
@@ -689,7 +706,21 @@
         "concurrent " + status.max_concurrent_positions
       ].join(" · ");
       const list = await get("/api/watchlist");
-      document.getElementById("card-watchlist").textContent = list.rows.length ? list.rows.map((row) => row.symbol + " " + Number(row.similarity_score || 0).toFixed(1)).join(", ") : "No watchlist";
+      document.getElementById("card-watchlist").textContent = list.rows.length
+        ? list.rows.map((row) => {
+            let tag = row.symbol + " " + Number(row.similarity_score || 0).toFixed(1);
+            if (row.ai_verdict === "carried_forward") tag += " (carried forward)";
+            try {
+              const reason = typeof row.selection_reason_json === "string"
+                ? JSON.parse(row.selection_reason_json)
+                : row.selection_reason_json;
+              if (reason && reason.carried_forward_from) {
+                tag += " from " + reason.carried_forward_from;
+              }
+            } catch (_err) {}
+            return tag;
+          }).join(", ")
+        : "No watchlist";
       const trades = await get("/api/trades/today");
       renderTrades(trades.rows);
       loadOptimizerResults();

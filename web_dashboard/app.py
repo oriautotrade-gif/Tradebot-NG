@@ -107,8 +107,11 @@ def create_app(
         engine = _engine_state(app)
         try:
             listed = _watchlist_count(app.state.db_path, now.date())
+            today_rows = _watchlist(app.state.db_path, now.date().isoformat())
         except Exception:
             listed = 0
+            today_rows = []
+        alert = _watchlist_alert(today_rows)
         trading = trading_state(
             now,
             settings,
@@ -133,6 +136,8 @@ def create_app(
             "daily_profit_target_pct": settings.daily_profit_target_pct,
             "max_trades_per_day": settings.max_trades_per_day,
             "max_concurrent_positions": settings.max_concurrent_positions,
+            "watchlist_count": listed,
+            "alert_banner": alert,
         }
 
     @app.get("/api/settings")
@@ -357,6 +362,34 @@ def _engine_state(app: FastAPI) -> str:
     except Exception:
         return "unavailable"
     return state if state in ("up", "down") else "unavailable"
+
+
+def _watchlist_alert(rows: list[dict]) -> dict | None:
+    if not rows:
+        return {
+            "level": "error",
+            "message": "No stocks on today's watchlist — the engine has nothing to trade.",
+        }
+    carried = []
+    for row in rows:
+        raw = row.get("selection_reason_json")
+        if not raw:
+            continue
+        try:
+            payload = json.loads(raw) if isinstance(raw, str) else raw
+        except json.JSONDecodeError:
+            continue
+        if payload.get("carried_forward"):
+            carried.append(
+                f"{row.get('symbol')} from {payload.get('carried_forward_from')} "
+                f"({payload.get('carried_forward_age_days', '?')}d old)"
+            )
+    if carried:
+        return {
+            "level": "warning",
+            "message": "Watchlist carried forward: " + "; ".join(carried),
+        }
+    return None
 
 
 def _watchlist_count(db_path: Path, day: date) -> int:
