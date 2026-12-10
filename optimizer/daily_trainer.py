@@ -30,8 +30,9 @@ from data_engine.screener import (
 )
 from db.database import DEFAULT_DB_PATH, connect
 from optimizer.ai_analyst import Candidate, analyze, params_look_overfit
+from optimizer.run_status import mark_idle, mark_running, write_status
 from optimizer.simulator import SessionLane, SimAccount, SimParams, SimPhysics, persist_backtest, simulate_session
-from utils.logger import emit_log
+from utils.logger import default_log_dir, emit_log
 
 DEBUG_TRIALS = 3
 DEBUG_SYMBOLS = 2
@@ -98,7 +99,7 @@ def _report_quotes(on_progress, *, finished: int, total: int, symbol: str, day: 
         "symbol": symbol,
         "day": day.isoformat() if day is not None else "",
     }
-    on_progress(payload)
+    on_progress(**payload)
 
 
 def _ensure_ranked_replay_tape(
@@ -334,11 +335,43 @@ def run_trainer(
         order = list(explicit)
     if not order:
         raise RuntimeError("no scored symbols")
+    trial_count = trials if trials is not None else (DEBUG_TRIALS if debug else int(settings.optimizer_trials))
+    stock_total = len(order)
+
+    def emit_progress(**fields) -> None:
+        phase = str(fields.pop("phase", "walk") or "walk")
+        payload = {
+            "running": True,
+            "phase": phase,
+            "symbol": str(fields.get("symbol") or ""),
+            "stock_total": stock_total,
+            "trial_total": trial_count,
+        }
+        if phase == "walk":
+            finished = int(fields.get("finished") or 0)
+            payload["stock_index"] = finished + (1 if payload["symbol"] else 0)
+            payload["finished"] = finished
+        elif phase == "quotes":
+            payload["stock_index"] = int(fields.get("finished") or 0)
+        if fields.get("trial"):
+            payload["trial"] = int(fields["trial"])
+        write_status(log_dir, **payload)
+        if on_progress is not None:
+            on_progress(phase=phase, **fields)
+
+    if not debug:
+        mark_running(
+            log_dir,
+            phase="starting",
+            stock_total=stock_total,
+            trial_total=trial_count,
+            stock_index=0,
+            trial=0,
+        )
     replay_gaps: dict[str, list[date]] = {}
     if engine is not None and not debug:
-        replay_gaps = _ensure_ranked_replay_tape(engine, order, days, log_dir, on_progress)
+        replay_gaps = _ensure_ranked_replay_tape(engine, order, days, log_dir, emit_progress)
         catalog = _cached_days(cache)
-    trial_count = trials if trials is not None else (DEBUG_TRIALS if debug else int(settings.optimizer_trials))
     keep_floor = float(settings.min_traded_pnl_pct)
     walk_id = str(time.time_ns())
     if account is None:
@@ -369,7 +402,7 @@ def run_trainer(
                 "trades": [],
                 "skip_reason": reason,
             }
-        _report(on_progress, symbol=symbol, day=days[0].isoformat() if days else "", finished=finished["count"])
+        emit_progress(symbol=symbol, day=days[0].isoformat() if days else "", finished=finished["count"])
         params, _value = _optimize(
             cache,
             catalog,
@@ -377,18 +410,27 @@ def run_trainer(
             days,
             settings,
             trial_count,
-            on_day=lambda day: _report(
-                on_progress,
+            on_day=lambda day: emit_progress(
                 symbol=symbol,
                 day=day.isoformat(),
                 finished=finished["count"],
+            ),
+            on_trial=lambda number: write_status(
+                log_dir,
+                running=True,
+                phase="walk",
+                symbol=symbol,
+                stock_index=finished["count"] + 1,
+                stock_total=stock_total,
+                trial=number,
+                trial_total=trial_count,
             ),
             kept=list(kept_params),
             account=account,
         )
         closed = _closed_trades(cache, catalog, symbol, days, params, settings, kept=list(kept_params), account=account)
         finished["count"] += 1
-        _report(on_progress, symbol=symbol, day=days[-1].isoformat() if days else "", finished=finished["count"])
+        emit_progress(symbol=symbol, day=days[-1].isoformat() if days else "", finished=finished["count"])
         pct = _best_day_pct(closed)
         if clears_traded_pnl(pct, keep_floor):
             kept_params.append((symbol, params))
@@ -479,6 +521,8 @@ def run_trainer(
         analyst_source = "quantitative"
     runtime = time.perf_counter() - started
     peak_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if not debug:
+        mark_idle(log_dir, keepers_count=len(keepers), stock_total=stock_total, trial_total=trial_count)
     return TrainResult(
         symbols=keepers,
         runtime_sec=runtime,
@@ -710,6 +754,7 @@ def _optimize(
     settings: Settings,
     trials: int,
     on_day=None,
+    on_trial=None,
     kept=None,
     account: SimAccount | None = None,
 ):
@@ -740,8 +785,13 @@ def _optimize(
                 trial_trades.extend(trade for trade in session.trades if trade.symbol in wanted)
         return _objective_score(trial_trades)
 
+    def _trial_progress(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
+        if on_trial is not None:
+            on_trial(int(trial.number) + 1)
+
     study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=7))
-    study.optimize(objective, n_trials=trials, n_jobs=1, show_progress_bar=False)
+    callbacks = [_trial_progress] if on_trial is not None else []
+    study.optimize(objective, n_trials=trials, n_jobs=1, show_progress_bar=False, callbacks=callbacks)
     best = _normalize_params(dict(study.best_params), settings)
     best["optimizer_objective"] = OPTIMIZER_OBJECTIVE
     best_score = float(study.best_value)
@@ -1014,7 +1064,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build the daily watchlist from cached sessions.")
     parser.add_argument("--debug", action="store_true", help="Tiny search on cached parquet only.")
     args = parser.parse_args(argv)
-    result = run_trainer(debug=args.debug)
+    log_dir = default_log_dir()
+    try:
+        result = run_trainer(debug=args.debug, log_dir=log_dir)
+    except Exception as exc:
+        if not args.debug:
+            mark_idle(log_dir, error=str(exc))
+        raise
     print(f"symbols={','.join(result.symbols)}")
     print(f"watchlist_date={result.watchlist_date}")
     print(f"runtime_sec={result.runtime_sec:.2f}")

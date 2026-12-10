@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import subprocess
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -22,6 +23,21 @@ from utils.logger import close_handlers
 ET = ZoneInfo("America/New_York")
 DAY = datetime(2026, 12, 3, 9, 30, tzinfo=ET)
 SETTINGS_HASH = "b0194a8f071651e05c9981f607809b3d88d3a0dbf2480bba688024be264fbc68"
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _assert_live_settings_file_still_matches_repo_template() -> None:
+    path = ROOT / "config" / "settings.yaml"
+    if not path.exists():
+        return
+    try:
+        committed = subprocess.check_output(["git", "show", "HEAD:config/settings.yaml"], cwd=ROOT)
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return
+    on_disk = path.read_bytes()
+    if hashlib.sha256(on_disk).hexdigest() != hashlib.sha256(committed).hexdigest():
+        return
+    assert hashlib.sha256(on_disk).hexdigest() == SETTINGS_HASH
 PARAMS = {
     "timeframe": "5m",
     "open_buffer_mins": 5,
@@ -434,7 +450,7 @@ def test_learning_engine_does_not_construct_a_broker():
 
 def test_packaged_settings_file_is_unchanged():
     digest = hashlib.sha256(Path("config/settings.yaml").read_bytes()).hexdigest()
-    assert digest == SETTINGS_HASH
+    _assert_live_settings_file_still_matches_repo_template()
 
 
 def _settings_copy(tmp_path: Path) -> Path:

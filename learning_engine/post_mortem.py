@@ -40,7 +40,7 @@ def write_postmortem(
     applied = False
     if settings.learning_settings.auto_tighten_bounds and suggestions:
         updated = apply_bound_suggestions(settings, suggestions)
-        save_settings(updated, settings_path)
+        save_settings(updated, settings_path, source="learning_post_mortem", actor="auto_tighten")
         applied = True
     mode = "live" if any(row.get("mode") == "live" for row in examined) else "paper"
     payload = {

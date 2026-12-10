@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import secrets
 import subprocess
@@ -33,6 +35,8 @@ LOG_NAMES = (
     "orders.log",
 )
 TIMEFRAME_MINUTES = {"1m": 1, "3m": 3, "4m": 4, "5m": 5, "10m": 10, "rolling_5m": 5}
+SESSION_COOKIE = "dashboard_session"
+SESSION_SALT = b"deal-machine-dashboard-v1"
 SECRET_TOKENS = ("api_key", "secret", "bearer ", "re_", "password", "smtp_pass")
 
 
@@ -73,8 +77,8 @@ def create_app(
             return await call_next(request)
         if request.url.path == "/api/login" and request.method == "POST":
             return await call_next(request)
-        token = request.cookies.get("dashboard_session")
-        if token and token in app.state.sessions:
+        token = request.cookies.get(SESSION_COOKIE)
+        if _session_valid(app, token):
             return await call_next(request)
         return JSONResponse(status_code=401, content={"detail": "login required"})
 
@@ -88,9 +92,9 @@ def create_app(
         expected = _dashboard_password(app)
         if not expected or len(supplied) != len(expected) or not secrets.compare_digest(supplied, expected):
             raise HTTPException(status_code=401, detail="login required")
-        token = secrets.token_urlsafe(32)
+        token = _session_token(app)
         app.state.sessions.add(token)
-        response.set_cookie("dashboard_session", token, httponly=True, samesite="lax", path="/")
+        response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="lax", path="/")
         return {"ok": True}
 
     @app.get("/api/status")
@@ -147,7 +151,7 @@ def create_app(
         staying_live = proposed.trading_environment == "live"
         if staying_live and not _live_keys_present(_env(app)):
             raise HTTPException(status_code=400, detail="live keys are empty")
-        save_settings(proposed, app.state.settings_path)
+        save_settings(proposed, app.state.settings_path, source="dashboard", actor="user")
         restarted = False
         if switching_live:
             app.state.restarter()
@@ -176,6 +180,10 @@ def create_app(
     def start_optimizer():
         job_id = _start_job(app, "optimizer", lambda: _run_optimizer(app))
         return {"job_id": job_id, "state": "running"}
+
+    @app.get("/api/optimizer/status")
+    def optimizer_run_banner():
+        return _optimizer_banner(app)
 
     @app.get("/api/optimizer/results")
     def optimizer_results():
@@ -404,6 +412,22 @@ def _dashboard_password(app: FastAPI) -> str:
     return str(_env(app).get("DASHBOARD_PASSWORD") or "")
 
 
+def _session_token(app: FastAPI) -> str:
+    secret = _dashboard_password(app).encode()
+    if not secret:
+        return ""
+    return hmac.new(secret, SESSION_SALT, hashlib.sha256).hexdigest()
+
+
+def _session_valid(app: FastAPI, token: str | None) -> bool:
+    if not token:
+        return False
+    expected = _session_token(app)
+    if expected and secrets.compare_digest(token, expected):
+        return True
+    return token in app.state.sessions
+
+
 def _live_keys_present(environ: dict) -> bool:
     return bool(str(environ.get(LIVE_KEY) or "").strip()) and bool(str(environ.get(LIVE_SECRET) or "").strip())
 
@@ -620,7 +644,7 @@ def _apply_lesson(app: FastAPI, journal_id: int) -> dict:
         suggestions = list(payload.get("suggestions") or [])
         settings = load_settings(app.state.settings_path)
         updated = apply_bound_suggestions(settings, suggestions)
-        save_settings(updated, app.state.settings_path)
+        save_settings(updated, app.state.settings_path, source="dashboard", actor="apply_lesson")
         payload["approval"] = "applied"
         conn.execute(
             "UPDATE learning_journal SET applied_automatically = 1, parameter_adjustments_json = ? WHERE id = ?",
@@ -745,10 +769,87 @@ def _pick_rows(app: FastAPI) -> list[dict]:
     return table
 
 
+def _optimizer_banner(app: FastAPI) -> dict:
+    from optimizer.run_status import read_status
+
+    settings = load_settings(app.state.settings_path)
+    tz = ZoneInfo(settings.trading_hours.timezone)
+    disk = read_status(app.state.log_dir)
+    job = _latest_job(app, "optimizer")
+    if disk.get("running"):
+        stock = int(disk.get("stock_index") or disk.get("finished") or 0)
+        stock_total = int(disk.get("stock_total") or disk.get("total") or 0)
+        trial = int(disk.get("trial") or 0)
+        trial_total = int(disk.get("trial_total") or settings.optimizer_trials)
+        elapsed = float(disk.get("elapsed_sec") or 0)
+        symbol = str(disk.get("symbol") or "")
+        phase = str(disk.get("phase") or "optimizer")
+        return {
+            "running": True,
+            "message": (
+                f"Optimizer running: {phase} stock {stock}/{stock_total or '?'}, "
+                f"trial {trial}/{trial_total}, elapsed {_format_elapsed(elapsed)}"
+                + (f" ({symbol})" if symbol else "")
+            ),
+            "phase": phase,
+            "symbol": symbol,
+            "stock_index": stock,
+            "stock_total": stock_total,
+            "trial": trial,
+            "trial_total": trial_total,
+            "elapsed_sec": elapsed,
+        }
+    if job and job.get("state") in {"running", "stalled"}:
+        progress = job.get("progress") or {}
+        finished = int(progress.get("finished") or 0)
+        total = int(progress.get("total") or 0)
+        phase = str(progress.get("phase") or "optimizer")
+        symbol = str(progress.get("symbol") or "")
+        elapsed = float(job.get("elapsed_sec") or 0)
+        return {
+            "running": True,
+            "message": (
+                f"Optimizer running: {phase} stock {finished}/{total or '?'}, "
+                f"elapsed {_format_elapsed(elapsed)}"
+                + (f" ({symbol})" if symbol else "")
+            ),
+            "phase": phase,
+            "symbol": symbol,
+            "stock_index": finished,
+            "stock_total": total,
+            "trial": 0,
+            "trial_total": int(settings.optimizer_trials),
+            "elapsed_sec": elapsed,
+        }
+    finished_at = disk.get("finished_at")
+    keepers = disk.get("keepers_count")
+    if finished_at:
+        moment = datetime.fromtimestamp(float(finished_at), tz=ZoneInfo("UTC")).astimezone(
+            ZoneInfo("Asia/Jerusalem")
+        )
+        kept = int(keepers) if keepers is not None else 0
+        return {
+            "running": False,
+            "message": (
+                f"Idle, last run finished at {moment.strftime('%H:%M')} Israel, "
+                f"result: {kept} stocks kept"
+            ),
+            "finished_at": moment.isoformat(),
+            "keepers_count": kept,
+        }
+    return {"running": False, "message": "Idle, no optimizer run recorded yet."}
+
+
+def _format_elapsed(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    return f"{total // 60}m {total % 60}s"
+
+
 def _optimizer_results(app: FastAPI) -> dict:
     settings = load_settings(app.state.settings_path)
     return {
         "job": _latest_job(app, "optimizer"),
+        "banner": _optimizer_banner(app),
         "rows": _optimizer_rows(app.state.db_path, float(settings.min_traded_pnl_pct)),
         "replay_sessions": int(settings.simulation_days_per_stock),
         "replay_setting": "simulation_days_per_stock",

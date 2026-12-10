@@ -78,7 +78,7 @@ def calibrate(
 def _write_profile(path: Path, settings: Settings, profile: TargetDnaProfile) -> None:
     payload = settings.model_dump()
     payload["target_dna_profile"] = profile.model_dump()
-    save_settings(Settings.model_validate(payload), path)
+    save_settings(Settings.model_validate(payload), path, source="dna_calibrator", actor="calibrate")
 
 
 def main(argv: list[str] | None = None) -> int:

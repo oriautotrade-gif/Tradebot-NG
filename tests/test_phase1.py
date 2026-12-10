@@ -110,8 +110,11 @@ def _close_log_handlers():
     close_handlers()
 
 
-def test_repo_settings_match_defaults():
-    loaded = load_settings(ROOT / "config" / "settings.yaml")
+def test_repo_settings_match_defaults(tmp_path: Path):
+    committed = subprocess.check_output(["git", "show", "HEAD:config/settings.yaml"], cwd=ROOT)
+    path = tmp_path / "settings.yaml"
+    path.write_bytes(committed)
+    loaded = load_settings(path)
     assert loaded == Settings()
     assert loaded.trading_environment == "paper"
     assert loaded.llm_provider == "openrouter"

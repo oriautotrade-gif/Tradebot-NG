@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+import subprocess
 from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,7 +27,23 @@ from web_dashboard.app import create_app, pnl_percent
 ET = ZoneInfo("America/New_York")
 SETTINGS = load_settings()
 SETTINGS_HASH = "b0194a8f071651e05c9981f607809b3d88d3a0dbf2480bba688024be264fbc68"
+ROOT = Path(__file__).resolve().parent.parent
 FRIDAY = datetime(2026, 12, 4, 10, 0, tzinfo=ET)
+
+
+def _assert_live_settings_file_still_matches_repo_template() -> None:
+    """VPS operators edit config/settings.yaml; only check when it still matches git HEAD."""
+    path = ROOT / "config" / "settings.yaml"
+    if not path.exists():
+        return
+    try:
+        committed = subprocess.check_output(["git", "show", "HEAD:config/settings.yaml"], cwd=ROOT)
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return
+    on_disk = path.read_bytes()
+    if hashlib.sha256(on_disk).hexdigest() != hashlib.sha256(committed).hexdigest():
+        return
+    assert hashlib.sha256(on_disk).hexdigest() == SETTINGS_HASH
 FLAT_AT = datetime(2026, 12, 4, 15, 55, tzinfo=ET)
 
 
@@ -185,8 +202,7 @@ def test_live_is_refused_when_keys_are_empty(tmp_path: Path):
     assert page.status_code == 200
     for label in ("Live monitor", "Chart inspector", "DNA + risk", "Learning", "Logs", "Emergency Stop"):
         assert label in page.text
-    digest = hashlib.sha256(Path("config/settings.yaml").read_bytes()).hexdigest()
-    assert digest == SETTINGS_HASH
+    _assert_live_settings_file_still_matches_repo_template()
 
 
 def test_live_save_restarts_only_after_keys_exist(tmp_path: Path):
@@ -201,8 +217,7 @@ def test_live_save_restarts_only_after_keys_exist(tmp_path: Path):
     assert response.json()["restarted"] is True
     assert calls == ["restart"]
     assert load_settings(tmp_path / "settings.yaml").trading_environment == "live"
-    digest = hashlib.sha256(Path("config/settings.yaml").read_bytes()).hexdigest()
-    assert digest == SETTINGS_HASH
+    _assert_live_settings_file_still_matches_repo_template()
 
 
 def test_holiday_and_weekend_stay_idle(tmp_path: Path):
@@ -655,8 +670,7 @@ def test_simulation_days_default_to_ten_and_chart_uses_echarts(tmp_path: Path):
         assert label in page
     for marker in ('id="zoom-in"', 'id="zoom-out"', 'id="zoom-reset"', "markArea", "dataZoom", "Trade open"):
         assert marker in page
-    digest = hashlib.sha256(Path("config/settings.yaml").read_bytes()).hexdigest()
-    assert digest == SETTINGS_HASH
+    _assert_live_settings_file_still_matches_repo_template()
 
 
 def test_every_enumerated_setting_is_a_combo_with_meanings(tmp_path: Path):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -13,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DEFAULT_SETTINGS_PATH = Path(__file__).resolve().parent / "settings.yaml"
+SETTINGS_CHANGELOG_NAME = "settings-changes.log"
 _TIME = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 _SYMBOL = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 ALLOWED_TIMEFRAMES = ("3m", "4m", "5m", "10m", "rolling_5m")
@@ -292,9 +294,61 @@ def load_settings(path: Path | None = None) -> Settings:
     return Settings.model_validate(raw)
 
 
-def save_settings(settings: Settings, path: Path | None = None) -> None:
+def settings_changelog_path(settings_path: Path) -> Path:
+    return settings_path.parent / SETTINGS_CHANGELOG_NAME
+
+
+def _settings_diff(before: Settings | None, after: Settings) -> str:
+    if before is None:
+        return "initial write"
+    left = before.model_dump()
+    right = after.model_dump()
+    changed: list[str] = []
+
+    def walk(prefix: str, a: Any, b: Any) -> None:
+        if a == b:
+            return
+        if isinstance(a, dict) and isinstance(b, dict):
+            keys = sorted(set(a) | set(b))
+            for key in keys:
+                walk(f"{prefix}.{key}" if prefix else key, a.get(key), b.get(key))
+            return
+        changed.append(f"{prefix}={b!r}")
+
+    walk("", left, right)
+    return "; ".join(changed) if changed else "no changes"
+
+
+def append_settings_changelog(
+    settings_path: Path,
+    *,
+    source: str,
+    actor: str,
+    summary: str,
+) -> None:
+    line = (
+        f"{datetime.now(timezone.utc).isoformat()}\t{source}\t{actor}\t{summary}\n"
+    )
+    changelog = settings_changelog_path(settings_path)
+    changelog.parent.mkdir(parents=True, exist_ok=True)
+    with changelog.open("a", encoding="utf-8") as handle:
+        handle.write(line)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def save_settings(
+    settings: Settings,
+    path: Path | None = None,
+    *,
+    source: str = "unknown",
+    actor: str = "system",
+) -> None:
     """Validate, then replace the YAML file in one atomic rename."""
     settings_path = Path(path) if path is not None else DEFAULT_SETTINGS_PATH
+    before: Settings | None = None
+    if settings_path.exists():
+        before = load_settings(settings_path)
     validated = Settings.model_validate(settings.model_dump())
     payload = validated.model_dump(mode="python")
     text = yaml.dump(
@@ -327,12 +381,41 @@ def save_settings(settings: Settings, path: Path | None = None) -> None:
         except FileNotFoundError:
             pass
         raise
+    _append_settings_changelog(before, validated, settings_path, source=source, actor=actor)
 
 
-def update_settings(path: Path, changes: dict[str, Any]) -> Settings:
+def _append_settings_changelog(
+    before: Settings | None,
+    validated: Settings,
+    settings_path: Path,
+    *,
+    source: str,
+    actor: str,
+) -> None:
+    summary = _settings_diff(before, validated)
+    append_settings_changelog(settings_path, source=source, actor=actor, summary=summary)
+
+
+def _deep_merge_settings(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key, value in patch.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_settings(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def update_settings(
+    path: Path,
+    changes: dict[str, Any],
+    *,
+    source: str = "unknown",
+    actor: str = "system",
+) -> Settings:
     """Validate a top-level patch and save it. Invalid patches leave the file untouched."""
     current = load_settings(path).model_dump()
-    current.update(changes)
-    validated = Settings.model_validate(current)
-    save_settings(validated, path)
+    merged = _deep_merge_settings(current, changes)
+    validated = Settings.model_validate(merged)
+    save_settings(validated, path, source=source, actor=actor)
     return validated

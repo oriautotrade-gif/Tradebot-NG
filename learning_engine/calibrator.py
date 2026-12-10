@@ -355,7 +355,12 @@ def _update_physics(conn, now: datetime, settings: Settings, settings_path: Path
             "stop_slippage_multiplier": multiplier,
         }
     )
-    save_settings(settings.model_copy(update={"simulator_physics": updated_physics}), settings_path)
+    save_settings(
+        settings.model_copy(update={"simulator_physics": updated_physics}),
+        settings_path,
+        source="learning_calibrator",
+        actor="session_end",
+    )
     local_day = now.astimezone(ZoneInfo(settings.trading_hours.timezone)).date()
     conn.execute(
         """
