@@ -803,6 +803,8 @@ def _walk_rows(chosen: list[tuple]) -> list[dict]:
         }
         for field in _RESULT_FIELDS:
             item[field] = params.get(field)
+        item["optimizer_objective"] = params.get("optimizer_objective")
+        item["trial_best_day_pct"] = params.get("trial_best_day_pct")
         table.append(item)
     return table
 

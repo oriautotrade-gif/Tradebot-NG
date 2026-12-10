@@ -418,6 +418,93 @@ def test_event_risk_is_removed_and_bounds_are_flagged():
     )
 
 
+def test_objective_score_uses_best_day_and_penalizes_no_trades():
+    from types import SimpleNamespace
+
+    from optimizer.daily_trainer import OBJECTIVE_NO_TRADE_SCORE, _objective_score
+
+    assert _objective_score([]) == OBJECTIVE_NO_TRADE_SCORE
+    assert _objective_score(
+        [SimpleNamespace(day=DAY, entry_price=None, qty=100.0, pnl_usd=1.0)]
+    ) == OBJECTIVE_NO_TRADE_SCORE
+    trades = [
+        SimpleNamespace(day=date(2026, 12, 1), entry_price=100.0, qty=100.0, pnl_usd=20.0),
+        SimpleNamespace(day=date(2026, 12, 2), entry_price=100.0, qty=100.0, pnl_usd=80.0),
+    ]
+    assert _objective_score(trades) == pytest.approx(0.8)
+
+
+def test_optimize_picks_trial_with_highest_best_day(monkeypatch):
+    from optimizer import daily_trainer as dt
+    from optimizer.simulator import SessionLane, SimParams, SimSession, SimTrade
+
+    day = DAY
+    empty_pair = (pd.DataFrame(), pd.DataFrame())
+    settings = SETTINGS
+
+    monkeypatch.setattr(dt, "_load_pairs", lambda *args, **kwargs: {("AAA", day): empty_pair})
+
+    def lanes(loaded, session_day, kept, candidates):
+        symbol, params = candidates[0]
+        return [SessionLane(symbol, empty_pair[0], empty_pair[1], params)]
+
+    monkeypatch.setattr(dt, "_session_lanes", lanes)
+
+    trail_options = [0.1, 0.6, 1.1]
+
+    def suggest(trial, settings):
+        tsp = float(trial.suggest_categorical("trailing_step_pct", trail_options))
+        return SimParams(
+            timeframe="5m",
+            open_buffer_mins=int(settings.open_buffer_mins),
+            overextension_pct=5.0,
+            min_rvol=0.1,
+            initial_stop_offset_pct=0.5,
+            trailing_step_pct=tsp,
+            stop_update_delay_sec=2,
+        )
+
+    monkeypatch.setattr(dt, "_suggest", suggest)
+
+    best_by_step = {0.1: 0.4, 0.6: 1.1, 1.1: 0.55}
+
+    def simulate(session_lanes, physics, sim_settings, session_day, account=None, on_pulse=None):
+        step = round(session_lanes[0].params.trailing_step_pct, 2)
+        pct = best_by_step[step]
+        notional = 100.0 * 100.0
+        trade = SimTrade(
+            trade_id="AAA-1",
+            symbol="AAA",
+            day=session_day,
+            side="long",
+            entry_time=_et(10, 0),
+            entry_price=100.0,
+            entry_bid=100.0,
+            entry_ask=100.0,
+            exit_time=_et(11, 0),
+            exit_price=100.0,
+            qty=100.0,
+            pnl_usd=notional * pct / 100.0,
+            pnl_pct=pct,
+        )
+        return SimSession(trades=[trade], rejections={})
+
+    monkeypatch.setattr(dt, "simulate_session", simulate)
+
+    params, score = dt._optimize(
+        Path("/tmp/unused"),
+        {"AAA": {day}},
+        ["AAA"],
+        [day],
+        settings,
+        trials=3,
+    )
+    assert score == pytest.approx(1.1)
+    assert params["trailing_step_pct"] == pytest.approx(0.6)
+    assert params["optimizer_objective"] == dt.OPTIMIZER_OBJECTIVE
+    assert params["trial_best_day_pct"] == pytest.approx(1.1)
+
+
 def test_keep_rule_uses_the_best_day_not_the_pooled_replay():
     from datetime import date
     from types import SimpleNamespace

@@ -37,6 +37,8 @@ DEBUG_TRIALS = 3
 DEBUG_SYMBOLS = 2
 PAPER_NOTIONAL = 100_000.0
 FALLBACK_CACHE = Path("/tmp/phase2_screener_cache")
+OPTIMIZER_OBJECTIVE = "best_day_pct"
+OBJECTIVE_NO_TRADE_SCORE = -1_000_000.0
 
 
 @dataclass
@@ -366,7 +368,7 @@ def _closed_trades(cache, catalog, symbol: str, days, params_dict, settings: Set
     loaded = _load_pairs(cache, catalog, [symbol, *[name for name, _ in kept]], days)
     closed = []
     for day in days:
-        lanes = _session_lanes(loaded, day, kept, [(symbol, SimParams(**params_dict))])
+        lanes = _session_lanes(loaded, day, kept, [(symbol, SimParams(**_sim_only_params(params_dict)))])
         if lanes is None:
             continue
         session = simulate_session(lanes, physics, settings, day, account=account)
@@ -440,7 +442,7 @@ def _watchlist_session(cache, catalog, keepers, params_by_symbol, days, settings
     lanes_params = []
     for symbol in keepers:
         try:
-            lanes_params.append((symbol, SimParams(**params_by_symbol[symbol])))
+            lanes_params.append((symbol, SimParams(**_sim_only_params(params_by_symbol[symbol]))))
         except (KeyError, TypeError):
             continue
     loaded = _load_pairs(cache, catalog, [symbol for symbol, _ in lanes_params], days)
@@ -511,6 +513,20 @@ def _notional_pct(trades) -> float | None:
     return dollars / notional * 100.0
 
 
+def _sim_only_params(params_dict: dict) -> dict:
+    """Drop optimizer metadata keys before building SimParams."""
+    fields = SimParams.__dataclass_fields__
+    return {key: params_dict[key] for key in fields if key in params_dict}
+
+
+def _objective_score(trades) -> float:
+    """Trial score: best single-day PnL % of entry notional, or a large negative if no closes."""
+    pct = _best_day_pct(trades)
+    if pct is None:
+        return OBJECTIVE_NO_TRADE_SCORE
+    return float(pct)
+
+
 def _best_day_pct(trades) -> float | None:
     """Highest daily profit as a percent of that day's entry notional."""
     if not trades:
@@ -547,7 +563,7 @@ def _optimize(
 
     def objective(trial: optuna.Trial) -> float:
         params = _suggest(trial, settings)
-        scores: list[float] = []
+        trial_trades = []
         for day in days:
             for symbol in symbols:
                 lanes = _session_lanes(loaded, day, kept, [(symbol, params)])
@@ -563,16 +579,19 @@ def _optimize(
                     account=account,
                     on_pulse=None if on_day is None else (lambda: on_day(day)),
                 )
-                trades = [trade for trade in session.trades if trade.symbol in wanted]
-                if trades:
-                    scores.append(sum(trade.pnl_pct for trade in trades) / len(trades))
-        if not scores:
-            return -0.01
-        return float(sum(scores) / len(scores))
+                trial_trades.extend(trade for trade in session.trades if trade.symbol in wanted)
+        return _objective_score(trial_trades)
 
     study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=7))
     study.optimize(objective, n_trials=trials, n_jobs=1, show_progress_bar=False)
-    return _normalize_params(dict(study.best_params), settings), float(study.best_value)
+    best = _normalize_params(dict(study.best_params), settings)
+    best["optimizer_objective"] = OPTIMIZER_OBJECTIVE
+    best_score = float(study.best_value)
+    if best_score <= OBJECTIVE_NO_TRADE_SCORE + 1.0:
+        best["trial_best_day_pct"] = None
+    else:
+        best["trial_best_day_pct"] = best_score
+    return best, best_score
 
 
 def _load_pairs(cache: Path, catalog: dict[str, set[date]], symbols: list[str], days: list[date]):
