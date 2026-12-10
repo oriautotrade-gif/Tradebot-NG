@@ -545,10 +545,17 @@ def _run_optimizer(app: FastAPI) -> dict:
     order = ranked_symbols(rows)
     ranked = len(order)
 
-    def on_walk(**fields) -> None:
-        _note_progress(app, phase="walk", total=ranked, **fields)
+    quote_slots = ranked * max(1, int(settings.simulation_days_per_stock))
 
-    _note_progress(app, phase="walk", symbol="", day="", finished=0, total=ranked)
+    def on_trainer(**fields) -> None:
+        phase = str(fields.pop("phase", "walk") or "walk")
+        if phase == "walk" and "total" not in fields:
+            fields["total"] = ranked
+        if phase == "quotes" and "total" not in fields:
+            fields["total"] = quote_slots
+        _note_progress(app, phase=phase, **fields)
+
+    _note_progress(app, phase="quotes", symbol="", day="", finished=0, total=quote_slots)
     result = run_trainer(
         debug=False,
         symbols=order,
@@ -556,7 +563,7 @@ def _run_optimizer(app: FastAPI) -> dict:
         cache_dir=cache,
         db_path=app.state.db_path,
         log_dir=app.state.log_dir,
-        on_progress=on_walk,
+        on_progress=on_trainer,
     )
     annotate_pick_rows(
         rows,

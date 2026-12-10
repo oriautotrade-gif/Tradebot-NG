@@ -192,6 +192,10 @@ class Settings(BaseModel):
         ge=0,
         description="Walk keeps a name when its best replay day clears this % of entry notional.",
     )
+    fallback_fill_watchlist: bool = Field(
+        default=False,
+        description="When on, fills empty watchlist slots with best replay scores below the keep floor.",
+    )
 
     @model_validator(mode="before")
     @classmethod

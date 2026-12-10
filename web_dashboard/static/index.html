@@ -711,7 +711,12 @@
       if (job.state === "running" || job.state === "stalled") {
         const where = [];
         if (progress.phase === "pick") where.push(progress.symbol ? "scoring " + progress.symbol : "scoring the pool");
-        else {
+        else if (progress.phase === "quotes") {
+          const slot = Number(progress.total) || 0;
+          const done = Number(progress.finished) || 0;
+          where.push("downloading quotes " + done + "/" + (slot || "?"));
+          if (progress.symbol) where.push(progress.symbol);
+        } else {
           if (progress.symbol) where.push(progress.symbol);
           if (progress.day) where.push(progress.day);
         }
@@ -1004,6 +1009,7 @@
       open_buffer_mins: "No entries until 09:30 plus this many minutes, and none from 15:55 NY onward. Unit: minutes. Fixed from this tab—not searched by the optimizer. Lower: earlier entries after the bell. Higher: longer wait for the open to settle. Example: 5 minutes → earliest entry window 09:35; breakout signals before that are ignored.",
       optimizer_trials: "How many random parameter sets Optuna tries for each stock during the walk. Unit: count (trials per symbol). It samples inside your bounds below—it does not brute-force every combination. Lower: faster nightly run, might miss a good mix. Higher: slower run, better odds of finding a strong combo. Example: 12 trials might test twelve different stop widths; 60 tries more trailing-step ideas on the same replay days.",
       min_traded_pnl_pct: "Walk keep rule: a stock is kept only if its best replayed day makes at least this much profit versus that day's entry size. Unit: percent of entry notional. Lower: easier to keep names, more may reach the watchlist. Higher: stricter filter, fewer names pass. Example: at 0.5%, a $10,000 entry needs a $50+ profit on its best replay day; at 1.0% it needs $100+.",
+      fallback_fill_watchlist: "When on, empty watchlist slots are filled with the best replay scores below the keep floor (still ranked). Default off until you choose. Does not change the keep floor for names that already cleared it.",
       max_concurrent_positions: "How many positions may be open at once. A count.",
       capital_allocation_mode: "How cash is split across entries. The margin cap applies after the split.",
       trading_hours: "The clock window when the bot may trade.",

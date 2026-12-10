@@ -83,6 +83,122 @@ def ranked_symbols(rows: list[dict]) -> list[str]:
     return [str(row["symbol"]) for row in scored]
 
 
+def _missing_replay_days(catalog: dict[str, set[date]], symbol: str, days: list[date]) -> list[date]:
+    have = catalog.get(symbol.upper(), set())
+    return [day for day in days if day not in have]
+
+
+def _report_quotes(on_progress, *, finished: int, total: int, symbol: str, day: date | None = None) -> None:
+    if on_progress is None:
+        return
+    payload = {
+        "phase": "quotes",
+        "finished": finished,
+        "total": total,
+        "symbol": symbol,
+        "day": day.isoformat() if day is not None else "",
+    }
+    on_progress(payload)
+
+
+def _ensure_ranked_replay_tape(
+    engine,
+    symbols: list[str],
+    replay_days: list[date],
+    log_dir: Path | None,
+    on_progress,
+    retries: int = 2,
+) -> dict[str, list[date]]:
+    """Download 1s quote tape for every ranked name before the optimizer walk."""
+    sessions = [engine.session_for_day(day) for day in replay_days]
+    gaps: dict[str, list[date]] = {}
+    total = len(symbols) * len(replay_days)
+    done = 0
+    for symbol in symbols:
+        name = symbol.upper()
+        _report_quotes(on_progress, finished=done, total=total, symbol=name)
+        last_error = ""
+        for attempt in range(retries + 1):
+            try:
+                report = engine.ensure([name], sessions)
+                emit_log(
+                    "optimizer",
+                    "INFO",
+                    "replay tape prefetch",
+                    symbol=name,
+                    context={
+                        "fetched": [f"{s}:{d.isoformat()}" for s, d in report.fetched],
+                        "cached": [f"{s}:{d.isoformat()}" for s, d in report.cached],
+                        "attempt": attempt + 1,
+                    },
+                    log_dir=log_dir,
+                )
+                break
+            except Exception as exc:
+                last_error = str(exc)
+                emit_log(
+                    "optimizer",
+                    "ERROR",
+                    "replay tape prefetch failed",
+                    symbol=name,
+                    context={"attempt": attempt + 1, "error": last_error},
+                    log_dir=log_dir,
+                )
+                if attempt < retries:
+                    time.sleep(engine.retry_sleep)
+        for day in replay_days:
+            done += 1
+            _report_quotes(on_progress, finished=done, total=total, symbol=name, day=day)
+            if day not in engine.cached_dates(name, "quotes_1s"):
+                gaps.setdefault(name, []).append(day)
+                emit_log(
+                    "optimizer",
+                    "ERROR",
+                    "no 1s quote data after prefetch",
+                    symbol=name,
+                    context={"day": day.isoformat(), "alpaca_error": last_error or "empty file"},
+                    log_dir=log_dir,
+                )
+    if gaps:
+        emit_log(
+            "optimizer",
+            "ERROR",
+            "ranked symbols missing replay tape after prefetch",
+            context={sym: [d.isoformat() for d in days] for sym, days in gaps.items()},
+            log_dir=log_dir,
+        )
+    return gaps
+
+
+def _apply_fallback_fill(walk: list[dict], keepers: list[str], settings: Settings) -> None:
+    if not settings.fallback_fill_watchlist:
+        return
+    limit = max(1, int(settings.max_daily_stocks))
+    if len(keepers) >= limit:
+        return
+    pool = [
+        step
+        for step in walk
+        if not step.get("kept")
+        and step.get("pnl_pct") is not None
+        and not step.get("skip_reason")
+    ]
+    pool.sort(key=lambda row: (-float(row["pnl_pct"]), str(row.get("symbol") or "")))
+    for step in pool:
+        if len(keepers) >= limit:
+            break
+        symbol = str(step["symbol"])
+        if symbol in keepers:
+            continue
+        step["kept"] = True
+        step["reason"] = (
+            f"Fallback fill: best day was {float(step['pnl_pct']):.2f}% of entry notional "
+            f"(below {float(settings.min_traded_pnl_pct):.2f}% keep floor)."
+        )
+        step["fallback_fill"] = True
+        keepers.append(symbol)
+
+
 def walk_candidates(symbols: list[str], limit: int, evaluate, floor_pct: float) -> tuple[list[str], list[dict]]:
     """Optimize down the similarity list until `limit` names clear the keep floor, or the list ends."""
     kept: list[str] = []
@@ -98,7 +214,7 @@ def walk_candidates(symbols: list[str], limit: int, evaluate, floor_pct: float) 
                 "symbol": symbol,
                 "rank": len(walk) + 1,
                 "kept": ok,
-                "reason": walk_reason(ok, pct, floor_pct),
+                "reason": outcome.get("skip_reason") or walk_reason(ok, pct, floor_pct),
                 "pnl_pct": pct,
                 "pnl_usd": outcome.get("pnl_usd"),
                 "params": dict(outcome.get("params") or {}),
@@ -160,6 +276,7 @@ def run_trainer(
     settings = load_settings(settings_path or DEFAULT_SETTINGS_PATH)
     cache = Path(cache_dir) if cache_dir is not None else _resolve_cache(debug)
     explicit = None if symbols is None else [symbol.upper() for symbol in symbols]
+    engine = None
     if explicit is None and not debug:
         from data_engine.downloader import DataDownloader
 
@@ -176,6 +293,14 @@ def run_trainer(
             db_path=Path(db_path) if db_path is not None else DEFAULT_DB_PATH,
         )
         explicit = ranked_symbols(picked)
+    elif not debug:
+        from data_engine.downloader import DataDownloader
+
+        engine = DataDownloader(
+            cache_dir=cache,
+            settings_path=settings_path or DEFAULT_SETTINGS_PATH,
+            log_dir=log_dir,
+        )
     catalog = _cached_days(cache)
     if not catalog:
         raise RuntimeError("no cached bars and quotes")
@@ -184,7 +309,14 @@ def run_trainer(
     # screened on that window, or the latest session can miss its own profile.
     screen_count = max(1, int(settings.simulation_days_per_stock))
     screen_window = all_days[-screen_count:]
-    days = all_days[-simulation_day_count(settings, debug):]
+    day_count = simulation_day_count(settings, debug)
+    if engine is not None:
+        try:
+            days = [session.day for session in engine.recent_sessions(day_count)]
+        except RuntimeError:
+            days = all_days[-day_count:]
+    else:
+        days = all_days[-day_count:]
     stats_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
     stats = _execution_stats(stats_path) if stats_path.exists() else {}
     measured = _measure_window(cache, catalog, screen_window, explicit)
@@ -202,6 +334,10 @@ def run_trainer(
         order = list(explicit)
     if not order:
         raise RuntimeError("no scored symbols")
+    replay_gaps: dict[str, list[date]] = {}
+    if engine is not None and not debug:
+        replay_gaps = _ensure_ranked_replay_tape(engine, order, days, log_dir, on_progress)
+        catalog = _cached_days(cache)
     trial_count = trials if trials is not None else (DEBUG_TRIALS if debug else int(settings.optimizer_trials))
     keep_floor = float(settings.min_traded_pnl_pct)
     walk_id = str(time.time_ns())
@@ -212,6 +348,27 @@ def run_trainer(
     kept_params: list[tuple[str, dict]] = []
 
     def evaluate(symbol: str) -> dict:
+        missing = replay_gaps.get(symbol.upper())
+        if missing is None:
+            missing = _missing_replay_days(catalog, symbol, days)
+        if missing:
+            reason = f"Skipped optimizer: missing 1s quote tape for {', '.join(d.isoformat() for d in missing)}."
+            emit_log(
+                "optimizer",
+                "ERROR",
+                "walk skipped missing replay tape",
+                symbol=symbol.upper(),
+                context={"missing_days": [d.isoformat() for d in missing]},
+                log_dir=log_dir,
+            )
+            finished["count"] += 1
+            return {
+                "pct": None,
+                "pnl_usd": 0.0,
+                "params": {"optimizer_objective": OPTIMIZER_OBJECTIVE},
+                "trades": [],
+                "skip_reason": reason,
+            }
         _report(on_progress, symbol=symbol, day=days[0].isoformat() if days else "", finished=finished["count"])
         params, _value = _optimize(
             cache,
@@ -243,6 +400,7 @@ def run_trainer(
         }
 
     keepers, walk = walk_candidates(order, settings.max_daily_stocks, evaluate, keep_floor)
+    _apply_fallback_fill(walk, keepers, settings)
     _persist_walk(db_path, days, walk, walk_id)
     by_symbol = {row.symbol: row for row in assessed}
     screened = [_hit(by_symbol[symbol]) for symbol in keepers if symbol in by_symbol]

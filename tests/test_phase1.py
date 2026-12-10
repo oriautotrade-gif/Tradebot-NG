@@ -143,6 +143,7 @@ def test_repo_settings_match_defaults():
     assert loaded.open_buffer_mins == 5
     assert loaded.optimizer_trials == 12
     assert loaded.min_traded_pnl_pct == 0.5
+    assert loaded.fallback_fill_watchlist is False
     assert (bounds.overextension_pct.min, bounds.overextension_pct.max) == (1.5, 5.0)
     assert (bounds.min_rvol.min, bounds.min_rvol.max) == (0.8, 2.5)
     assert (bounds.initial_stop_offset_pct.min, bounds.initial_stop_offset_pct.max) == (
