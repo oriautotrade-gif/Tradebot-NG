@@ -752,9 +752,12 @@
           if (row.date && dates.indexOf(row.date) < 0) dates.push(row.date);
         });
         dates.sort();
+        const replayN = payload.replay_sessions != null ? payload.replay_sessions : "";
+        const replayKey = payload.replay_setting || "simulation_days_per_stock";
+        const replayLabel = replayN === "" ? "" : replayKey + "=" + replayN + " sessions · ";
         const daysLine = dates.length
-          ? "Days checked: " + dates.join(", ") + "."
-          : "Days checked: none yet.";
+          ? "Days checked: " + replayLabel + dates.join(", ") + "."
+          : "Days checked: " + (replayN === "" ? "configure " + replayKey + " on DNA + risk." : replayLabel + "no backtest rows yet.");
         document.querySelectorAll("[data-optimizer-days]").forEach((node) => {
           node.textContent = daysLine;
         });
@@ -1040,7 +1043,7 @@
       "simulator_physics.stop_slippage_multiplier": "Extra slippage on stops, as a multiple of the entry slippage.",
       "simulator_physics.auto_calibrate_physics": "When on, the 16:05 job rewrites latency and slippage from real fills.",
       learning_settings: "What the close may change without a person clicking apply.",
-      simulation_days_per_stock: "How many cached sessions the premarket simulator replays for each stock. A count of trading days. The default is 10.",
+      simulation_days_per_stock: "How many past NY sessions the screener, nightly walk, and Optuna replay per stock. Unit: trading days (cached bars). Also on the Strategy tab as Save replay days. The optimizer takes the last N sessions from cache—N is this saved value only, not a hardcoded count. Default 10.",
       "learning_settings.auto_tighten_bounds": "When on, a losing pattern tightens an optimizer bound immediately. DNA targets stay put.",
       "learning_settings.blacklist_poor_fill_symbols": "When on, a name with bad live fills is benched for several sessions.",
       "learning_settings.max_allowed_sim_vs_live_drift_pct": "Largest simulator-versus-live gap before a name is treated as unreliable, in percent."
@@ -1343,6 +1346,9 @@
         box.textContent = "No stock pick yet";
         return;
       }
+      const stockLimit = (settingsPayload && settingsPayload.max_daily_stocks != null)
+        ? settingsPayload.max_daily_stocks
+        : "the daily stock limit";
       const shown = rows.find((row) => row.dollar_volume_floor != null);
       const gateLine = document.getElementById("stage-gates");
       if (shown && gateLine) {
@@ -1356,7 +1362,7 @@
         ["Similarity", "0 to 100. Closer to the locked DNA scores higher."],
         ["Result", "pass cleared the spread cap, dollar-volume floor, and price band, and is not blacklisted. fail missed at least one. A DNA reference uses the same rule."],
         ["DNA", "Reference means this ticker is a template the profile was built from. The similarity and pass or fail are still the normal calculation."],
-        ["Selected", "kept when the walk tried this name and it cleared 0.5%. dropped when it was tried and missed. not reached only when four names were already kept, or the ranked list ended."],
+        ["Selected", "kept when the walk tried this name and it cleared the keep floor. dropped when it was tried and missed. not reached only when " + stockLimit + " names were already kept, or the ranked list ended."],
         ["Why", "Kept or dropped after the name was tried. Not reached only when the list ended or the daily limit was already kept."],
         ["ADR", "Average daily range in percent, versus the DNA target."],
         ["ATR", "5-minute ATR in percent, versus the DNA target."],

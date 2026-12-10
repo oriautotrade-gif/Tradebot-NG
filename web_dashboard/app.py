@@ -743,6 +743,9 @@ def _optimizer_results(app: FastAPI) -> dict:
     return {
         "job": _latest_job(app, "optimizer"),
         "rows": _optimizer_rows(app.state.db_path, float(settings.min_traded_pnl_pct)),
+        "replay_sessions": int(settings.simulation_days_per_stock),
+        "replay_setting": "simulation_days_per_stock",
+        "keep_floor_pct": float(settings.min_traded_pnl_pct),
     }
 
 

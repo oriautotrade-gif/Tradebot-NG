@@ -115,8 +115,8 @@ def annotate_pick_rows(
 ) -> None:
     """Mark each pick row kept, dropped, or not reached.
 
-    Not reached is only for a name the walk did not try: either four names were
-    already kept, or the ranked list ended before that name.
+    Not reached is only for a name the walk did not try: either max_daily_stocks
+    were already kept, or the ranked list ended before that name.
     """
     by_symbol = {str(step["symbol"]): step for step in walk}
     kept_set = {str(symbol) for symbol in kept}
