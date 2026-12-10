@@ -21,7 +21,7 @@ from utils.logger import close_handlers
 
 ET = ZoneInfo("America/New_York")
 DAY = datetime(2026, 12, 3, 9, 30, tzinfo=ET)
-SETTINGS_HASH = "4ccc5a66484f9e6d9ede4c1aa9ae93aebdfc3ace4239b69e67c1caca40b1d1ff"
+SETTINGS_HASH = "b0194a8f071651e05c9981f607809b3d88d3a0dbf2480bba688024be264fbc68"
 PARAMS = {
     "timeframe": "5m",
     "open_buffer_mins": 5,

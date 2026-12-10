@@ -136,7 +136,6 @@ def params_look_overfit(params: dict, settings: Settings) -> bool:
     """True when most searched numbers sit on a configured bound."""
     bounds = settings.optimizer_bounds
     checks = [
-        _on_edge(params.get("open_buffer_mins"), bounds.open_buffer_mins.min, bounds.open_buffer_mins.max),
         _on_edge(params.get("overextension_pct"), bounds.overextension_pct.min, bounds.overextension_pct.max),
         _on_edge(params.get("min_rvol"), bounds.min_rvol.min, bounds.min_rvol.max),
         _on_edge(params.get("initial_stop_offset_pct"), bounds.initial_stop_offset_pct.min, bounds.initial_stop_offset_pct.max),

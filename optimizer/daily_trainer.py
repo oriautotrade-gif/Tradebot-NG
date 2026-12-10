@@ -36,7 +36,6 @@ from utils.logger import emit_log
 DEBUG_TRIALS = 3
 DEBUG_SYMBOLS = 2
 PAPER_NOTIONAL = 100_000.0
-MIN_TRADED_PNL_PCT = 0.5
 FALLBACK_CACHE = Path("/tmp/phase2_screener_cache")
 
 
@@ -60,18 +59,19 @@ def simulation_day_count(settings: Settings, debug: bool) -> int:
     return max(1, int(settings.simulation_days_per_stock))
 
 
-def clears_traded_pnl(pct: float | None) -> bool:
-    """True when the best day's profit is at least 0.5 percent of that day's entry notional."""
-    return pct is not None and float(pct) >= MIN_TRADED_PNL_PCT
+def clears_traded_pnl(pct: float | None, floor_pct: float) -> bool:
+    """True when the best day's profit clears the configured notional percent floor."""
+    return pct is not None and float(pct) >= float(floor_pct)
 
 
-def walk_reason(kept: bool, pct: float | None) -> str:
+def walk_reason(kept: bool, pct: float | None, floor_pct: float) -> str:
     """One sentence for the results table and the pick table's Selected column."""
+    floor = float(floor_pct)
     if kept:
-        return f"Kept: best day was {float(pct):.2f}% of entry notional, at least 0.5%."
+        return f"Kept: best day was {float(pct):.2f}% of entry notional, at least {floor:.2f}%."
     if pct is None:
-        return "Dropped: no closed trade, so the best day was not at least 0.5% of entry notional."
-    return f"Dropped: best day was {float(pct):.2f}% of entry notional, under 0.5%."
+        return f"Dropped: no closed trade, so the best day was not at least {floor:.2f}% of entry notional."
+    return f"Dropped: best day was {float(pct):.2f}% of entry notional, under {floor:.2f}%."
 
 
 def ranked_symbols(rows: list[dict]) -> list[str]:
@@ -81,8 +81,8 @@ def ranked_symbols(rows: list[dict]) -> list[str]:
     return [str(row["symbol"]) for row in scored]
 
 
-def walk_candidates(symbols: list[str], limit: int, evaluate) -> tuple[list[str], list[dict]]:
-    """Optimize down the similarity list until `limit` names have a best day of at least 0.5%, or the list ends."""
+def walk_candidates(symbols: list[str], limit: int, evaluate, floor_pct: float) -> tuple[list[str], list[dict]]:
+    """Optimize down the similarity list until `limit` names clear the keep floor, or the list ends."""
     kept: list[str] = []
     walk: list[dict] = []
     for symbol in symbols:
@@ -90,13 +90,13 @@ def walk_candidates(symbols: list[str], limit: int, evaluate) -> tuple[list[str]
             break
         outcome = evaluate(symbol) or {}
         pct = outcome.get("pct")
-        ok = clears_traded_pnl(pct)
+        ok = clears_traded_pnl(pct, floor_pct)
         walk.append(
             {
                 "symbol": symbol,
                 "rank": len(walk) + 1,
                 "kept": ok,
-                "reason": walk_reason(ok, pct),
+                "reason": walk_reason(ok, pct, floor_pct),
                 "pnl_pct": pct,
                 "pnl_usd": outcome.get("pnl_usd"),
                 "params": dict(outcome.get("params") or {}),
@@ -108,7 +108,9 @@ def walk_candidates(symbols: list[str], limit: int, evaluate) -> tuple[list[str]
     return kept, walk
 
 
-def annotate_pick_rows(rows: list[dict], walk: list[dict], kept: list[str], limit: int) -> None:
+def annotate_pick_rows(
+    rows: list[dict], walk: list[dict], kept: list[str], limit: int, floor_pct: float
+) -> None:
     """Mark each pick row kept, dropped, or not reached.
 
     Not reached is only for a name the walk did not try: either four names were
@@ -122,7 +124,9 @@ def annotate_pick_rows(rows: list[dict], walk: list[dict], kept: list[str], limi
         step = by_symbol.get(symbol)
         if step is not None:
             row["selected"] = bool(step.get("kept")) and symbol in kept_set
-            row["walk_note"] = step.get("reason") or walk_reason(bool(step.get("kept")), step.get("pnl_pct"))
+            row["walk_note"] = step.get("reason") or walk_reason(
+                bool(step.get("kept")), step.get("pnl_pct"), floor_pct
+            )
             continue
         row["selected"] = False
         if filled and row.get("similarity") is not None:
@@ -196,7 +200,8 @@ def run_trainer(
         order = list(explicit)
     if not order:
         raise RuntimeError("no scored symbols")
-    trial_count = trials if trials is not None else (DEBUG_TRIALS if debug else 12)
+    trial_count = trials if trials is not None else (DEBUG_TRIALS if debug else int(settings.optimizer_trials))
+    keep_floor = float(settings.min_traded_pnl_pct)
     walk_id = str(time.time_ns())
     if account is None:
         account = _sim_account(settings, debug, log_dir)
@@ -226,7 +231,7 @@ def run_trainer(
         finished["count"] += 1
         _report(on_progress, symbol=symbol, day=days[-1].isoformat() if days else "", finished=finished["count"])
         pct = _best_day_pct(closed)
-        if clears_traded_pnl(pct):
+        if clears_traded_pnl(pct, keep_floor):
             kept_params.append((symbol, params))
         return {
             "pct": pct,
@@ -235,7 +240,7 @@ def run_trainer(
             "trades": closed,
         }
 
-    keepers, walk = walk_candidates(order, settings.max_daily_stocks, evaluate)
+    keepers, walk = walk_candidates(order, settings.max_daily_stocks, evaluate, keep_floor)
     _persist_walk(db_path, days, walk, walk_id)
     by_symbol = {row.symbol: row for row in assessed}
     screened = [_hit(by_symbol[symbol]) for symbol in keepers if symbol in by_symbol]
@@ -472,7 +477,7 @@ def _persist_walk(db_path, days: list[date], walk: list[dict], walk_id: str) -> 
             snapshot["walk_rank"] = step["rank"]
             snapshot["kept"] = bool(step["kept"])
             snapshot["walk_id"] = walk_id
-            snapshot["reason"] = step.get("reason") or walk_reason(bool(step["kept"]), step.get("pnl_pct"))
+            snapshot["reason"] = step.get("reason") or ""
             by_day: dict[date, list] = {}
             for trade in step.get("trades") or []:
                 by_day.setdefault(trade.day, []).append(trade)
@@ -567,7 +572,7 @@ def _optimize(
 
     study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=7))
     study.optimize(objective, n_trials=trials, n_jobs=1, show_progress_bar=False)
-    return dict(study.best_params), float(study.best_value)
+    return _normalize_params(dict(study.best_params), settings), float(study.best_value)
 
 
 def _load_pairs(cache: Path, catalog: dict[str, set[date]], symbols: list[str], days: list[date]):
@@ -580,13 +585,17 @@ def _load_pairs(cache: Path, catalog: dict[str, set[date]], symbols: list[str], 
     return loaded
 
 
+def _normalize_params(params_dict: dict, settings: Settings) -> dict:
+    merged = dict(params_dict)
+    merged["open_buffer_mins"] = int(settings.open_buffer_mins)
+    return merged
+
+
 def _suggest(trial: optuna.Trial, settings: Settings) -> SimParams:
     bounds = settings.optimizer_bounds
     return SimParams(
         timeframe=trial.suggest_categorical("timeframe", list(bounds.timeframe_options)),
-        open_buffer_mins=trial.suggest_int(
-            "open_buffer_mins", bounds.open_buffer_mins.min, bounds.open_buffer_mins.max
-        ),
+        open_buffer_mins=int(settings.open_buffer_mins),
         overextension_pct=trial.suggest_float(
             "overextension_pct", bounds.overextension_pct.min, bounds.overextension_pct.max
         ),
@@ -782,7 +791,7 @@ def _midpoint_params(settings: Settings) -> dict:
     bounds = settings.optimizer_bounds
     return {
         "timeframe": "5m",
-        "open_buffer_mins": (bounds.open_buffer_mins.min + bounds.open_buffer_mins.max) // 2,
+        "open_buffer_mins": int(settings.open_buffer_mins),
         "overextension_pct": (bounds.overextension_pct.min + bounds.overextension_pct.max) / 2,
         "min_rvol": (bounds.min_rvol.min + bounds.min_rvol.max) / 2,
         "initial_stop_offset_pct": (bounds.initial_stop_offset_pct.min + bounds.initial_stop_offset_pct.max) / 2,

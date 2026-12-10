@@ -432,17 +432,18 @@ def test_keep_rule_uses_the_best_day_not_the_pooled_replay():
     best = _best_day_pct(trades)
     assert pooled < 0.5
     assert best == pytest.approx(0.8)
-    assert clears_traded_pnl(best)
-    assert not clears_traded_pnl(pooled)
-    assert walk_reason(True, best) == "Kept: best day was 0.80% of entry notional, at least 0.5%."
+    floor = 0.5
+    assert clears_traded_pnl(best, floor)
+    assert not clears_traded_pnl(pooled, floor)
+    assert walk_reason(True, best, floor) == "Kept: best day was 0.80% of entry notional, at least 0.50%."
     mixed = [
         SimpleNamespace(day=date(2026, 12, 3), entry_price=100.0, qty=10.0, pnl_usd=15.0),
         SimpleNamespace(day=date(2026, 12, 3), entry_price=100.0, qty=10.0, pnl_usd=-7.0),
     ]
     assert _best_day_pct(mixed) == pytest.approx(0.4)
-    assert walk_reason(False, 0.44) == "Dropped: best day was 0.44% of entry notional, under 0.5%."
-    assert walk_reason(False, None) == (
-        "Dropped: no closed trade, so the best day was not at least 0.5% of entry notional."
+    assert walk_reason(False, 0.44, floor) == "Dropped: best day was 0.44% of entry notional, under 0.50%."
+    assert walk_reason(False, None, floor) == (
+        "Dropped: no closed trade, so the best day was not at least 0.50% of entry notional."
     )
     assert _best_day_pct([]) is None
 
@@ -455,7 +456,7 @@ def test_walk_keeps_going_until_enough_names_clear():
         pnl = {"A": 0.1, "B": 0.8, "C": None, "D": 0.5, "E": 9.0}[symbol]
         return {"pct": pnl, "pnl_usd": pnl, "params": {"timeframe": "5m"}}
 
-    kept, walk = walk_candidates(["A", "B", "C", "D", "E"], 2, evaluate)
+    kept, walk = walk_candidates(["A", "B", "C", "D", "E"], 2, evaluate, 0.5)
     assert kept == ["B", "D"]
     assert [step["symbol"] for step in walk] == ["A", "B", "C", "D"]
     assert [step["kept"] for step in walk] == [False, True, False, True]
@@ -470,7 +471,7 @@ def test_walk_does_not_stop_after_the_first_four_names():
         pnl = 0.8 if symbol in {"E", "F"} else 0.1
         return {"pct": pnl, "pnl_usd": pnl, "params": {"timeframe": "5m"}}
 
-    kept, walk = walk_candidates(["A", "B", "C", "D", "E", "F"], 4, evaluate)
+    kept, walk = walk_candidates(["A", "B", "C", "D", "E", "F"], 4, evaluate, 0.5)
     assert kept == ["E", "F"]
     assert [step["symbol"] for step in walk] == ["A", "B", "C", "D", "E", "F"]
     assert seen == ["A", "B", "C", "D", "E", "F"]
@@ -489,7 +490,7 @@ def test_unreached_note_says_why_the_walk_stopped():
         {"symbol": "A", "kept": True, "reason": "Kept: best profit was 0.80% of entry notional, at least 0.5%", "pnl_pct": 0.8},
         {"symbol": "B", "kept": False, "reason": "Dropped: best profit was 0.10% of entry notional, under 0.5%.", "pnl_pct": 0.1},
     ]
-    annotate_pick_rows(rows, walk, ["A", "B", "C", "E"], 4)
+    annotate_pick_rows(rows, walk, ["A", "B", "C", "E"], 4, 0.5)
     assert rows[0]["walk_note"].startswith("Kept:")
     assert rows[0]["selected"] is True
     assert rows[1]["walk_note"].startswith("Dropped:")
@@ -500,7 +501,7 @@ def test_unreached_note_says_why_the_walk_stopped():
         {"symbol": "A", "similarity": 90},
         {"symbol": "Z", "similarity": 10},
     ]
-    annotate_pick_rows(short, walk[:1], ["A"], 4)
+    annotate_pick_rows(short, walk[:1], ["A"], 4, 0.5)
     assert short[1]["walk_note"] == "Not reached. The ranked list ended before this name."
 
 
@@ -511,7 +512,7 @@ def test_missing_model_text_still_saves_the_watchlist(tmp_path: Path, monkeypatc
     def missing(_: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"choices": [{"message": {"content": "  "}}]})
 
-    def walk(order, _limit, _evaluate):
+    def walk(order, _limit, _evaluate, _floor):
         symbol = order[0]
         return [symbol], [{"symbol": symbol, "kept": True, "rank": 1, "pnl_pct": 1.0, "params": {"timeframe": "5m"}}]
 

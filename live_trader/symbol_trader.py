@@ -124,8 +124,29 @@ def margin_ceiling(side: str, margin_requirement: dict[str, float] | None, equit
 
 def params_from_json(payload: str | None) -> TradeParams:
     raw = json.loads(payload or "{}")
+    if not isinstance(raw, dict):
+        raw = {}
     known = TradeParams.__dataclass_fields__
     return TradeParams(**{key: raw[key] for key in known if key in raw})
+
+
+def trade_params_for_engine(payload: str | dict | TradeParams, settings) -> TradeParams:
+    """Optimizer params plus DNA+risk fields that are not part of the search."""
+    if isinstance(payload, TradeParams):
+        base = payload
+    elif isinstance(payload, dict):
+        base = TradeParams(**{key: payload[key] for key in TradeParams.__dataclass_fields__ if key in payload})
+    else:
+        base = params_from_json(payload if isinstance(payload, str) else json.dumps(payload))
+    return TradeParams(
+        timeframe=base.timeframe,
+        open_buffer_mins=int(settings.open_buffer_mins),
+        overextension_pct=base.overextension_pct,
+        min_rvol=base.min_rvol,
+        initial_stop_offset_pct=base.initial_stop_offset_pct,
+        trailing_step_pct=base.trailing_step_pct,
+        stop_update_delay_sec=base.stop_update_delay_sec,
+    )
 
 
 def spread_pct(bid: float, ask: float) -> float:

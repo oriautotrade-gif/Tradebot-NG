@@ -140,7 +140,9 @@ def test_repo_settings_match_defaults():
     assert dna.max_stock_price == 1000.0
     bounds = loaded.optimizer_bounds
     assert bounds.timeframe_options == ["3m", "4m", "5m", "10m", "rolling_5m"]
-    assert (bounds.open_buffer_mins.min, bounds.open_buffer_mins.max) == (5, 20)
+    assert loaded.open_buffer_mins == 5
+    assert loaded.optimizer_trials == 12
+    assert loaded.min_traded_pnl_pct == 0.5
     assert (bounds.overextension_pct.min, bounds.overextension_pct.max) == (1.5, 5.0)
     assert (bounds.min_rvol.min, bounds.min_rvol.max) == (0.8, 2.5)
     assert (bounds.initial_stop_offset_pct.min, bounds.initial_stop_offset_pct.max) == (
@@ -160,12 +162,25 @@ def test_repo_settings_match_defaults():
     assert learning.max_allowed_sim_vs_live_drift_pct == 0.15
 
 
+def test_legacy_open_buffer_in_bounds_migrates_to_top_level():
+    loaded = Settings.model_validate(
+        {
+            "optimizer_bounds": {
+                "open_buffer_mins": {"min": 8, "max": 20},
+                "timeframe_options": ["5m"],
+            }
+        }
+    )
+    assert loaded.open_buffer_mins == 8
+    assert not hasattr(loaded.optimizer_bounds, "open_buffer_mins")
+
+
 def test_validation_rejects_unknown_environment_and_bad_bounds():
     with pytest.raises(ValidationError):
         Settings.model_validate({"trading_environment": "demo"})
     with pytest.raises(ValidationError):
         Settings.model_validate(
-            {"optimizer_bounds": {"open_buffer_mins": {"min": 30, "max": 5}}}
+            {"optimizer_bounds": {"overextension_pct": {"min": 10.0, "max": 1.0}}}
         )
     with pytest.raises(ValidationError):
         Settings.model_validate({"capital_allocation_mode": "equal"})

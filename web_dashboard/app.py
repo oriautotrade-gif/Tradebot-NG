@@ -422,7 +422,7 @@ def _merge_settings(current: Settings, patch: dict) -> Settings:
     try:
         return Settings.model_validate(data)
     except ValidationError as exc:
-        raise HTTPException(status_code=422, detail="settings did not validate") from exc
+        raise HTTPException(status_code=422, detail=json.loads(exc.json())) from exc
 
 
 def _restart_engine() -> None:
@@ -558,7 +558,13 @@ def _run_optimizer(app: FastAPI) -> dict:
         log_dir=app.state.log_dir,
         on_progress=on_walk,
     )
-    annotate_pick_rows(rows, result.walk, list(result.symbols), settings.max_daily_stocks)
+    annotate_pick_rows(
+        rows,
+        result.walk,
+        list(result.symbols),
+        settings.max_daily_stocks,
+        float(settings.min_traded_pnl_pct),
+    )
     app.state.pick_rows = rows
     return {"symbols": list(result.symbols), "watchlist_date": result.watchlist_date, "walk": result.walk}
 
@@ -733,7 +739,11 @@ def _pick_rows(app: FastAPI) -> list[dict]:
 
 
 def _optimizer_results(app: FastAPI) -> dict:
-    return {"job": _latest_job(app, "optimizer"), "rows": _optimizer_rows(app.state.db_path)}
+    settings = load_settings(app.state.settings_path)
+    return {
+        "job": _latest_job(app, "optimizer"),
+        "rows": _optimizer_rows(app.state.db_path, float(settings.min_traded_pnl_pct)),
+    }
 
 
 def _latest_job(app: FastAPI, kind: str) -> dict | None:
@@ -797,8 +807,8 @@ def _walk_rows(chosen: list[tuple]) -> list[dict]:
     return table
 
 
-def _optimizer_rows(db_path: Path) -> list[dict]:
-    """One row per stock per simulated day, only for names that cleared 0.5%."""
+def _optimizer_rows(db_path: Path, floor_pct: float) -> list[dict]:
+    """One row per stock per simulated day, only for names that cleared the keep floor."""
     from optimizer.daily_trainer import clears_traded_pnl
     if not db_path.exists():
         return []
@@ -844,7 +854,7 @@ def _optimizer_rows(db_path: Path) -> list[dict]:
             continue
         notional = symbol_notional.get(symbol, 0.0)
         percent = None if notional == 0 else dollars / notional * 100.0
-        if clears_traded_pnl(percent):
+        if clears_traded_pnl(percent, floor_pct):
             cleared.add(symbol)
     grouped: dict[tuple[str, str], dict] = {}
     order: list[tuple[str, str]] = []

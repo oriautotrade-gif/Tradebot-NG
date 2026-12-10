@@ -238,7 +238,7 @@ def _simulate_match(bars, quotes, trade: dict, params: dict | None, settings: Se
     try:
         sim_params = SimParams(
             timeframe=str(params["timeframe"]),
-            open_buffer_mins=int(params["open_buffer_mins"]),
+            open_buffer_mins=int(settings.open_buffer_mins),
             overextension_pct=float(params["overextension_pct"]),
             min_rvol=float(params["min_rvol"]),
             initial_stop_offset_pct=float(params["initial_stop_offset_pct"]),

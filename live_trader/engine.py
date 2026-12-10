@@ -20,7 +20,7 @@ from alpaca.trading.stream import TradingStream
 
 from config.config_manager import Settings
 from live_trader.risk_manager import RiskManager
-from live_trader.symbol_trader import SymbolTrader, TradeParams, params_from_json
+from live_trader.symbol_trader import SymbolTrader, TradeParams, params_from_json, trade_params_for_engine
 from utils.logger import emit_log
 
 PAPER_KEY = "ALPACA_PAPER_API_KEY"
@@ -138,7 +138,7 @@ def load_watchlist(conn, day, settings: Settings) -> list[dict]:
         loaded.append(
             {
                 "symbol": row["symbol"],
-                "params": params_from_json(row["optimized_params_json"]),
+                "params": trade_params_for_engine(row["optimized_params_json"], settings),
                 "similarity_score": row["similarity_score"],
                 "allocated_capital": row["allocated_capital"],
             }
@@ -394,7 +394,8 @@ class LiveEngine:
 def build_traders(rows: list[dict], settings: Settings, risk: RiskManager, client, db_path, log_dir) -> list[SymbolTrader]:
     traders = []
     for row in rows:
-        params = row["params"] if isinstance(row["params"], TradeParams) else params_from_json(json.dumps(row["params"]))
+        raw = row["params"] if isinstance(row["params"], TradeParams) else row["params"]
+        params = trade_params_for_engine(raw if isinstance(raw, TradeParams) else json.dumps(raw), settings)
         traders.append(
             SymbolTrader(
                 row["symbol"],

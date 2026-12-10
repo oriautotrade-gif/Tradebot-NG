@@ -25,7 +25,7 @@ from web_dashboard.app import create_app, pnl_percent
 
 ET = ZoneInfo("America/New_York")
 SETTINGS = load_settings()
-SETTINGS_HASH = "4ccc5a66484f9e6d9ede4c1aa9ae93aebdfc3ace4239b69e67c1caca40b1d1ff"
+SETTINGS_HASH = "b0194a8f071651e05c9981f607809b3d88d3a0dbf2480bba688024be264fbc68"
 FRIDAY = datetime(2026, 12, 4, 10, 0, tzinfo=ET)
 FLAT_AT = datetime(2026, 12, 4, 15, 55, tzinfo=ET)
 
@@ -1013,3 +1013,70 @@ def test_quiet_optimizer_reads_stalled(tmp_path: Path):
     assert fresh["state"] == "running"
     assert fresh["progress"]["symbol"] == "BE"
     assert fresh["elapsed_sec"] >= 400
+
+
+def test_dna_risk_tab_fields_save_and_reload(tmp_path: Path):
+    from config.config_manager import Settings
+
+    client = _client(tmp_path, {}, lambda: None)
+    base = Settings.model_validate(client.get("/api/settings").json())
+    proposed = Settings.model_validate(
+        {
+            **base.model_dump(),
+            "daily_profit_target_pct": 2.1,
+            "max_daily_loss_pct": 1.6,
+            "max_trade_loss_pct": 0.55,
+            "max_trades_per_day": 11,
+            "min_position_value_usd": 2600,
+            "max_daily_stocks": 3,
+            "max_concurrent_positions": 2,
+            "open_buffer_mins": 7,
+            "optimizer_trials": 14,
+            "min_traded_pnl_pct": 0.55,
+            "simulation_days_per_stock": 9,
+            "reference_symbols": ["AAA", "BBB"],
+            "target_dna_profile": {
+                **base.target_dna_profile.model_dump(),
+                "target_adr_pct": 4.5,
+                "target_intraday_5m_atr_pct": 0.5,
+                "min_dollar_volume": 400_000_000,
+                "max_spread_pct": 0.09,
+                "min_stock_price": 16.0,
+                "max_stock_price": 900.0,
+            },
+            "optimizer_bounds": {
+                **base.optimizer_bounds.model_dump(),
+                "overextension_pct": {"min": 1.6, "max": 4.8},
+                "min_rvol": {"min": 0.9, "max": 2.4},
+                "initial_stop_offset_pct": {"min": 0.16, "max": 0.55},
+                "trailing_step_pct": {"min": 0.11, "max": 0.35},
+                "stop_update_delay_sec": {"min": 3, "max": 11},
+            },
+            "simulator_physics": {
+                **base.simulator_physics.model_dump(),
+                "measured_latency_ms": 210,
+                "measured_slippage_pct": 0.021,
+                "stop_slippage_multiplier": 1.3,
+                "auto_calibrate_physics": False,
+            },
+            "learning_settings": {
+                **base.learning_settings.model_dump(),
+                "auto_tighten_bounds": True,
+                "blacklist_poor_fill_symbols": False,
+                "max_allowed_sim_vs_live_drift_pct": 0.2,
+            },
+        }
+    ).model_dump()
+    saved = client.post("/api/settings", json=proposed)
+    assert saved.status_code == 200, saved.json()
+    reloaded = Settings.model_validate(client.get("/api/settings").json())
+    assert reloaded == Settings.model_validate(proposed)
+    assert "open_buffer_mins" not in reloaded.optimizer_bounds.model_dump()
+
+    bad = dict(proposed)
+    bad["optimizer_bounds"] = dict(proposed["optimizer_bounds"])
+    bad["optimizer_bounds"]["overextension_pct"] = {"min": 9.0, "max": 1.0}
+    refused = client.post("/api/settings", json=bad)
+    assert refused.status_code == 422
+    detail = refused.json()["detail"]
+    assert isinstance(detail, list) and detail

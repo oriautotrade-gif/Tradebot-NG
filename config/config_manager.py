@@ -115,7 +115,6 @@ class OptimizerBounds(BaseModel):
     timeframe_options: list[str] = Field(
         default_factory=lambda: ["3m", "4m", "5m", "10m", "rolling_5m"]
     )
-    open_buffer_mins: IntRange = Field(default_factory=lambda: IntRange(min=5, max=20))
     overextension_pct: FloatRange = Field(
         default_factory=lambda: FloatRange(min=1.5, max=5.0)
     )
@@ -181,6 +180,34 @@ class Settings(BaseModel):
     simulator_physics: SimulatorPhysics = Field(default_factory=SimulatorPhysics)
     simulation_days_per_stock: int = Field(default=10, ge=1)
     learning_settings: LearningSettings = Field(default_factory=LearningSettings)
+    open_buffer_mins: int = Field(
+        default=5,
+        ge=0,
+        le=120,
+        description="Minutes after the NY open before entries; not optimized.",
+    )
+    optimizer_trials: int = Field(default=12, ge=1, le=500)
+    min_traded_pnl_pct: float = Field(
+        default=0.5,
+        ge=0,
+        description="Walk keeps a name when its best replay day clears this % of entry notional.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_open_buffer(cls, data: Any) -> Any:
+        """Move legacy optimizer open-buffer range to the single DNA+risk field."""
+        if not isinstance(data, dict):
+            return data
+        bounds = data.get("optimizer_bounds")
+        if isinstance(bounds, dict) and "open_buffer_mins" in bounds:
+            legacy = bounds.pop("open_buffer_mins")
+            if "open_buffer_mins" not in data:
+                if isinstance(legacy, dict):
+                    data["open_buffer_mins"] = int(legacy.get("min", 5))
+                elif isinstance(legacy, int):
+                    data["open_buffer_mins"] = legacy
+        return data
 
     @field_validator("llm_provider", "llm_model")
     @classmethod

@@ -116,6 +116,7 @@
         <button id="pick" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Score every screener candidate, including DNA template stocks, with the same calculation. Failures stay visible. Does not run the optimizer or place an order.">Pick stocks</button>
         <button id="optimize" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Replay the last simulation_days_per_stock sessions, one scored name at a time, and keep a name only when its best day is at least 0.5% of entry notional. It does not place an order.">Run optimizer</button>
       </div>
+      <p id="settings-save-status" class="text-sm mt-2" role="status" title="Whether the last settings save succeeded and why it failed when it did not."></p>
       <p id="job" class="text-sm text-slate-300 mt-2" title="Whether the last save, DNA job, or optimizer job is running, done, or failed."></p>
       <div class="mt-4 bg-slate-900 rounded p-3 overflow-x-auto" title="Every screener candidate after Pick stocks, including names that failed the DNA floors.">
         <h2 class="font-semibold mb-2" title="Every name, including a DNA template stock, is ranked by the same similarity calculation.">Stock pick</h2>
@@ -992,7 +993,10 @@
       max_trade_loss_pct: "Largest loss allowed on one trade, as a percent of the entry price.",
       max_trades_per_day: "Most new trades allowed in one session. A count.",
       min_position_value_usd: "Smallest order size, in US dollars.",
-      max_daily_stocks: "How many names the optimizer keeps once each has cleared 0.5% of entry notional. A count.",
+      max_daily_stocks: "How many names the optimizer keeps once each has cleared the walk keep threshold. A count.",
+      open_buffer_mins: "Minutes after the NY open before entries. Fixed for live and replay; the optimizer does not search this.",
+      optimizer_trials: "How many Optuna trials run per symbol during the nightly walk. A count.",
+      min_traded_pnl_pct: "Walk keeps a name when its best replay day clears this percent of entry notional.",
       max_concurrent_positions: "How many positions may be open at once. A count.",
       capital_allocation_mode: "How cash is split across entries. The margin cap applies after the split.",
       trading_hours: "The clock window when the bot may trade.",
@@ -1011,7 +1015,6 @@
       "target_dna_profile.max_stock_price": "Most expensive stock allowed, in US dollars.",
       optimizer_bounds: "The ranges the nightly search is allowed to try.",
       "optimizer_bounds.timeframe_options": "Bar sizes the search may try, such as 3m or 5m.",
-      "optimizer_bounds.open_buffer_mins": "Minutes after the open before an entry is allowed. min and max, in minutes.",
       "optimizer_bounds.overextension_pct": "How far price may run from the open before a trade is skipped. min and max, in percent.",
       "optimizer_bounds.min_rvol": "Lowest relative volume allowed, as a ratio versus recent bars. min and max.",
       "optimizer_bounds.initial_stop_offset_pct": "First stop distance from entry. min and max, in percent.",
@@ -1030,6 +1033,19 @@
     };
     function describe(path) {
       return HINTS[path] || ("Setting " + path + ".");
+    }
+    function isMinMaxRange(value) {
+      return value && typeof value === "object" && !Array.isArray(value)
+        && Object.keys(value).length === 2
+        && "min" in value && "max" in value;
+    }
+    function formatSaveError(body) {
+      if (!body || body.detail == null) return "Save refused.";
+      if (typeof body.detail === "string") return body.detail;
+      if (Array.isArray(body.detail)) {
+        return body.detail.map((item) => (item.loc ? item.loc.join(".") + ": " : "") + item.msg).join("; ");
+      }
+      return String(body.detail);
     }
     let settingsPayload = null;
     let settingChoices = {};
@@ -1076,6 +1092,9 @@
       const dna = (settings && settings.target_dna_profile) || {};
       const limit = settings.max_daily_stocks;
       const days = settings.simulation_days_per_stock;
+      const floor = settings.min_traded_pnl_pct;
+      const trials = settings.optimizer_trials;
+      const buffer = settings.open_buffer_mins;
       const score = document.getElementById("stage-score");
       const gates = document.getElementById("stage-gates");
       const walk = document.getElementById("stage-walk");
@@ -1092,7 +1111,9 @@
       }
       if (walk) {
         walk.textContent = "One stock at a time down the full ranked list. Replay the last " + days
-          + " sessions. Keep a name only when its best day is at least 0.5% of entry notional. Otherwise drop it and try the next, until "
+          + " sessions with " + trials + " trials per name. Entries wait " + buffer
+          + " minutes after the open. Keep a name only when its best day is at least " + floor
+          + "% of entry notional. Otherwise drop it and try the next, until "
           + limit + " names are kept or the list ends. It does not stop after the first " + limit
           + " names. A DNA reference is in the walk only because it was scored. Days checked, the parameters chosen, and why are on the optimizer table.";
       }
@@ -1129,6 +1150,7 @@
       const hint = describe(path);
       label.title = hint;
       if (settingChoices[path]) return choiceControl(label, path, value, hint, settingChoices[path]);
+      if (isMinMaxRange(value)) return rangeControl(label, path, value, hint);
       const input = document.createElement("input");
       input.dataset.path = path;
       input.title = hint;
@@ -1145,6 +1167,27 @@
         input.value = value == null ? "" : value;
       }
       label.appendChild(input);
+      return label;
+    }
+    function rangeControl(label, path, value, hint) {
+      const row = document.createElement("div");
+      row.className = "grid grid-cols-2 gap-2 mt-1";
+      row.title = hint;
+      ["min", "max"].forEach((edge) => {
+        const sub = document.createElement("label");
+        sub.className = "block text-xs text-slate-400";
+        sub.textContent = edge;
+        const input = document.createElement("input");
+        input.dataset.path = path + "." + edge;
+        input.type = "number";
+        input.step = Number.isInteger(value[edge]) ? "1" : "any";
+        input.value = value[edge];
+        input.className = "w-full bg-slate-950 border border-slate-700 rounded px-2 py-1";
+        input.title = hint + " " + edge;
+        sub.appendChild(input);
+        row.appendChild(sub);
+      });
+      label.appendChild(row);
       return label;
     }
     function choiceControl(label, path, value, hint, choice) {
@@ -1178,7 +1221,9 @@
     function collect(source) {
       const next = JSON.parse(JSON.stringify(source));
       document.querySelectorAll("#settings-form input, #settings-form select").forEach((input) => {
-        const parts = input.dataset.path.split(".");
+        const path = input.dataset.path;
+        if (!path) return;
+        const parts = path.split(".");
         let cursor = next;
         for (let i = 0; i < parts.length - 1; i += 1) cursor = cursor[parts[i]];
         const leaf = parts[parts.length - 1];
@@ -1186,23 +1231,52 @@
         if (input.tagName === "SELECT" && input.multiple) cursor[leaf] = Array.from(input.selectedOptions).map((option) => option.value);
         else if (typeof original === "boolean") cursor[leaf] = input.checked;
         else if (Array.isArray(original)) cursor[leaf] = input.value.split(",").map((item) => item.trim()).filter(Boolean);
-        else if (typeof original === "number") cursor[leaf] = Number(input.value);
-        else if (original && typeof original === "object") cursor[leaf] = JSON.parse(input.value || "{}");
-        else if (original == null && input.value === "") cursor[leaf] = null;
+        else if (typeof original === "number") {
+          const num = Number(input.value);
+          if (input.value !== "" && Number.isNaN(num)) throw new Error(path + " must be a number");
+          cursor[leaf] = num;
+        } else if (original && typeof original === "object") {
+          try {
+            cursor[leaf] = JSON.parse(input.value || "{}");
+          } catch (error) {
+            throw new Error(path + " must be valid JSON");
+          }
+        } else if (original == null && input.value === "") cursor[leaf] = null;
         else cursor[leaf] = input.value;
       });
       return next;
     }
     document.getElementById("save").addEventListener("click", async () => {
-      const next = collect(settingsPayload);
+      const status = document.getElementById("settings-save-status");
+      status.className = "text-sm mt-2 text-slate-300";
+      let next;
+      try {
+        next = collect(settingsPayload);
+      } catch (error) {
+        status.className = "text-sm mt-2 text-rose-300";
+        status.textContent = "Save failed: " + error.message;
+        return;
+      }
       if (next.trading_environment === "live") {
         if (!confirm("Switch the engine to LIVE?")) return;
         if (!confirm("Confirm again: LIVE uses the live account.")) return;
       }
       const response = await fetch("/api/settings", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(next)});
-      const body = await response.json();
-      document.getElementById("job").textContent = response.ok ? "Saved " + body.trading_environment : (body.detail || "Save refused");
-      if (response.ok) refreshHeader();
+      let body = {};
+      try {
+        body = await response.json();
+      } catch (_error) {
+        body = {};
+      }
+      if (response.ok) {
+        status.className = "text-sm mt-2 text-emerald-300";
+        status.textContent = "Settings saved (" + body.trading_environment + ")" + (body.restarted ? ". Engine restarted." : ".");
+        await loadSettings();
+        refreshHeader();
+      } else {
+        status.className = "text-sm mt-2 text-rose-300";
+        status.textContent = "Save failed: " + formatSaveError(body);
+      }
     });
     async function track(url) {
       const response = await fetch(url, {method: "POST"});
