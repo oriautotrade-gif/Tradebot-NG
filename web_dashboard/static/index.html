@@ -320,33 +320,98 @@
       });
       parent.appendChild(table);
     }
+    function appendOpenTradesTable(parent, rows) {
+      if (!rows.length) return;
+      const columns = [
+        ["Symbol", "Ticker."],
+        ["Side", "Long or short."],
+        ["Qty", "Shares."],
+        ["Entry", "Average fill when the trade opened."],
+        ["Last", "Latest price from Alpaca."],
+        ["Stop", "Protective stop at the broker (stop-market)."],
+        ["Opening amount", "Opening fill notional."],
+        ["Unrealized PnL $", "Live profit or loss in dollars."],
+        ["Unrealized PnL %", "Live PnL versus entry notional."],
+        ["Opened (NY)", "When the trade opened."],
+        ["Status", "Whether the trade is still working."]
+      ];
+      const table = document.createElement("table");
+      table.className = "w-full text-left";
+      const head = document.createElement("tr");
+      columns.forEach(([name, hint]) => {
+        const cell = document.createElement("th");
+        cell.className = "pr-3 font-medium whitespace-nowrap";
+        cell.textContent = name;
+        cell.title = hint;
+        head.appendChild(cell);
+      });
+      table.appendChild(head);
+      rows.forEach((row) => {
+        const line = document.createElement("tr");
+        const isShort = row.side === "short";
+        const upl = row.unrealized_pl_usd;
+        const uplPct = row.unrealized_pl_pct;
+        const uplText = upl == null ? "—" : ((Number(upl) >= 0 ? "+" : "") + money(upl));
+        const uplPctText = uplPct == null ? "—" : (Number(uplPct).toFixed(2) + "%");
+        const stopText = row.stop_order_active === false
+          ? "NO STOP ORDER"
+          : priceText(row.stop_price);
+        const opened = nyClock(row.entry_time);
+        const values = [
+          [row.symbol, "Paper or live trade."],
+          [isShort ? "Short" : "Long", isShort ? "Sold first." : "Bought first."],
+          [row.qty, "Share count."],
+          [priceText(row.entry_price), "Entry price."],
+          [priceText(row.last_price), "Current market price."],
+          [stopText, row.stop_order_active === false ? "No working stop at the broker." : "Stop-market order price."],
+          fillAmount(isShort ? "Sold" : "Bought", row.qty, row.entry_price, row.entry_amount_usd),
+          [uplText, "Live unrealized PnL from Alpaca."],
+          [uplPctText, "Live unrealized percent."],
+          [opened, "Open time in New York."],
+          ["Still open", "Position is open at the broker."]
+        ];
+        values.forEach((pair) => {
+          const text = pair[0];
+          const hint = pair[1];
+          const cell = document.createElement("td");
+          cell.className = "pr-3 whitespace-nowrap" + (String(text).indexOf("NO STOP") >= 0 ? " text-red-400 font-semibold" : "");
+          cell.textContent = text == null ? "" : text;
+          cell.title = hint || "";
+          line.appendChild(cell);
+        });
+        table.appendChild(line);
+      });
+      parent.appendChild(table);
+    }
     function renderTrades(rows, openRows) {
       const box = document.getElementById("card-trades");
       box.innerHTML = "";
       const open = openRows || [];
-      if (!rows.length && !open.length) {
-        box.textContent = "No paper trade closed today. Open positions, if any, are listed below.";
+      const closed = (rows || []).filter((row) => row.exit_time);
+      const openIds = new Set(open.map((row) => row.trade_id));
+      const closedOnly = closed.filter((row) => !openIds.has(row.trade_id));
+      if (!closedOnly.length && !open.length) {
+        box.textContent = "No paper trades today.";
         return;
       }
       if (open.length) {
         const note = document.createElement("p");
         note.className = "text-amber-300 mb-2 font-medium";
-        note.textContent = "Still open (" + open.length + ") — live PnL is on the Open positions panel above.";
+        note.textContent = "Still open (" + open.length + ")";
         box.appendChild(note);
-        appendTradesTable(box, open);
+        appendOpenTradesTable(box, open);
       }
-      if (rows.length) {
-        if (open.length) {
-          const sub = document.createElement("p");
-          sub.className = "text-slate-400 mt-3 mb-1";
-          sub.textContent = "Closed today:";
-          box.appendChild(sub);
-        } else if (!open.length) {
-          box.textContent = "No paper trade closed today.";
-        }
-        appendTradesTable(box, rows);
+      if (closedOnly.length) {
+        const sub = document.createElement("p");
+        sub.className = (open.length ? "text-slate-400 mt-3 mb-1" : "text-slate-300 mb-1");
+        sub.textContent = "Closed today:";
+        box.appendChild(sub);
+        appendTradesTable(box, closedOnly);
       } else if (!open.length) {
-        box.textContent = "No paper trade today.";
+        const sub = document.createElement("p");
+        sub.className = "text-slate-400";
+        sub.textContent = "Closed today: none.";
+        box.appendChild(sub);
       }
     }
     function pct4(value) {

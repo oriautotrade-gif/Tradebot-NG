@@ -251,10 +251,11 @@ def create_app(
     def trades_today():
         settings = load_settings(app.state.settings_path)
         day = datetime.now(ZoneInfo(settings.trading_hours.timezone)).date().isoformat()
+        open_rows = _enrich_open_trades(app, _open_trades(app.state.db_path))
         return {
             "day": day,
             "rows": _session_trades(app.state.db_path, day),
-            "open_rows": _open_trades(app.state.db_path),
+            "open_rows": open_rows,
         }
 
     @app.get("/api/trades/open")
@@ -1423,6 +1424,37 @@ def _trades(db_path: Path, mode: str | None, day: str | None) -> list[dict]:
     return loaded
 
 
+def _enrich_open_trades(app: FastAPI, rows: list[dict]) -> list[dict]:
+    if not rows:
+        return rows
+    try:
+        settings = load_settings(app.state.settings_path)
+        from live_trader.live_positions import fetch_open_positions
+
+        broker = app.state.broker
+        if broker is None:
+            from live_trader.engine import connect_broker
+
+            broker, _, _ = connect_broker(settings, _env(app))
+        live = {item["symbol"]: item for item in fetch_open_positions(broker, app.state.db_path, settings)}
+    except Exception:
+        live = {}
+    enriched = []
+    for row in rows:
+        item = dict(row)
+        item["entry_amount_usd"] = _fill_amount(item.get("qty"), item.get("entry_price"))
+        pos = live.get(str(item.get("symbol", "")).upper())
+        if pos is not None:
+            item["last_price"] = pos.get("last_price")
+            item["unrealized_pl_usd"] = pos.get("unrealized_pl_usd")
+            item["unrealized_pl_pct"] = pos.get("unrealized_pl_pct")
+            if pos.get("stop_price") is not None:
+                item["stop_price"] = pos.get("stop_price")
+            item["stop_order_active"] = pos.get("stop_order_active")
+        enriched.append(item)
+    return enriched
+
+
 def _open_trades(db_path: Path) -> list[dict]:
     """Paper/live trades still open, including positions opened on prior session dates."""
     if not db_path.exists():
@@ -1463,7 +1495,7 @@ def _session_trades(db_path: Path, day: str) -> list[dict]:
                        ORDER BY e.id DESC LIMIT 1
                    ) AS stop_price
             FROM trades t
-            WHERE t.date = ? AND t.mode IN ('paper', 'live')
+            WHERE t.date = ? AND t.exit_time IS NOT NULL AND t.mode IN ('paper', 'live')
             ORDER BY COALESCE(t.entry_time, t.date) DESC
             """,
             (day,),
