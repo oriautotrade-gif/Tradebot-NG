@@ -18,6 +18,8 @@ from live_trader.symbol_trader import (
 )
 from optimizer.simulator import SimParams, _signal, _within
 
+MONITOR_STALE_SEC = 15
+
 
 def publish_monitor_state(db_path: Path, risk: RiskManager, traders, now: datetime) -> None:
     """Write one row per symbol. WAL mode lets the dashboard read while the engine writes."""
@@ -64,13 +66,181 @@ def load_monitor_state(db_path: Path, symbols: list[str]) -> dict:
     by_symbol = {row["symbol"]: json.loads(row["payload_json"]) for row in rows}
     ordered = [by_symbol[sym] for sym in symbols if sym in by_symbol]
     newest = max((row["updated_at"] for row in rows), default=None)
-    feed_ok = bool(ordered) and newest is not None
+    feed_ok = len(ordered) == len(symbols) and newest is not None
+    if feed_ok and newest:
+        try:
+            stamp = datetime.fromisoformat(str(newest))
+        except ValueError:
+            stamp = None
+        if stamp is not None:
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=ZoneInfo("America/New_York"))
+            age = (datetime.now(stamp.tzinfo) - stamp).total_seconds()
+            if age > MONITOR_STALE_SEC:
+                feed_ok = False
     message = (
         "Live levels are updating from the engine."
         if feed_ok
-        else "The engine has not published live levels yet. Restart the engine after the market to turn this on."
+        else (
+            "The engine has not published fresh live levels for every watchlist symbol yet. "
+            "The dashboard can still show quote-based levels while the engine catches up."
+        )
     )
     return {"symbols": ordered, "feed_ok": feed_ok, "message": message, "newest_at": newest}
+
+
+def build_dashboard_live_monitor(
+    settings,
+    environ: dict,
+    db_path: Path,
+    day,
+    symbols: list[str],
+    *,
+    client=None,
+) -> dict:
+    """Quote- and bar-based monitor cards when engine snapshots are missing or stale."""
+    from live_trader.engine import (
+        PAPER_KEY,
+        PAPER_SECRET,
+        build_traders,
+        load_watchlist,
+        session_bars,
+    )
+
+    if not symbols:
+        return {"symbols": [], "newest_at": None, "message": "No watchlist for today."}
+    tz = ZoneInfo(settings.trading_hours.timezone)
+    now = datetime.now(tz)
+    conn = connect(db_path)
+    try:
+        rows = load_watchlist(conn, day, settings)
+        row_map = {str(r["symbol"]).upper(): r for r in rows}
+    finally:
+        conn.close()
+    extra: list[str] = []
+    positions_by_symbol: dict[str, object] = {}
+    if client is not None:
+        try:
+            for pos in client.get_all_positions():
+                sym = str(getattr(pos, "symbol", "")).upper()
+                if not sym:
+                    continue
+                positions_by_symbol[sym] = pos
+                if sym not in row_map and sym not in extra:
+                    extra.append(sym)
+                    params_json = _latest_params_json(db_path, sym)
+                    if params_json:
+                        from live_trader.symbol_trader import trade_params_for_engine
+
+                        row_map[sym] = {
+                            "symbol": sym,
+                            "params": trade_params_for_engine(params_json, settings),
+                        }
+        except Exception:
+            pass
+    ordered_symbols = list(symbols) + [s for s in extra if s not in symbols]
+    prepared_rows = [row_map[s] for s in ordered_symbols if s in row_map]
+    if not prepared_rows:
+        return {
+            "symbols": [],
+            "newest_at": None,
+            "message": "Watchlist params are missing; run the optimizer or save a watchlist first.",
+        }
+    if client is None:
+        from alpaca.trading.client import TradingClient
+
+        key = str(environ.get(PAPER_KEY) or "").strip()
+        secret = str(environ.get(PAPER_SECRET) or "").strip()
+        paper = settings.trading_environment == "paper"
+        client = TradingClient(api_key=key, secret_key=secret, paper=paper)
+    try:
+        account = client.get_account()
+        equity = float(getattr(account, "equity", 0.0) or 0.0)
+    except Exception:
+        equity = 100_000.0
+    risk = RiskManager(settings, equity if equity > 0 else 100_000.0)
+    risk.open_positions = len(positions_by_symbol)
+    traders = build_traders(prepared_rows, settings, risk, client, db_path, None)
+    bars = session_bars(environ, settings, [t.symbol for t in traders], now, client=None)
+    quotes = _latest_quotes(environ, [t.symbol for t in traders])
+    for trader in traders:
+        for bar in bars.get(trader.symbol, []):
+            trader.note_bar(
+                bar.timestamp,
+                float(bar.high),
+                float(bar.low),
+                float(bar.volume),
+                float(bar.open),
+            )
+        quote = quotes.get(trader.symbol)
+        if quote is not None:
+            bid, ask = quote
+            trader.bid = bid
+            trader.ask = ask
+        pos = positions_by_symbol.get(trader.symbol)
+        if pos is not None:
+            trader.apply_broker_position(pos)
+    built = [build_symbol_snapshot(trader, risk, now) for trader in traders]
+    by_symbol = {item["symbol"]: item for item in built}
+    snapshots = [by_symbol[sym] for sym in ordered_symbols if sym in by_symbol]
+    newest = now.isoformat()
+    return {
+        "symbols": snapshots,
+        "newest_at": newest,
+        "message": "Live quote levels from the dashboard (Alpaca quotes and today's bars).",
+    }
+
+
+def _latest_params_json(db_path: Path, symbol: str) -> str | None:
+    conn = connect(db_path)
+    try:
+        row = conn.execute(
+            """
+            SELECT optimized_params_json FROM daily_watchlist
+            WHERE symbol = ?
+            ORDER BY date DESC
+            LIMIT 1
+            """,
+            (symbol.upper(),),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return row["optimized_params_json"]
+
+
+def _latest_quotes(environ: dict, symbols: list[str]) -> dict[str, tuple[float, float]]:
+    if not symbols:
+        return {}
+    from alpaca.data.enums import DataFeed
+    from alpaca.data.historical.stock import StockHistoricalDataClient
+    from alpaca.data.requests import StockLatestQuoteRequest
+
+    from live_trader.engine import PAPER_KEY, PAPER_SECRET
+
+    key = str(environ.get(PAPER_KEY) or "").strip()
+    secret = str(environ.get(PAPER_SECRET) or "").strip()
+    if not key or not secret:
+        return {}
+    client = StockHistoricalDataClient(key, secret)
+    try:
+        payload = client.get_stock_latest_quote(
+            StockLatestQuoteRequest(symbol_or_symbols=list(symbols), feed=DataFeed.SIP)
+        )
+    except Exception:
+        return {}
+    data = getattr(payload, "data", payload) or {}
+    out: dict[str, tuple[float, float]] = {}
+    for symbol in symbols:
+        quote = data.get(symbol)
+        if quote is None:
+            continue
+        bid = float(getattr(quote, "bid_price", 0.0) or getattr(quote, "bid", 0.0) or 0.0)
+        ask = float(getattr(quote, "ask_price", 0.0) or getattr(quote, "ask", 0.0) or 0.0)
+        if bid > 0 and ask > 0:
+            out[str(symbol).upper()] = (bid, ask)
+    return out
 
 
 def build_symbol_snapshot(trader, risk: RiskManager, now: datetime) -> dict:
@@ -307,7 +477,7 @@ def _exit_panel(trader, local: datetime) -> dict | None:
             next_trigger = round(trader.entry_price * (1 - n * step), 2)
             next_stop = round(trader.entry_price * (1 - (n - 1) * step), 2) if n > 0 else trader.stop_price
     flat = local.replace(hour=15, minute=55, second=0, microsecond=0)
-    return {
+    panel = {
         "side": trader.side,
         "qty": float(trader.qty or 0.0),
         "entry_price": float(trader.entry_price or 0.0),
@@ -319,3 +489,10 @@ def _exit_panel(trader, local: datetime) -> dict | None:
         "session_flatten": flat.isoformat(),
         "pending_stop": trader.pending_stop,
     }
+    upl = getattr(trader, "_monitor_unrealized_pl", None)
+    upl_pct = getattr(trader, "_monitor_unrealized_plpc", None)
+    if upl is not None:
+        panel["unrealized_pl_usd"] = float(upl)
+    if upl_pct is not None:
+        panel["unrealized_pl_pct"] = float(upl_pct) * 100.0 if abs(float(upl_pct)) <= 1.5 else float(upl_pct)
+    return panel

@@ -438,8 +438,13 @@
       h.title = "Ticker on today's watchlist.";
       const stamp = document.createElement("span");
       stamp.className = "text-xs text-slate-500";
-      stamp.textContent = sym.updated_at ? "Engine " + nyClock(sym.updated_at) + " NY" : "";
-      stamp.title = "When the trading engine last wrote this card (New York clock).";
+      const src = sym._source || (window._liveMonitorSource || "engine");
+      stamp.textContent = sym.updated_at
+        ? (src === "dashboard" ? "Quotes " : "Engine ") + nyClock(sym.updated_at) + " NY"
+        : "";
+      stamp.title = src === "dashboard"
+        ? "Dashboard-computed levels from Alpaca quotes and today's minute bars."
+        : "When the trading engine last wrote this card (New York clock).";
       header.appendChild(h);
       header.appendChild(stamp);
       card.appendChild(header);
@@ -526,8 +531,16 @@
         exitBox.title = "Open position management from the engine.";
         const head = document.createElement("p");
         head.className = "font-medium mb-2";
-        head.textContent = "Open position — " + ex.side + " " + ex.qty + " shares · entry " + money(ex.entry_price)
+        let posLine = "Open position — " + ex.side + " " + ex.qty + " shares · entry " + money(ex.entry_price)
           + (ex.pending_stop ? " · stop update pending" : "");
+        if (ex.unrealized_pl_usd != null) {
+          const sign = Number(ex.unrealized_pl_usd) >= 0 ? "+" : "";
+          posLine += " · PnL " + sign + money(ex.unrealized_pl_usd);
+          if (ex.unrealized_pl_pct != null) {
+            posLine += " (" + Number(ex.unrealized_pl_pct).toFixed(2) + "%)";
+          }
+        }
+        head.textContent = posLine;
         exitBox.appendChild(head);
         const stopPhrase = distancePhrase(ref, ex.stop_price, "stop", ex.side);
         exitBox.appendChild(renderLevelLine(
@@ -568,13 +581,16 @@
         const data = await get("/api/live/monitor");
         const fetched = new Date();
         const ageSec = data.newest_at ? Math.round((fetched.getTime() - new Date(data.newest_at).getTime()) / 1000) : null;
+        const source = data.source || (data.feed_ok ? "engine" : "none");
+        window._liveMonitorSource = source;
         meta.textContent = data.feed_ok
-          ? "Updated " + (ageSec != null ? ageSec + "s ago" : "just now") + " · refreshed from engine"
+          ? "Updated " + (ageSec != null ? ageSec + "s ago" : "just now")
+            + (source === "dashboard" ? " · quote-based levels" : " · engine snapshots")
           : "No live feed";
         meta.title = data.newest_at
-          ? "Engine snapshot at " + data.newest_at + ". Dashboard polls every 3 seconds."
-          : "The engine writes snapshots every 3 seconds while the market is open.";
-        if (!data.feed_ok && data.message) {
+          ? "Snapshot at " + data.newest_at + ". Dashboard polls every 2 seconds."
+          : "Live levels refresh about every 2 seconds while the market is open.";
+        if (data.message && (source === "dashboard" || !data.feed_ok)) {
           banner.textContent = data.message;
           banner.classList.remove("hidden");
         } else {
@@ -1662,7 +1678,7 @@
       loadLiveMonitor();
       loadPick();
       if (!window._dashTimer) window._dashTimer = setInterval(refreshHeader, 5000);
-      if (!window._liveMonitorTimer) window._liveMonitorTimer = setInterval(loadLiveMonitor, 3000);
+      if (!window._liveMonitorTimer) window._liveMonitorTimer = setInterval(loadLiveMonitor, 2000);
       if (!window._optimizerTimer) window._optimizerTimer = setInterval(loadOptimizerResults, 2000);
     }
     startApp();

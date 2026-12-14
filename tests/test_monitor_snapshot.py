@@ -50,6 +50,8 @@ def test_load_monitor_state_orders_watchlist_and_handles_gaps(tmp_path: Path):
     )
     conn.close()
     out = load_monitor_state(db, ["AAA", "BBB"])
-    assert out["feed_ok"] is True
+    assert out["feed_ok"] is False
     assert [row["symbol"] for row in out["symbols"]] == ["BBB"]
+    out_full = load_monitor_state(db, ["BBB"])
+    assert out_full["feed_ok"] is True
     assert load_monitor_state(db, [])["message"] == "No watchlist for today."

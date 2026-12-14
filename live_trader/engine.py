@@ -20,7 +20,14 @@ from alpaca.trading.stream import TradingStream
 
 from config.config_manager import Settings
 from live_trader.risk_manager import RiskManager
-from live_trader.symbol_trader import SymbolTrader, TradeParams, params_from_json, trade_params_for_engine
+from db.database import connect
+from live_trader.symbol_trader import (
+    SymbolTrader,
+    TradeParams,
+    TraderState,
+    params_from_json,
+    trade_params_for_engine,
+)
 from utils.logger import emit_log
 
 PAPER_KEY = "ALPACA_PAPER_API_KEY"
@@ -182,6 +189,16 @@ class LiveEngine:
         self._seen_quotes: set[str] = set()
         self._seen_bars: set[str] = set()
         self._monitor_next: datetime | None = None
+        self._watchlist_day = None
+        self._broker_client = None
+        self._db_path: Path | None = None
+        self._environ: dict | None = None
+        self.streams_launched = False
+
+    def bind_runtime(self, client, db_path: Path, environ: dict) -> None:
+        self._broker_client = client
+        self._db_path = Path(db_path)
+        self._environ = environ
 
     def subscribe(self) -> None:
         if not self.symbols:
@@ -325,6 +342,146 @@ class LiveEngine:
             self.reconnect()
             self.watchdog.note_tick(now)
         self._maybe_publish_monitor(now)
+        self.maybe_refresh_watchlist(now)
+
+    def maybe_refresh_watchlist(self, now: datetime) -> None:
+        """Reload today's watchlist without restarting the process (e.g. after the optimizer saves names)."""
+        if self._broker_client is None or self._db_path is None or self._environ is None:
+            return
+        local_day = _local(now, self.settings).date()
+        if self.symbols and self._watchlist_day == local_day:
+            return
+        conn = connect(self._db_path)
+        try:
+            rows = load_watchlist(conn, local_day, self.settings)
+        finally:
+            conn.close()
+        rows = self._merge_open_positions(rows, conn_path=self._db_path)
+        if not rows:
+            return
+        new_symbols = [str(row["symbol"]).upper() for row in rows]
+        if new_symbols == list(self.symbols):
+            self._watchlist_day = local_day
+            return
+        preserved = dict(self.by_symbol)
+        self.risk.open_positions = max(self.risk.open_positions, len(self._open_position_symbols()))
+        self.traders = build_traders(
+            rows,
+            self.settings,
+            self.risk,
+            self._broker_client,
+            self._db_path,
+            self.log_dir,
+        )
+        self.by_symbol = {trader.symbol: trader for trader in self.traders}
+        for symbol, trader in self.by_symbol.items():
+            prev = preserved.get(symbol)
+            if prev is not None and prev.state in {
+                TraderState.ENTERING,
+                TraderState.IN_POSITION,
+                TraderState.EXITING,
+            }:
+                self._copy_trader_state(trader, prev)
+            else:
+                pos = self._broker_position(symbol)
+                if pos is not None:
+                    trader.apply_broker_position(pos)
+        self.symbols = new_symbols
+        self._watchlist_day = local_day
+        emit_log(
+            "live_trader",
+            "INFO",
+            "watchlist reloaded",
+            context={"symbols": list(self.symbols), "day": local_day.isoformat()},
+            log_dir=self.log_dir,
+        )
+        if self.streams_launched:
+            self.backfill(session_bars(self._environ, self.settings, self.symbols, now))
+            self.reconnect()
+
+    def _broker_position(self, symbol: str):
+        client = self._broker_client
+        if client is None:
+            return None
+        lookup = getattr(client, "get_open_position", None)
+        if lookup is not None:
+            try:
+                return lookup(symbol)
+            except Exception:
+                return None
+        try:
+            for pos in client.get_all_positions():
+                if str(getattr(pos, "symbol", "")).upper() == symbol.upper():
+                    return pos
+        except Exception:
+            return None
+        return None
+
+    def _open_position_symbols(self) -> list[str]:
+        client = self._broker_client
+        if client is None:
+            return []
+        try:
+            return [str(getattr(pos, "symbol", "")).upper() for pos in client.get_all_positions()]
+        except Exception:
+            return []
+
+    def _merge_open_positions(self, rows: list[dict], conn_path: Path) -> list[dict]:
+        seen = {str(row["symbol"]).upper() for row in rows}
+        merged = list(rows)
+        for symbol in self._open_position_symbols():
+            if symbol in seen:
+                continue
+            conn = connect(conn_path)
+            try:
+                prior = conn.execute(
+                    """
+                    SELECT optimized_params_json, allocated_capital, similarity_score
+                    FROM daily_watchlist
+                    WHERE symbol = ?
+                    ORDER BY date DESC
+                    LIMIT 1
+                    """,
+                    (symbol,),
+                ).fetchone()
+            finally:
+                conn.close()
+            if prior is None:
+                continue
+            merged.append(
+                {
+                    "symbol": symbol,
+                    "params": trade_params_for_engine(prior["optimized_params_json"], self.settings),
+                    "similarity_score": prior["similarity_score"],
+                    "allocated_capital": prior["allocated_capital"],
+                }
+            )
+            seen.add(symbol)
+        return merged
+
+    @staticmethod
+    def _copy_trader_state(target: SymbolTrader, source: SymbolTrader) -> None:
+        target.state = source.state
+        target.side = source.side
+        target.qty = source.qty
+        target.entry_price = source.entry_price
+        target.entry_bid = source.entry_bid
+        target.entry_ask = source.entry_ask
+        target.entry_time = source.entry_time
+        target.stop_price = source.stop_price
+        target.stop_order_id = source.stop_order_id
+        target.trade_id = source.trade_id
+        target.extreme = source.extreme
+        target.steps_armed = source.steps_armed
+        target.pending_stop = source.pending_stop
+        target.bid = source.bid
+        target.ask = source.ask
+        target.day_open = source.day_open
+        target.prev_high = source.prev_high
+        target.prev_low = source.prev_low
+        target.rvol = source.rvol
+        target.opening_bar_seen = source.opening_bar_seen
+        target._minutes = list(source._minutes)
 
     def _maybe_publish_monitor(self, now: datetime) -> None:
         if not self.market_open:
@@ -539,6 +696,10 @@ def serve() -> None:
         symbols=[row["symbol"] for row in rows],
         clock_getter=client.get_clock,
     )
+    engine.bind_runtime(client, DEFAULT_DB_PATH, environ)
+    engine._watchlist_day = (
+        datetime.now(ZoneInfo(settings.trading_hours.timezone)).date() if rows else None
+    )
     launched = False
     while True:
         now = datetime.now(ZoneInfo(settings.trading_hours.timezone))
@@ -549,6 +710,7 @@ def serve() -> None:
             engine._launch(engine.data_stream)
             engine._launch(engine.trade_stream)
             launched = True
+            engine.streams_launched = True
         time_module.sleep(5)
 
 

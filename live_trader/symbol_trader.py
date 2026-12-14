@@ -368,6 +368,28 @@ class SymbolTrader:
         self._event(now, "stop_set", stop, bid, ask, stop, "initial stop")
         emit_log("orders", "INFO", "entry fill", symbol=self.symbol, log_dir=self.log_dir)
 
+    def apply_broker_position(self, position) -> None:
+        """Mirror an open Alpaca position for monitor cards and in-flight stop management."""
+        qty = float(getattr(position, "qty", 0) or 0.0)
+        if qty == 0.0:
+            return
+        self.side = "long" if qty > 0 else "short"
+        self.qty = abs(qty)
+        entry = float(getattr(position, "avg_entry_price", 0.0) or 0.0)
+        if entry > 0:
+            self.entry_price = entry
+        mark = float(getattr(position, "current_price", 0.0) or 0.0)
+        if mark > 0:
+            self.bid = mark
+            self.ask = mark
+        upl = getattr(position, "unrealized_pl", None)
+        upl_pct = getattr(position, "unrealized_plpc", None)
+        if upl is not None:
+            self._monitor_unrealized_pl = float(upl)
+        if upl_pct is not None:
+            self._monitor_unrealized_plpc = float(upl_pct)
+        self.state = TraderState.IN_POSITION
+
     def note_bar(self, when: datetime, high: float, low: float, volume: float, open_price: float) -> None:
         """Store one completed minute bar and refresh the levels quotes are judged against.
 

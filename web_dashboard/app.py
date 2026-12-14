@@ -256,13 +256,46 @@ def create_app(
     @app.get("/api/live/monitor")
     def live_monitor():
         settings = load_settings(app.state.settings_path)
-        day = datetime.now(ZoneInfo(settings.trading_hours.timezone)).date().isoformat()
-        from live_trader.monitor_snapshot import load_monitor_state
+        tz = ZoneInfo(settings.trading_hours.timezone)
+        today = datetime.now(tz).date()
+        day = today.isoformat()
+        from live_trader.engine import session_is_open
+        from live_trader.monitor_snapshot import build_dashboard_live_monitor, load_monitor_state
 
         symbols = [row["symbol"] for row in _watchlist(app.state.db_path, day)]
         payload = load_monitor_state(app.state.db_path, symbols)
         payload["day"] = day
         payload["watchlist"] = symbols
+        stale = not payload.get("feed_ok") or len(payload.get("symbols") or []) < len(symbols)
+        if symbols and stale and session_is_open(datetime.now(tz), settings):
+            environ = _env(app)
+            broker = app.state.broker
+            if broker is None:
+                try:
+                    from live_trader.engine import connect_broker
+
+                    broker, _, _ = connect_broker(settings, environ)
+                except Exception:
+                    broker = None
+            fb = build_dashboard_live_monitor(
+                settings,
+                environ,
+                app.state.db_path,
+                today,
+                symbols,
+                client=broker,
+            )
+            if fb.get("symbols"):
+                payload["symbols"] = fb["symbols"]
+                payload["feed_ok"] = True
+                payload["newest_at"] = fb.get("newest_at")
+                payload["source"] = "dashboard"
+                payload["message"] = fb.get("message")
+                payload["open_position_symbols"] = [
+                    item["symbol"] for item in fb["symbols"] if item.get("exit")
+                ]
+        else:
+            payload["source"] = "engine" if payload.get("feed_ok") else "none"
         return payload
 
     @app.get("/api/chart-data")
