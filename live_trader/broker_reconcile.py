@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import time
 from datetime import datetime
 
 from alpaca.trading.enums import OrderSide, QueryOrderStatus, TimeInForce
 from alpaca.trading.requests import GetOrdersRequest, MarketOrderRequest, StopOrderRequest
 
+from db.database import connect
 from live_trader.symbol_trader import TraderState, submit_order
 from utils.logger import emit_log
 
@@ -39,6 +41,57 @@ def open_stop_orders(client) -> dict[str, list]:
         if sym:
             by_symbol.setdefault(sym, []).append(order)
     return by_symbol
+
+
+def _pick_stop_orders(orders: list, side: str | None) -> list:
+    if not orders or side not in ("long", "short"):
+        return orders
+    want = "sell" if side == "long" else "buy"
+    matched = [o for o in orders if str(getattr(o.side, "value", o.side)).lower() == want]
+    return matched or orders
+
+
+def _filter_stop_orders(orders: list) -> list:
+    out: list = []
+    for order in orders or []:
+        kind = str(getattr(order.type, "value", order.type)).upper()
+        if "STOP" not in kind or "LIMIT" in kind:
+            continue
+        status = str(getattr(order.status, "value", order.status)).lower()
+        if status not in _LIVE_STOP_STATUSES:
+            continue
+        out.append(order)
+    return out
+
+
+def live_stops_for_symbol(client, symbol: str, side: str | None = None) -> list:
+    """Open protective stop orders for one symbol (symbol-scoped query, then side filter)."""
+    sym = str(symbol).upper()
+    orders: list = []
+    try:
+        orders = list(
+            client.get_orders(
+                filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[sym], limit=50)
+            )
+            or []
+        )
+    except Exception:
+        orders = []
+    stops = _pick_stop_orders(_filter_stop_orders(orders), side)
+    if stops:
+        return stops
+    return _pick_stop_orders(_filter_stop_orders(open_stop_orders(client).get(sym, [])), side)
+
+
+def _sync_stop_from_orders(trader, orders: list) -> bool:
+    if not orders:
+        return False
+    order = orders[0]
+    trader.stop_order_id = str(getattr(order, "id", "") or "") or trader.stop_order_id
+    price = getattr(order, "stop_price", None)
+    if price is not None:
+        trader.stop_price = float(price)
+    return True
 
 
 def flatten_broker_position(client, symbol: str, qty: float, side: str, log_dir, reason: str) -> bool:
@@ -97,13 +150,11 @@ def ensure_initial_stop(trader, now: datetime, log_dir) -> bool:
         return False
     if trader.client is None:
         return False
-    stops = open_stop_orders(trader.client).get(trader.symbol, [])
-    if stops:
-        order = stops[0]
-        trader.stop_order_id = str(getattr(order, "id", "") or "") or trader.stop_order_id
-        price = getattr(order, "stop_price", None)
-        if price is not None:
-            trader.stop_price = float(price)
+    stops = live_stops_for_symbol(trader.client, trader.symbol, trader.side)
+    if not stops:
+        time.sleep(0.4)
+        stops = live_stops_for_symbol(trader.client, trader.symbol, trader.side)
+    if _sync_stop_from_orders(trader, stops):
         return True
     bid, ask = float(trader.bid or 0.0), float(trader.ask or 0.0)
     if bid <= 0 or ask <= 0:
@@ -122,11 +173,150 @@ def ensure_initial_stop(trader, now: datetime, log_dir) -> bool:
         time_in_force=TimeInForce.DAY,
         stop_price=stop,
     )
+    stops = live_stops_for_symbol(trader.client, trader.symbol, trader.side)
+    if _sync_stop_from_orders(trader, stops):
+        emit_log(
+            "live_trader",
+            "INFO",
+            "stop already at broker; skip resubmit",
+            symbol=trader.symbol,
+            event_type="stop_resubmit_skipped",
+            log_dir=log_dir,
+        )
+        return True
     order = submit_order(trader.client, request, trader.symbol, "stop resubmitted", log_dir)
     trader.stop_order_id = str(order.id)
     trader.stop_price = stop
     trader._event(now, "stop_set", stop, bid, ask, stop, "stop resubmitted after reconcile")
     return True
+
+
+def _order_time(order) -> datetime | None:
+    for attr in ("filled_at", "submitted_at", "created_at"):
+        raw = getattr(order, attr, None)
+        if raw is None:
+            continue
+        if isinstance(raw, datetime):
+            return raw
+        if isinstance(raw, str):
+            try:
+                return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+    return None
+
+
+def _latest_filled_exit_order(client, symbol: str, side: str, after: datetime | None = None):
+    sym = str(symbol).upper()
+    exit_side = "buy" if side == "short" else "sell"
+    try:
+        orders = list(
+            client.get_orders(
+                filter=GetOrdersRequest(status=QueryOrderStatus.CLOSED, symbols=[sym], limit=20)
+            )
+            or []
+        )
+    except Exception:
+        return None
+    for order in orders:
+        status = str(getattr(order.status, "value", order.status)).lower()
+        if status != "filled":
+            continue
+        if str(getattr(order.side, "value", order.side)).lower() != exit_side:
+            continue
+        kind = str(getattr(order.type, "value", order.type)).lower()
+        if kind not in ("stop", "market") and "stop" not in kind:
+            continue
+        when = _order_time(order)
+        if after is not None and when is not None and when < after:
+            continue
+        return order
+    return None
+
+
+def reconcile_missed_exits(client, engine, now: datetime) -> None:
+    """Close DB trades when the broker is flat but we missed the fill event (e.g. during restart)."""
+    if engine.db_path is None or not engine.db_path.exists():
+        return
+    log_dir = engine.log_dir
+    try:
+        open_syms = {
+            str(getattr(p, "symbol", "")).upper()
+            for p in client.get_all_positions()
+            if float(getattr(p, "qty", 0) or 0.0) != 0.0
+        }
+    except Exception:
+        return
+    conn = connect(engine.db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT trade_id, symbol, side, entry_price, qty, entry_time
+            FROM trades
+            WHERE exit_time IS NULL AND mode IN ('paper', 'live')
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+    for row in rows:
+        sym = str(row["symbol"]).upper()
+        if sym in open_syms:
+            continue
+        entry_when = None
+        if row["entry_time"]:
+            try:
+                entry_when = datetime.fromisoformat(str(row["entry_time"]))
+            except ValueError:
+                entry_when = None
+        order = _latest_filled_exit_order(client, sym, str(row["side"]), entry_when)
+        if order is None:
+            continue
+        price = float(getattr(order, "filled_avg_price", 0) or 0.0)
+        if price <= 0:
+            continue
+        filled_at = getattr(order, "filled_at", None) or now
+        if isinstance(filled_at, str):
+            filled_at = datetime.fromisoformat(filled_at.replace("Z", "+00:00"))
+        kind = str(getattr(order.type, "value", order.type)).lower()
+        reason = "stop" if "stop" in kind else "market"
+        trader = engine.by_symbol.get(sym)
+        if trader is not None and trader.trade_id == row["trade_id"]:
+            trader.entry_price = float(row["entry_price"])
+            trader.qty = float(row["qty"])
+            trader.side = str(row["side"])
+            trader.state = TraderState.IN_POSITION
+            trader.on_exit_fill(price, price, price, filled_at, reason)
+        else:
+            entry = float(row["entry_price"])
+            qty = float(row["qty"])
+            side = str(row["side"])
+            if side == "long":
+                pnl_pct = (price - entry) / entry * 100.0
+            else:
+                pnl_pct = (entry - price) / entry * 100.0
+            pnl_usd = pnl_pct / 100.0 * entry * qty
+            conn = connect(engine.db_path)
+            try:
+                conn.execute(
+                    """
+                    UPDATE trades
+                    SET exit_time = ?, exit_price = ?, exit_reason = ?, pnl_usd = ?, pnl_pct = ?
+                    WHERE trade_id = ?
+                    """,
+                    (filled_at.isoformat(), price, reason, pnl_usd, pnl_pct, row["trade_id"]),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        emit_log(
+            "live_trader",
+            "INFO",
+            "reconciled missed exit from broker",
+            symbol=sym,
+            event_type="missed_exit_reconciled",
+            context={"trade_id": row["trade_id"], "exit_price": price, "reason": reason},
+            log_dir=log_dir,
+        )
 
 
 def audit_positions_and_stops(client, engine, now: datetime) -> None:
@@ -136,7 +326,6 @@ def audit_positions_and_stops(client, engine, now: datetime) -> None:
         positions = list(client.get_all_positions())
     except Exception:
         return
-    stops = open_stop_orders(client)
     watchlist = {str(s).upper() for s in engine.symbols}
     for pos in positions:
         sym = str(getattr(pos, "symbol", "")).upper()
@@ -153,7 +342,9 @@ def audit_positions_and_stops(client, engine, now: datetime) -> None:
                 context={"qty": qty_raw},
                 log_dir=log_dir,
             )
-        if sym not in stops:
+        side = "long" if qty_raw > 0 else "short"
+        sym_stops = live_stops_for_symbol(client, sym, side)
+        if not sym_stops:
             emit_log(
                 "live_trader",
                 "ERROR",
@@ -190,13 +381,10 @@ def reconcile_on_startup(client, engine, now: datetime) -> None:
         if trader is None:
             continue
         trader.apply_broker_position(pos)
-        sym_stops = stops.get(sym, [])
-        if sym_stops:
-            order = sym_stops[0]
-            trader.stop_order_id = str(getattr(order, "id", "") or "") or trader.stop_order_id
-            price = getattr(order, "stop_price", None)
-            if price is not None:
-                trader.stop_price = float(price)
+        side = "long" if float(getattr(pos, "qty", 0) or 0) > 0 else "short"
+        sym_stops = live_stops_for_symbol(client, sym, side)
+        _sync_stop_from_orders(trader, sym_stops)
+    reconcile_missed_exits(client, engine, now)
     audit_positions_and_stops(client, engine, now)
     emit_log(
         "live_trader",

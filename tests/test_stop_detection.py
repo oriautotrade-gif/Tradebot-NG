@@ -62,6 +62,21 @@ def test_exit_panel_warns_when_engine_stop_but_no_broker():
     assert "NO STOP ORDER at broker" in panel["stop_warning"]
 
 
+def test_live_stops_for_symbol_prefers_buy_stop_for_short():
+    from live_trader.broker_reconcile import live_stops_for_symbol
+
+    class Client:
+        def get_orders(self, filter=None):
+            return [
+                _order(side="sell", stop_price=99.0),
+                _order(side="buy", stop_price=85.45, oid="buy-stop"),
+            ]
+
+    stops = live_stops_for_symbol(Client(), "NBIS", "short")
+    assert len(stops) == 1
+    assert float(stops[0].stop_price) == 85.45
+
+
 def test_stop_state_for_symbol_side_filter():
     stops = {
         "NBIS": [
