@@ -5,6 +5,7 @@ After=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/root/trading_bot_v2
+ExecStartPre=/bin/bash /root/trading_bot_v2/scripts/ensure-settings.sh
 ExecStart=/root/trading_bot_v2/.venv/bin/python -m uvicorn web_dashboard.app:app --host 0.0.0.0 --port 8000
 Restart=on-failure
 RestartSec=5

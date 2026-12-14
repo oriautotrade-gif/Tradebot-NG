@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +16,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DEFAULT_SETTINGS_PATH = Path(__file__).resolve().parent / "settings.yaml"
 SETTINGS_CHANGELOG_NAME = "settings-changes.log"
+SETTINGS_BACKUP_DIRNAME = "backups"
+MAX_SETTINGS_BACKUPS = 200
 _TIME = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 _SYMBOL = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 ALLOWED_TIMEFRAMES = ("3m", "4m", "5m", "10m", "rolling_5m")
@@ -310,8 +313,60 @@ def _clean_symbols(value: list[str]) -> list[str]:
     return cleaned
 
 
+def settings_backup_dir(settings_path: Path) -> Path:
+    return settings_path.parent / SETTINGS_BACKUP_DIRNAME
+
+
+def backup_settings_file(settings_path: Path) -> Path | None:
+    """Copy the live settings file to config/backups/settings-<UTC timestamp>.yaml."""
+    if not settings_path.exists():
+        return None
+    folder = settings_backup_dir(settings_path)
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest = folder / f"settings-{stamp}.yaml"
+    shutil.copy2(settings_path, dest)
+    backups = sorted(folder.glob("settings-*.yaml"), key=lambda item: item.stat().st_mtime)
+    while len(backups) > MAX_SETTINGS_BACKUPS:
+        backups.pop(0).unlink(missing_ok=True)
+    return dest
+
+
+def restore_settings_from_latest_backup(settings_path: Path) -> str | None:
+    """If settings.yaml is missing, restore the newest timestamped backup. Returns backup name."""
+    if settings_path.exists():
+        return None
+    folder = settings_backup_dir(settings_path)
+    if not folder.is_dir():
+        return None
+    candidates = sorted(folder.glob("settings-*.yaml"), key=lambda item: item.stat().st_mtime, reverse=True)
+    if not candidates:
+        return None
+    source = candidates[0]
+    shutil.copy2(source, settings_path)
+    os.chmod(settings_path, 0o600)
+    append_settings_changelog(
+        settings_path,
+        source="settings_backup",
+        actor="auto_restore",
+        summary=f"restored missing file from {source.name}",
+    )
+    return source.name
+
+
+def ensure_settings_file(settings_path: Path | None = None) -> Path:
+    path = Path(settings_path) if settings_path is not None else DEFAULT_SETTINGS_PATH
+    if not path.exists():
+        restore_settings_from_latest_backup(path)
+    if not path.exists():
+        raise FileNotFoundError(
+            f"{path} is missing and no backup exists under {settings_backup_dir(path)}"
+        )
+    return path
+
+
 def load_settings(path: Path | None = None) -> Settings:
-    settings_path = Path(path) if path is not None else DEFAULT_SETTINGS_PATH
+    settings_path = ensure_settings_file(path)
     raw = yaml.safe_load(settings_path.read_text(encoding="utf-8"))
     if raw is None:
         raw = {}
@@ -390,6 +445,8 @@ def save_settings(
     validated = Settings.model_validate(settings.model_dump())
     if before is not None:
         validated = _enforce_write_scope(before, validated, source)
+    if source == "dashboard" and settings_path.exists():
+        backup_settings_file(settings_path)
     payload = validated.model_dump(mode="python")
     text = yaml.dump(
         payload,

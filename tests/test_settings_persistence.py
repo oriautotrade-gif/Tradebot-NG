@@ -7,7 +7,16 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from config.config_manager import Settings, load_settings, save_settings, settings_changelog_path, update_settings
+from config.config_manager import (
+    Settings,
+    backup_settings_file,
+    load_settings,
+    restore_settings_from_latest_backup,
+    save_settings,
+    settings_backup_dir,
+    settings_changelog_path,
+    update_settings,
+)
 
 
 def test_single_timeframe_option_round_trip(tmp_path: Path):
@@ -161,6 +170,26 @@ def test_learning_calibrator_only_updates_physics(tmp_path: Path):
     enforced = _enforce_write_scope(before, updated, "learning_calibrator")
     assert enforced.simulator_physics.measured_slippage_pct == 0.03
     assert enforced.simulation_days_per_stock == 4
+
+
+def test_dashboard_save_creates_timestamped_backup(tmp_path: Path):
+    path = tmp_path / "settings.yaml"
+    save_settings(Settings(optimizer_trials=12), path, source="dashboard", actor="user")
+    before = list(settings_backup_dir(path).glob("settings-*.yaml"))
+    update_settings(path, {"optimizer_trials": 24}, source="dashboard", actor="user")
+    after = list(settings_backup_dir(path).glob("settings-*.yaml"))
+    assert len(after) == len(before) + 1
+    assert load_settings(path).optimizer_trials == 24
+
+
+def test_restore_settings_from_latest_backup(tmp_path: Path):
+    path = tmp_path / "settings.yaml"
+    save_settings(Settings(reference_symbols=["ZZZ"]), path, source="dashboard", actor="user")
+    backup_settings_file(path)
+    path.unlink()
+    name = restore_settings_from_latest_backup(path)
+    assert name is not None
+    assert load_settings(path).reference_symbols == ["ZZZ"]
 
 
 def test_dashboard_partial_bounds_patch_keeps_trials(tmp_path: Path):

@@ -6,3 +6,4 @@ __pycache__/
 .env
 config/settings.yaml
 config/settings-changes.log
+config/backups/
