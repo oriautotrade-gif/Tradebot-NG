@@ -1,0 +1,75 @@
+"""Broker stop detection for dashboard and monitor."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+from live_trader.live_positions import _pick_stop_orders, _stop_fields
+from live_trader.monitor_snapshot import _exit_panel, _stop_state_for_symbol
+
+
+class _Side:
+    def __init__(self, value: str):
+        self.value = value
+
+
+def _order(*, side: str, stop_price: float, oid: str = "oid1", status: str = "accepted"):
+    return SimpleNamespace(
+        id=oid,
+        side=_Side(side),
+        stop_price=stop_price,
+        type=SimpleNamespace(value="stop"),
+        status=SimpleNamespace(value=status),
+    )
+
+
+def test_stop_fields_short_picks_buy_stop():
+    orders = [
+        _order(side="sell", stop_price=99.0),
+        _order(side="buy", stop_price=85.45, oid="buy-stop"),
+    ]
+    price, oid, active = _stop_fields(orders, "short")
+    assert active is True
+    assert price == 85.45
+    assert oid == "buy-stop"
+
+
+def test_stop_fields_no_broker_stop_is_not_active_even_with_engine_level():
+    price, oid, active = _stop_fields([], "long")
+    assert active is False
+    assert price is None
+    assert oid is None
+
+
+def test_exit_panel_warns_when_engine_stop_but_no_broker():
+    from live_trader.symbol_trader import TraderState
+
+    trader = SimpleNamespace(
+        state=TraderState.IN_POSITION,
+        side="short",
+        qty=498.0,
+        entry_price=85.03,
+        stop_price=85.45,
+        stop_order_id=None,
+        params=SimpleNamespace(trailing_step_pct=1.0),
+        steps_armed=0,
+        pending_stop=None,
+    )
+    stop_state = {"stop_price": None, "stop_order_active": False, "stop_order_id": None}
+    panel = _exit_panel(trader, __import__("datetime").datetime.now(), stop_state=stop_state)
+    assert panel is not None
+    assert "stop_warning" in panel
+    assert "NO STOP ORDER at broker" in panel["stop_warning"]
+
+
+def test_stop_state_for_symbol_side_filter():
+    stops = {
+        "NBIS": [
+            _order(side="sell", stop_price=1.0),
+            _order(side="buy", stop_price=85.45, oid="s1"),
+        ]
+    }
+    state = _stop_state_for_symbol("NBIS", stops, side="short")
+    assert state["stop_order_active"] is True
+    assert state["stop_price"] == 85.45
+    assert state["stop_order_id"] == "s1"

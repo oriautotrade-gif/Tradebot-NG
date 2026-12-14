@@ -45,25 +45,9 @@ def fetch_open_positions(
 
 
 def _open_stop_orders(client) -> dict[str, list]:
-    try:
-        from alpaca.trading.enums import QueryOrderStatus
-        from alpaca.trading.requests import GetOrdersRequest
+    from live_trader.broker_reconcile import open_stop_orders
 
-        orders = client.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=100))
-    except Exception:
-        try:
-            orders = [o for o in client.get_orders() if str(getattr(o.status, "value", o.status)).lower() == "open"]
-        except Exception:
-            return {}
-    by_symbol: dict[str, list] = {}
-    for order in orders or []:
-        order_type = str(getattr(order.type, "value", order.type)).upper()
-        if "STOP" not in order_type:
-            continue
-        sym = str(getattr(order, "symbol", "")).upper()
-        if sym:
-            by_symbol.setdefault(sym, []).append(order)
-    return by_symbol
+    return open_stop_orders(client)
 
 
 def _enrich_position(pos, symbol: str, db_path: Path, settings, stop_orders: list) -> dict:
@@ -80,7 +64,7 @@ def _enrich_position(pos, symbol: str, db_path: Path, settings, stop_orders: lis
         upl_pct_display = upl_pct
 
     trade_row, events_stop, params_meta, watch_meta = _db_context(db_path, symbol, settings)
-    stop_price, stop_order_id, stop_active = _stop_fields(stop_orders, events_stop)
+    stop_price, stop_order_id, stop_active = _stop_fields(stop_orders, side)
 
     params = params_meta.get("params_obj")
     next_trail = None
@@ -108,6 +92,7 @@ def _enrich_position(pos, symbol: str, db_path: Path, settings, stop_orders: lis
         "unrealized_pl_usd": upl,
         "unrealized_pl_pct": upl_pct_display,
         "stop_price": stop_price,
+        "engine_stop_level": float(events_stop) if events_stop and events_stop > 0 else None,
         "stop_order_active": stop_active,
         "stop_order_id": stop_order_id,
         "next_trail_trigger_price": next_trail,
@@ -126,7 +111,8 @@ def _enrich_position(pos, symbol: str, db_path: Path, settings, stop_orders: lis
     }
 
 
-def _stop_fields(stop_orders: list, events_stop: float | None) -> tuple[float | None, str | None, bool]:
+def _stop_fields(stop_orders: list, side: str | None = None) -> tuple[float | None, str | None, bool]:
+    stop_orders = _pick_stop_orders(stop_orders, side)
     if stop_orders:
         order = stop_orders[0]
         price = getattr(order, "stop_price", None)
@@ -136,9 +122,17 @@ def _stop_fields(stop_orders: list, events_stop: float | None) -> tuple[float | 
             stop_price = None
         oid = str(getattr(order, "id", "") or "") or None
         return stop_price, oid, True
-    if events_stop is not None and events_stop > 0:
-        return float(events_stop), None, False
     return None, None, False
+
+
+def _pick_stop_orders(stop_orders: list, side: str | None) -> list:
+    if not stop_orders or side not in ("long", "short"):
+        return stop_orders
+    want = "sell" if side == "long" else "buy"
+    matched = [
+        o for o in stop_orders if str(getattr(o.side, "value", o.side)).lower() == want
+    ]
+    return matched or stop_orders
 
 
 def _db_context(db_path: Path, symbol: str, settings):

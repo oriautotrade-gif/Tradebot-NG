@@ -358,9 +358,10 @@
         const uplPct = row.unrealized_pl_pct;
         const uplText = upl == null ? "—" : ((Number(upl) >= 0 ? "+" : "") + money(upl));
         const uplPctText = uplPct == null ? "—" : (Number(uplPct).toFixed(2) + "%");
+        const engStop = row.engine_stop_level;
         const stopText = row.stop_order_active
           ? ("Stop-market " + priceText(row.stop_price))
-          : (row.stop_price ? ("Level " + priceText(row.stop_price)) : "—");
+          : (engStop ? ("NO STOP ORDER at broker (engine " + priceText(engStop) + ")") : "NO STOP ORDER at broker");
         const opened = nyClock(row.entry_time);
         const values = [
           [row.symbol, "Paper or live trade."],
@@ -724,9 +725,10 @@
           ? ((row.unrealized_pl_usd >= 0 ? "+" : "") + money(row.unrealized_pl_usd)
             + (row.unrealized_pl_pct != null ? " (" + Number(row.unrealized_pl_pct).toFixed(2) + "%)" : ""))
           : "—";
+        const engStop = row.engine_stop_level;
         const stop = row.stop_order_active
           ? ("Stop-market " + money(row.stop_price))
-          : (row.stop_price ? ("Level " + money(row.stop_price)) : "—");
+          : (engStop ? ("NO STOP at broker (eng " + money(engStop) + ")") : "NO STOP ORDER at broker");
         const wl = row.on_watchlist_today ? "Yes" : "No — carried";
         tr.innerHTML = "<td>" + row.symbol + "</td><td>" + row.side + "</td><td>" + row.qty
           + "</td><td>" + money(row.entry_price) + "</td><td>" + money(row.last_price)

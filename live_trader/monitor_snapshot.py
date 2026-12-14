@@ -26,6 +26,10 @@ def publish_monitor_state(db_path: Path, risk: RiskManager, traders, now: dateti
     """Write one row per symbol. WAL mode lets the dashboard read while the engine writes."""
     if db_path is None:
         return
+    client = next((t.client for t in traders if getattr(t, "client", None)), None)
+    stops = _open_stop_orders_map(client) if client is not None else {}
+    for trader in traders:
+        trader._stop_order_state = _stop_state_for_symbol(trader.symbol, stops, side=trader.side)
     payloads = [build_symbol_snapshot(trader, risk, now) for trader in traders]
     active = {item["symbol"] for item in payloads}
     conn = connect(db_path)
@@ -164,7 +168,7 @@ def build_dashboard_live_monitor(
     for trader in traders:
         trader.entries_allowed = trader.symbol in watch_set
         _attach_trader_monitor_meta(trader, db_path, settings, day, trader.symbol in watch_set)
-        trader._stop_order_state = _stop_state_for_symbol(trader.symbol, stop_orders)
+        trader._stop_order_state = _stop_state_for_symbol(trader.symbol, stop_orders, side=trader.side)
         for bar in bars.get(trader.symbol, []):
             trader.note_bar(
                 bar.timestamp,
@@ -200,8 +204,15 @@ def _open_stop_orders_map(client) -> dict[str, list]:
     return _open_stop_orders(client)
 
 
-def _stop_state_for_symbol(symbol: str, stop_orders: dict[str, list]) -> dict:
+def _stop_state_for_symbol(symbol: str, stop_orders: dict[str, list], *, side: str | None = None) -> dict:
     orders = stop_orders.get(str(symbol).upper(), [])
+    if side in ("long", "short"):
+        want = "sell" if side == "long" else "buy"
+        orders = [
+            o
+            for o in orders
+            if str(getattr(o.side, "value", o.side)).lower() == want
+        ] or orders
     if orders:
         order = orders[0]
         price = getattr(order, "stop_price", None)
@@ -595,14 +606,16 @@ def _exit_panel(trader, local: datetime, *, stop_state: dict | None = None) -> d
     if upl_pct is not None:
         panel["unrealized_pl_pct"] = float(upl_pct) * 100.0 if abs(float(upl_pct)) <= 1.5 else float(upl_pct)
     engine_stop = float(trader.stop_price or 0.0)
-    has_broker = stop_active or bool(getattr(trader, "stop_order_id", None))
+    has_broker = stop_active
     panel["stop_management"] = "broker_stop_market"
-    if has_broker:
+    if has_broker and stop_price > 0:
         panel["stop_status"] = f"Stop-market at broker @ {stop_price:.2f}"
-    elif engine_stop > 0:
-        panel["stop_status"] = f"Engine stop level {engine_stop:.2f} (stop-market placed on entry/trail)"
+    elif engine_stop > 0 and not has_broker:
+        panel["stop_warning"] = (
+            f"NO STOP ORDER at broker — engine level {engine_stop:.2f}; resubmit expected if position is open"
+        )
     elif trader.pending_stop is not None:
-        panel["stop_status"] = f"Stop update pending @ {float(trader.pending_stop):.2f}"
-    else:
-        panel["stop_warning"] = "No stop price tracked — check engine and broker"
+        panel["stop_status"] = f"Stop trail pending @ {float(trader.pending_stop):.2f}"
+    elif engine_stop <= 0 and not has_broker:
+        panel["stop_warning"] = "NO STOP ORDER at broker"
     return panel

@@ -11,18 +11,29 @@ from live_trader.symbol_trader import TraderState, submit_order
 from utils.logger import emit_log
 
 
+_LIVE_STOP_STATUSES = frozenset(
+    {"new", "accepted", "pending_new", "partially_filled", "held", "open", "accepted_for_bidding"}
+)
+
+
 def open_stop_orders(client) -> dict[str, list]:
+    orders = []
     try:
-        orders = client.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=200))
+        orders = list(client.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=200)) or [])
     except Exception:
+        orders = []
+    if not orders:
         try:
             orders = list(client.get_orders() or [])
         except Exception:
             return {}
     by_symbol: dict[str, list] = {}
-    for order in orders or []:
+    for order in orders:
         kind = str(getattr(order.type, "value", order.type)).upper()
-        if "STOP" not in kind:
+        if "STOP" not in kind or "LIMIT" in kind:
+            continue
+        status = str(getattr(order.status, "value", order.status)).lower()
+        if status not in _LIVE_STOP_STATUSES:
             continue
         sym = str(getattr(order, "symbol", "")).upper()
         if sym:
@@ -152,6 +163,9 @@ def audit_positions_and_stops(client, engine, now: datetime) -> None:
                 context={"qty": qty_raw},
                 log_dir=log_dir,
             )
+            trader = engine.by_symbol.get(sym)
+            if trader is not None and trader.state == TraderState.IN_POSITION:
+                ensure_initial_stop(trader, now, log_dir)
 
 
 def reconcile_on_startup(client, engine, now: datetime) -> None:

@@ -564,6 +564,21 @@ class SymbolTrader:
         if self.state not in (TraderState.ENTERING, TraderState.IN_POSITION):
             return False
         self.state = TraderState.EXITING
+        if self.qty <= 0:
+            return False
+        exit_side = OrderSide.SELL if self.side == "long" else OrderSide.BUY
+        request = MarketOrderRequest(
+            symbol=self.symbol,
+            qty=self.qty,
+            side=exit_side,
+            time_in_force=TimeInForce.DAY,
+        )
+        try:
+            order = submit_order(self.client, request, self.symbol, "market exit", self.log_dir)
+        except Exception:
+            self.state = TraderState.IN_POSITION
+            return False
+        self.exit_order_id = str(getattr(order, "id", "")) or None
         if self.stop_order_id is not None:
             cancel = getattr(self.client, "cancel_order_by_id", None)
             if cancel is not None:
@@ -579,17 +594,6 @@ class SymbolTrader:
                         context={"error": type(exc).__name__},
                         log_dir=self.log_dir,
                     )
-        if self.qty <= 0:
-            return False
-        exit_side = OrderSide.SELL if self.side == "long" else OrderSide.BUY
-        request = MarketOrderRequest(
-            symbol=self.symbol,
-            qty=self.qty,
-            side=exit_side,
-            time_in_force=TimeInForce.DAY,
-        )
-        order = submit_order(self.client, request, self.symbol, "market exit", self.log_dir)
-        self.exit_order_id = str(getattr(order, "id", "")) or None
         self.bid = bid
         self.ask = ask
         self._exit_reason = reason
