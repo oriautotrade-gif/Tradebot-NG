@@ -73,6 +73,96 @@ def test_dashboard_session_survives_app_rebuild(tmp_path: Path):
     assert _session_valid(second, cookie) is True
 
 
+def test_dna_calibrator_cannot_change_user_owned_settings(tmp_path: Path):
+    from data_engine.dna_calibrator import calibrate
+    from config.config_manager import TargetDnaProfile
+
+    path = tmp_path / "settings.yaml"
+    save_settings(
+        Settings(reference_symbols=["AAA"], simulation_days_per_stock=4, optimizer_trials=40),
+        path,
+        source="dashboard",
+        actor="user",
+    )
+
+    class FakeEngine:
+        def recent_sessions(self, count):
+            from datetime import date
+
+            return [type("S", (), {"day": date(2026, 12, 2)})()]
+
+        def ensure(self, symbols, window):
+            return None
+
+        def load_bars(self, symbol, day):
+            import pandas as pd
+
+            return pd.DataFrame(
+                {
+                    "timestamp": pd.date_range("2026-12-02 09:30", periods=5, freq="min", tz="America/New_York"),
+                    "open": [10.0] * 5,
+                    "high": [10.5] * 5,
+                    "low": [9.5] * 5,
+                    "close": [10.0] * 5,
+                    "volume": [1000] * 5,
+                }
+            )
+
+        def load_quotes(self, symbol, day):
+            import pandas as pd
+
+            return pd.DataFrame(
+                {
+                    "timestamp": pd.date_range("2026-12-02 09:30", periods=5, freq="min", tz="America/New_York"),
+                    "bid": [9.99] * 5,
+                    "ask": [10.01] * 5,
+                }
+            )
+
+    profile = TargetDnaProfile(
+        calibrated_at="2026-12-14T00:00:00+00:00",
+        calibrated_from_symbols=["BBB"],
+        target_adr_pct=5.0,
+        target_intraday_5m_atr_pct=0.5,
+        min_dollar_volume=1_000_000,
+        max_spread_pct=0.05,
+        min_stock_price=10.0,
+        max_stock_price=100.0,
+    )
+    from data_engine import dna_calibrator
+
+    dna_calibrator._write_profile(path, load_settings(path), profile)
+    loaded = load_settings(path)
+    assert loaded.reference_symbols == ["AAA"]
+    assert loaded.simulation_days_per_stock == 4
+    assert loaded.optimizer_trials == 40
+    assert loaded.target_dna_profile.calibrated_from_symbols == ["BBB"]
+
+
+def test_learning_calibrator_only_updates_physics(tmp_path: Path):
+    path = tmp_path / "settings.yaml"
+    save_settings(
+        Settings(simulation_days_per_stock=4, optimizer_trials=22),
+        path,
+        source="dashboard",
+        actor="user",
+    )
+    before = load_settings(path)
+    updated = before.model_copy(
+        update={
+            "simulator_physics": before.simulator_physics.model_copy(
+                update={"measured_slippage_pct": 0.03}
+            ),
+            "simulation_days_per_stock": 99,
+        }
+    )
+    from config.config_manager import _enforce_write_scope
+
+    enforced = _enforce_write_scope(before, updated, "learning_calibrator")
+    assert enforced.simulator_physics.measured_slippage_pct == 0.03
+    assert enforced.simulation_days_per_stock == 4
+
+
 def test_dashboard_partial_bounds_patch_keeps_trials(tmp_path: Path):
     from fastapi.testclient import TestClient
 

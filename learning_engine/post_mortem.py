@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from config.config_manager import Settings, save_settings
+from config.config_manager import Settings
 from optimizer.ai_analyst import OPENROUTER_URL
 from utils.logger import emit_log
 
@@ -39,9 +39,14 @@ def write_postmortem(
     summary, source = _ask_analyst(settings, features, gap_features, suggestions, client, api_key, log_dir)
     applied = False
     if settings.learning_settings.auto_tighten_bounds and suggestions:
-        updated = apply_bound_suggestions(settings, suggestions)
-        save_settings(updated, settings_path, source="learning_post_mortem", actor="auto_tighten")
-        applied = True
+        # Bound changes are user-owned; post-mortem only records suggestions for dashboard review.
+        emit_log(
+            "learning",
+            "INFO",
+            "post-mortem bound suggestions not auto-applied",
+            context={"suggestions": suggestions, "auto_tighten_bounds": True},
+            log_dir=log_dir,
+        )
     mode = "live" if any(row.get("mode") == "live" for row in examined) else "paper"
     payload = {
         "kind": "postmortem",

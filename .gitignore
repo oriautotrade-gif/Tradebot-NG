@@ -4,3 +4,5 @@ logs/
 *.db
 __pycache__/
 .env
+config/settings.yaml
+config/settings-changes.log

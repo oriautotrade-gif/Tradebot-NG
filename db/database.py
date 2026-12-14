@@ -33,7 +33,25 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
         raise RuntimeError(f"SQLite journal_mode is {mode}")
     conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
     conn.execute("PRAGMA foreign_keys=ON")
+    _migrate_optimizer_walk(conn)
     return conn
+
+
+def _migrate_optimizer_walk(conn: sqlite3.Connection) -> None:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(optimizer_walk_run)")}
+    if cols and "settings_snapshot_json" not in cols:
+        conn.execute(
+            "ALTER TABLE optimizer_walk_run ADD COLUMN settings_snapshot_json TEXT NOT NULL DEFAULT '{}'"
+        )
+    day_cols = {row[1] for row in conn.execute("PRAGMA table_info(optimizer_walk_day)")}
+    if day_cols and "session_status" not in day_cols:
+        conn.execute(
+            "ALTER TABLE optimizer_walk_day ADD COLUMN session_status TEXT NOT NULL DEFAULT ''"
+        )
+    if day_cols and "session_detail" not in day_cols:
+        conn.execute(
+            "ALTER TABLE optimizer_walk_day ADD COLUMN session_detail TEXT NOT NULL DEFAULT ''"
+        )
 
 
 def table_names(conn: sqlite3.Connection) -> set[str]:

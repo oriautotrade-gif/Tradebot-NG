@@ -861,9 +861,19 @@
             ? "Stocks: " + walked + " walked of " + ranked + " ranked · "
             : "";
         const replayN = summary.replay_day_count != null ? summary.replay_day_count : payload.replay_sessions;
+        const snap = summary.settings_snapshot || {};
+        let runNote = "";
+        if (snap.timeframe_options && snap.timeframe_options.length) {
+          runNote = " Run settings: timeframes " + snap.timeframe_options.join(", ")
+            + (snap.optimizer_trials != null ? ", " + snap.optimizer_trials + " trials" : "")
+            + (snap.simulation_days_per_stock != null ? ", " + snap.simulation_days_per_stock + " replay days per stock" : "")
+            + ".";
+        } else if (summary.settings_snapshot_missing) {
+          runNote = " Older finished run (no settings snapshot saved). Timeframe column shows what Optuna picked per stock, not necessarily today's DNA+risk timeframe list.";
+        }
         const daysLine = dates.length
-          ? stockLine + "Replay days (" + replayN + "): " + dates.join(", ") + "."
-          : stockLine + (replayN ? "Replay days: " + replayN + " configured — no finished walk rows yet." : "Configure simulation_days_per_stock on DNA + risk.");
+          ? stockLine + "Replay days (" + replayN + "): " + dates.join(", ") + "." + runNote
+          : stockLine + (replayN ? "Replay days: " + replayN + " configured — no finished walk rows yet." : "Configure simulation_days_per_stock on DNA + risk.") + runNote;
         document.querySelectorAll("[data-optimizer-days]").forEach((node) => {
           node.textContent = daysLine;
         });

@@ -1023,7 +1023,7 @@ def _rows_from_optimizer_walk_day(conn: sqlite3.Connection, walk_id: str) -> lis
     rows = conn.execute(
         """
         SELECT walk_rank, symbol, session_date, pnl_pct, pnl_usd, trade_count,
-               is_best_day, kept, reason, params_json
+               is_best_day, kept, reason, session_status, session_detail, params_json
         FROM optimizer_walk_day
         WHERE walk_id = ?
         ORDER BY walk_rank, symbol, session_date
@@ -1041,6 +1041,8 @@ def _rows_from_optimizer_walk_day(conn: sqlite3.Connection, walk_id: str) -> lis
             "kept": bool(row["kept"]),
             "walk_rank": int(row["walk_rank"]),
             "reason": str(row["reason"] or ""),
+            "session_status": str(row["session_status"] or ""),
+            "session_detail": str(row["session_detail"] or ""),
             "is_best_day": bool(row["is_best_day"]),
             "trade_count": int(row["trade_count"] or 0),
         }
@@ -1069,6 +1071,8 @@ def _optimizer_rows_with_summary(
         if run is None:
             return rows, None
         replay_days = json.loads(run["replay_days_json"] or "[]")
+        snapshot = _load_json(run["settings_snapshot_json"] if "settings_snapshot_json" in run.keys() else "{}")
+        stale = not snapshot.get("timeframe_options")
         return rows, {
             "walk_id": walk_id,
             "finished_at": str(run["finished_at"]),
@@ -1077,6 +1081,8 @@ def _optimizer_rows_with_summary(
             "trials": int(run["trials"]),
             "replay_days": replay_days,
             "replay_day_count": len(replay_days),
+            "settings_snapshot": snapshot,
+            "settings_snapshot_missing": stale,
         }
     finally:
         conn.close()
@@ -1112,6 +1118,20 @@ def _optimizer_rows(db_path: Path, floor_pct: float, settings: Settings | None =
                 "SELECT 1 FROM optimizer_walk_day WHERE walk_id = ? LIMIT 1", (walk_id,)
             ).fetchone()
             if grid is not None:
+                stale_status = conn.execute(
+                    """
+                    SELECT 1 FROM optimizer_walk_day
+                    WHERE walk_id = ? AND (session_status IS NULL OR session_status = '')
+                    LIMIT 1
+                    """,
+                    (walk_id,),
+                ).fetchone()
+                if stale_status and settings is not None:
+                    conn.close()
+                    from optimizer.daily_trainer import refresh_optimizer_walk_day_grid
+
+                    refresh_optimizer_walk_day_grid(db_path, walk_id, settings)
+                    conn = connect(db_path)
                 return _rows_from_optimizer_walk_day(conn, walk_id)
         watch = conn.execute(
             "SELECT optimized_params_json FROM daily_watchlist ORDER BY date DESC LIMIT 1"

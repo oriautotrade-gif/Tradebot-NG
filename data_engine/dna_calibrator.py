@@ -13,7 +13,7 @@ from config.config_manager import (
     Settings,
     TargetDnaProfile,
     load_settings,
-    save_settings,
+    update_settings,
 )
 from data_engine.downloader import DataDownloader, Session
 from data_engine.metrics import SymbolWindowMetrics, median, metrics_for_symbol
@@ -75,10 +75,13 @@ def calibrate(
     return CalibrationResult(per_stock=per_stock, profile=profile)
 
 
-def _write_profile(path: Path, settings: Settings, profile: TargetDnaProfile) -> None:
-    payload = settings.model_dump()
-    payload["target_dna_profile"] = profile.model_dump()
-    save_settings(Settings.model_validate(payload), path, source="dna_calibrator", actor="calibrate")
+def _write_profile(path: Path, _settings: Settings, profile: TargetDnaProfile) -> None:
+    update_settings(
+        path,
+        {"target_dna_profile": profile.model_dump()},
+        source="dna_calibrator",
+        actor="calibrate",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

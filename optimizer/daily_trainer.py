@@ -464,7 +464,9 @@ def run_trainer(
             kept=list(kept_params),
             account=account,
         )
-        closed = _closed_trades(cache, catalog, symbol, days, params, settings, kept=list(kept_params), account=account)
+        closed, day_outcomes = _replay_symbol_days(
+            cache, catalog, symbol, days, params, settings, kept=list(kept_params), account=account
+        )
         finished["count"] += 1
         emit_progress(symbol=symbol, day=days[-1].isoformat() if days else "", finished=finished["count"])
         pct = _best_day_pct(closed)
@@ -475,6 +477,7 @@ def run_trainer(
             "pnl_usd": sum(float(trade.pnl_usd) for trade in closed),
             "params": params,
             "trades": closed,
+            "day_outcomes": day_outcomes,
         }
 
     keepers, walk = walk_candidates(order, settings.max_daily_stocks, evaluate, keep_floor)
@@ -487,6 +490,7 @@ def run_trainer(
         ranked_count=len(order),
         trials=trial_count,
         floor_pct=keep_floor,
+        settings=settings,
     )
     by_symbol = {row.symbol: row for row in assessed}
     screened = [_hit(by_symbol[symbol]) for symbol in keepers if symbol in by_symbol]
@@ -598,18 +602,105 @@ def _hit(row) -> ScreenHit:
     return ScreenHit(row.symbol, float(row.similarity_score), reason, row.metrics)
 
 
-def _closed_trades(cache, catalog, symbol: str, days, params_dict, settings: Settings, kept=None, account=None):
-    """The candidate's closed trades when it runs beside the names already kept, as the live engine would run them."""
+def _settings_snapshot(settings: Settings) -> dict:
+    return {
+        "timeframe_options": list(settings.optimizer_bounds.timeframe_options),
+        "optimizer_trials": int(settings.optimizer_trials),
+        "simulation_days_per_stock": int(settings.simulation_days_per_stock),
+        "open_buffer_mins": int(settings.open_buffer_mins),
+    }
+
+
+def _format_blocked_rejections(rejections: dict[str, int]) -> str:
+    if not rejections:
+        return ""
+    ordered = sorted(rejections.items(), key=lambda item: (-int(item[1]), item[0]))
+    return ", ".join(f"{reason} ({count} min)" for reason, count in ordered[:3])
+
+
+def _day_outcome_text(status: str, detail: str) -> str:
+    if status == "missing_tape":
+        return "No bar or quote data for this session."
+    if status == "blocked":
+        return "Entry blocked: " + (detail or "filters rejected signals.")
+    if status == "no_signal":
+        return "No entry signal: " + (detail or "price never broke prior high/low with enough volume.")
+    return ""
+
+
+def _replay_symbol_days(
+    cache,
+    catalog,
+    symbol: str,
+    days,
+    params_dict,
+    settings: Settings,
+    kept=None,
+    account=None,
+) -> tuple[list, list[dict]]:
+    """Closed trades plus one outcome row per replay day (missing tape, blocked, no signal, or closed)."""
     physics = SimPhysics.from_settings(settings)
     kept = list(kept or [])
+    symbol = symbol.upper()
+    sim_params = SimParams(**_sim_only_params(params_dict))
     loaded = _load_pairs(cache, catalog, [symbol, *[name for name, _ in kept]], days)
-    closed = []
+    closed: list = []
+    outcomes: list[dict] = []
     for day in days:
-        lanes = _session_lanes(loaded, day, kept, [(symbol, SimParams(**_sim_only_params(params_dict)))])
+        lanes = _session_lanes(loaded, day, kept, [(symbol, sim_params)])
         if lanes is None:
+            outcomes.append(
+                {
+                    "day": day.isoformat(),
+                    "status": "missing_tape",
+                    "detail": "Missing cached bars or quotes for this symbol and day.",
+                    "trade_count": 0,
+                }
+            )
             continue
         session = simulate_session(lanes, physics, settings, day, account=account)
-        closed.extend(trade for trade in session.trades if trade.symbol == symbol.upper() and trade.exit_time is not None)
+        day_closed = [
+            trade for trade in session.trades if trade.symbol == symbol and trade.exit_time is not None
+        ]
+        closed.extend(day_closed)
+        if day_closed:
+            outcomes.append(
+                {
+                    "day": day.isoformat(),
+                    "status": "closed",
+                    "detail": "",
+                    "trade_count": len(day_closed),
+                }
+            )
+            continue
+        rejections = session.rejections.get(symbol, {})
+        if rejections:
+            detail = _format_blocked_rejections(rejections)
+            outcomes.append(
+                {
+                    "day": day.isoformat(),
+                    "status": "blocked",
+                    "detail": detail,
+                    "trade_count": 0,
+                }
+            )
+            continue
+        outcomes.append(
+            {
+                "day": day.isoformat(),
+                "status": "no_signal",
+                "detail": "No breakout passed min relative volume on this session.",
+                "trade_count": 0,
+            }
+        )
+    return closed, outcomes
+
+
+def _closed_trades(cache, catalog, symbol: str, days, params_dict, settings: Settings, kept=None, account=None):
+    """The candidate's closed trades when it runs beside the names already kept, as the live engine would run them."""
+    closed, _outcomes = _replay_symbol_days(
+        cache, catalog, symbol, days, params_dict, settings, kept=kept, account=account
+    )
     return closed
 
 
@@ -718,16 +809,19 @@ def _persist_walk(
     trials: int = 0,
     floor_pct: float = 0.5,
     skip_trade_persist: bool = False,
+    settings: Settings | None = None,
 ) -> None:
     """Store every replayed session day per walked symbol, including days with no fills."""
     conn = connect(db_path) if db_path is not None else connect()
     finished = datetime.now(ZoneInfo("UTC")).isoformat()
+    snapshot_json = json.dumps(_settings_snapshot(settings), sort_keys=True) if settings else "{}"
     try:
         conn.execute(
             """
             INSERT OR REPLACE INTO optimizer_walk_run (
-                walk_id, finished_at, replay_days_json, symbols_ranked, symbols_walked, trials
-            ) VALUES (?, ?, ?, ?, ?, ?)
+                walk_id, finished_at, replay_days_json, symbols_ranked, symbols_walked, trials,
+                settings_snapshot_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 walk_id,
@@ -736,6 +830,7 @@ def _persist_walk(
                 int(ranked_count or len(walk)),
                 int(symbols_walked if symbols_walked is not None else len(walk)),
                 int(trials),
+                snapshot_json,
             ),
         )
         for step in walk:
@@ -763,6 +858,9 @@ def _persist_walk(
             stock_reason = step.get("reason") or walk_reason(
                 bool(step.get("kept")), step.get("pnl_pct"), floor_pct
             )
+            outcomes_by_day = {
+                str(item.get("day")): item for item in (step.get("day_outcomes") or [])
+            }
             for day in days:
                 day_trades = by_day.get(day, [])
                 pct = day_pcts.get(day)
@@ -771,18 +869,20 @@ def _persist_walk(
                     and pct is not None
                     and abs(float(pct) - float(best_pct)) < 1e-9
                 )
+                outcome = outcomes_by_day.get(day.isoformat()) or {}
+                session_status = str(outcome.get("status") or ("closed" if day_trades else "no_signal"))
+                session_detail = str(outcome.get("detail") or "")
                 if is_best:
                     day_reason = stock_reason
-                elif not day_trades:
-                    day_reason = "No closed trades this session."
                 else:
-                    day_reason = ""
+                    day_reason = _day_outcome_text(session_status, session_detail)
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO optimizer_walk_day (
                         walk_id, walk_rank, symbol, session_date, pnl_pct, pnl_usd,
-                        trade_count, is_best_day, kept, reason, params_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        trade_count, is_best_day, kept, reason, session_status, session_detail,
+                        params_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         walk_id,
@@ -795,6 +895,8 @@ def _persist_walk(
                         1 if is_best else 0,
                         1 if step.get("kept") else 0,
                         day_reason,
+                        session_status,
+                        session_detail,
                         params_json,
                     ),
                 )
@@ -816,15 +918,24 @@ def backfill_walk_day_grid_from_trades(
     symbols_walked: int = 0,
     trials: int = 0,
     floor_pct: float = 0.5,
+    settings: Settings | None = None,
+    refresh: bool = False,
 ) -> bool:
     """Rebuild optimizer_walk_day for an older run that only stored closed trades."""
     path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
+    settings = settings or load_settings()
     conn = connect(path)
     try:
-        if conn.execute(
-            "SELECT 1 FROM optimizer_walk_day WHERE walk_id = ? LIMIT 1", (walk_id,)
-        ).fetchone():
+        if (
+            not refresh
+            and conn.execute(
+                "SELECT 1 FROM optimizer_walk_day WHERE walk_id = ? LIMIT 1", (walk_id,)
+            ).fetchone()
+        ):
             return False
+        if refresh:
+            conn.execute("DELETE FROM optimizer_walk_day WHERE walk_id = ?", (walk_id,))
+            conn.commit()
         trades = conn.execute(
             """
             SELECT date, symbol, entry_price, qty, pnl_usd, params_snapshot_json
@@ -885,8 +996,13 @@ def backfill_walk_day_grid_from_trades(
     if not steps:
         return False
     walk = sorted(steps.values(), key=lambda step: int(step["rank"]))
+    cache = _resolve_cache(False)
+    catalog = _cached_days(cache)
     for step in walk:
         step["pnl_pct"] = _best_day_pct(step["trades"])
+        _closed, step["day_outcomes"] = _replay_symbol_days(
+            cache, catalog, step["symbol"], days, step["params"], settings
+        )
     walked = int(symbols_walked or max_rank or len(walk))
     _persist_walk(
         path,
@@ -898,8 +1014,71 @@ def backfill_walk_day_grid_from_trades(
         trials=trials,
         floor_pct=floor_pct,
         skip_trade_persist=True,
+        settings=settings,
     )
     return True
+
+
+def refresh_optimizer_walk_day_grid(db_path, walk_id: str, settings: Settings | None = None) -> bool:
+    """Recompute day rows and outcome text for one stored walk."""
+    settings = settings or load_settings()
+    path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
+    conn = connect(path)
+    try:
+        row = conn.execute(
+            "SELECT replay_days_json FROM optimizer_walk_run WHERE walk_id = ?", (walk_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        days = _replay_days_from_settings(settings)
+        return backfill_walk_day_grid_from_trades(
+            path,
+            walk_id,
+            days,
+            ranked_count=0,
+            symbols_walked=0,
+            trials=int(settings.optimizer_trials),
+            floor_pct=float(settings.min_traded_pnl_pct),
+            settings=settings,
+        )
+    days = [date.fromisoformat(str(item)) for item in json.loads(row["replay_days_json"] or "[]")]
+    conn = connect(path)
+    try:
+        meta = conn.execute(
+            "SELECT symbols_ranked, symbols_walked, trials FROM optimizer_walk_run WHERE walk_id = ?",
+            (walk_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    ranked = int(meta["symbols_ranked"]) if meta else 0
+    walked = int(meta["symbols_walked"]) if meta else 0
+    trial_count = int(meta["trials"]) if meta else int(settings.optimizer_trials)
+    return backfill_walk_day_grid_from_trades(
+        path,
+        walk_id,
+        days,
+        ranked_count=ranked,
+        symbols_walked=walked,
+        trials=trial_count,
+        floor_pct=float(settings.min_traded_pnl_pct),
+        settings=settings,
+        refresh=True,
+    )
+
+
+def _replay_days_from_settings(settings: Settings) -> list[date]:
+    day_count = max(1, int(settings.simulation_days_per_stock))
+    cache = _resolve_cache(False)
+    catalog = _cached_days(cache)
+    all_days = sorted({day for days_for_symbol in catalog.values() for day in days_for_symbol})
+    try:
+        from data_engine.downloader import DataDownloader
+
+        engine = DataDownloader(settings_path=DEFAULT_SETTINGS_PATH)
+        return [session.day for session in engine.recent_sessions(day_count)]
+    except (RuntimeError, OSError, ValueError):
+        return all_days[-day_count:] if all_days else []
 
 
 def _notional_pct(trades) -> float | None:

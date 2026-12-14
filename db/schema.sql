@@ -91,7 +91,8 @@ CREATE TABLE IF NOT EXISTS optimizer_walk_run (
     replay_days_json TEXT NOT NULL,
     symbols_ranked INTEGER NOT NULL,
     symbols_walked INTEGER NOT NULL,
-    trials INTEGER NOT NULL
+    trials INTEGER NOT NULL,
+    settings_snapshot_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS optimizer_walk_day (
@@ -105,6 +106,8 @@ CREATE TABLE IF NOT EXISTS optimizer_walk_day (
     is_best_day INTEGER NOT NULL DEFAULT 0,
     kept INTEGER NOT NULL DEFAULT 0,
     reason TEXT NOT NULL DEFAULT '',
+    session_status TEXT NOT NULL DEFAULT '',
+    session_detail TEXT NOT NULL DEFAULT '',
     params_json TEXT NOT NULL DEFAULT '{}',
     PRIMARY KEY (walk_id, symbol, session_date)
 );

@@ -19,6 +19,32 @@ _TIME = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 _SYMBOL = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 ALLOWED_TIMEFRAMES = ("3m", "4m", "5m", "10m", "rolling_5m")
 
+# Only the dashboard may change these. Trainers read them in memory and never persist overrides.
+USER_OWNED_SETTING_KEYS = (
+    "reference_symbols",
+    "simulation_days_per_stock",
+    "optimizer_trials",
+    "optimizer_bounds",
+)
+
+# Top-level keys each non-dashboard writer may update; None means no restriction (dashboard only).
+SETTINGS_WRITE_SCOPE: dict[str, frozenset[str] | None] = {
+    "dashboard": None,
+    "dna_calibrator": frozenset({"target_dna_profile"}),
+    "learning_calibrator": frozenset({"simulator_physics"}),
+    "learning_post_mortem": frozenset(),
+    "test": None,
+    "unknown": frozenset(),
+}
+
+
+def user_owned_setting_keys() -> tuple[str, ...]:
+    return USER_OWNED_SETTING_KEYS
+
+
+def settings_write_scope(source: str) -> frozenset[str] | None:
+    return SETTINGS_WRITE_SCOPE.get(source, SETTINGS_WRITE_SCOPE["unknown"])
+
 
 class SettingsDumper(yaml.SafeDumper):
     def ignore_aliases(self, data: object) -> bool:
@@ -337,6 +363,18 @@ def append_settings_changelog(
         os.fsync(handle.fileno())
 
 
+def _enforce_write_scope(before: Settings, after: Settings, source: str) -> Settings:
+    allowed = settings_write_scope(source)
+    if allowed is None:
+        return after
+    merged = after.model_dump()
+    previous = before.model_dump()
+    for key in previous:
+        if key not in allowed:
+            merged[key] = previous[key]
+    return Settings.model_validate(merged)
+
+
 def save_settings(
     settings: Settings,
     path: Path | None = None,
@@ -350,6 +388,8 @@ def save_settings(
     if settings_path.exists():
         before = load_settings(settings_path)
     validated = Settings.model_validate(settings.model_dump())
+    if before is not None:
+        validated = _enforce_write_scope(before, validated, source)
     payload = validated.model_dump(mode="python")
     text = yaml.dump(
         payload,

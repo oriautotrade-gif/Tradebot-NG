@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from config.config_manager import Settings, save_settings
+from config.config_manager import Settings, update_settings
 from optimizer.simulator import SimParams, SimPhysics, simulate_symbol
 
 CALIBRATE_CLOCK = time(16, 5)
@@ -355,9 +355,9 @@ def _update_physics(conn, now: datetime, settings: Settings, settings_path: Path
             "stop_slippage_multiplier": multiplier,
         }
     )
-    save_settings(
-        settings.model_copy(update={"simulator_physics": updated_physics}),
+    update_settings(
         settings_path,
+        {"simulator_physics": updated_physics.model_dump()},
         source="learning_calibrator",
         actor="session_end",
     )
