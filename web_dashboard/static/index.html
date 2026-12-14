@@ -1430,6 +1430,33 @@
       if (note.indexOf("Not reached") === 0) return "not reached";
       return "";
     }
+    function pickCriterion(row, key) {
+      const criteria = row && row.criteria;
+      if (!criteria || !key) return null;
+      return criteria[key] || null;
+    }
+    function pickCriterionTitle(criterion, fallback) {
+      if (!criterion) return fallback || "";
+      if (criterion.detail) return criterion.detail;
+      const label = criterion.label || criterion.key || "Criterion";
+      const limit = criterion.limit;
+      if (limit == null) return label;
+      if (typeof limit === "object" && limit.min != null && limit.max != null) {
+        return label + " limit $" + Number(limit.min).toFixed(2) + "–$" + Number(limit.max).toFixed(2);
+      }
+      if (typeof limit === "number") {
+        return label + " limit " + limit;
+      }
+      return label + " limit " + String(limit);
+    }
+    function pickCellClass(criterion, failOnly) {
+      if (!criterion || criterion.passed == null) return "pr-3 whitespace-nowrap";
+      if (criterion.passed === false) return "pr-3 whitespace-nowrap text-rose-400 font-medium";
+      if (!failOnly && criterion.gate && criterion.passed === true) {
+        return "pr-3 whitespace-nowrap text-emerald-400";
+      }
+      return "pr-3 whitespace-nowrap";
+    }
     function renderPick(rows) {
       const box = document.getElementById("pick-table");
       box.innerHTML = "";
@@ -1463,7 +1490,7 @@
       ];
       const table = document.createElement("table");
       table.className = "w-full text-left";
-      table.title = "Every candidate, including failures, with measurements next to the locked DNA floors.";
+      table.title = "Every candidate, including failures, with measurements next to the locked DNA floors. Failed criteria render in rose from the API flags.";
       const head = document.createElement("tr");
       columns.forEach(([name, hint]) => {
         const cell = document.createElement("th");
@@ -1475,28 +1502,34 @@
       table.appendChild(head);
       rows.forEach((row) => {
         const line = document.createElement("tr");
-        const gate = row.status || (row.similarity == null ? "" : (row.passed ? "pass" : "fail"));
-        const failed = gate === "fail";
-        if (failed) line.className = "text-amber-200";
+        const result = pickCriterion(row, "result");
+        const gate = (result && result.value)
+          || row.status
+          || (row.similarity == null ? "" : (row.passed ? "pass" : "fail"));
+        const failed = gate === "fail" || (result && result.passed === false) || row.passed === false;
         const reason = (row.fail_reasons || []).join(", ");
+        const cacheCrit = pickCriterion(row, "cache");
+        const similarityCrit = (cacheCrit && cacheCrit.passed === false)
+          ? cacheCrit
+          : pickCriterion(row, "similarity");
         const values = [
-          [row.symbol, "Ticker."],
-          [row.similarity == null ? "" : Number(row.similarity).toFixed(1), "Similarity from 0 to 100."],
-          [gate, failed ? "Failed: " + (reason || "DNA floor") : (gate === "pass" ? "Passed the DNA floors." : "Gate result was not saved with this walk.")],
-          [row.dna_reference ? "reference" : "", row.dna_reference ? "Template stock. Scored with the same calculation as every other name." : "Not a DNA template stock."],
-          [walkChoice(row), walkChoice(row) === "kept" ? "Tried, and the best day was at least 0.5%." : (walkChoice(row) === "dropped" ? "Tried, and the best day was under 0.5%." : (walkChoice(row) === "not reached" ? "The walk did not try this name." : "The optimizer has not walked this name yet."))],
-          [row.walk_note || "", row.walk_note || "No walk reason yet."],
-          [versus(row.adr_pct, row.adr_target, 2, "%"), "ADR percent versus the DNA target."],
-          [versus(row.atr_5m_pct, row.atr_target, 2, "%"), "5-minute ATR percent versus the DNA target."],
-          [versus(row.spread_pct, row.spread_cap, 4, "%"), "Spread percent versus the maximum."],
-          [volumeVersus(row.dollar_volume, row.dollar_volume_floor), "Dollar volume versus the minimum."],
-          [priceVersus(row), "Last price versus the DNA minimum and maximum."]
+          [row.symbol, pickCriterion(row, "blacklist"), true, "Ticker."],
+          [row.similarity == null ? "" : Number(row.similarity).toFixed(1), similarityCrit, true, "Similarity from 0 to 100."],
+          [gate, result || {passed: failed ? false : (gate === "pass" ? true : null), gate: true, label: "Result", limit: "pass", detail: failed ? ("Failed: " + (reason || "DNA floor")) : (gate === "pass" ? "Passed the DNA floors." : "Gate result was not saved with this walk.")}, false, failed ? "Failed: " + (reason || "DNA floor") : (gate === "pass" ? "Passed the DNA floors." : "Gate result was not saved with this walk.")],
+          [row.dna_reference ? "reference" : "", null, true, row.dna_reference ? "Template stock. Scored with the same calculation as every other name." : "Not a DNA template stock."],
+          [walkChoice(row), null, true, walkChoice(row) === "kept" ? "Tried, and the best day was at least 0.5%." : (walkChoice(row) === "dropped" ? "Tried, and the best day was under 0.5%." : (walkChoice(row) === "not reached" ? "The walk did not try this name." : "The optimizer has not walked this name yet."))],
+          [row.walk_note || "", null, true, row.walk_note || "No walk reason yet."],
+          [versus(row.adr_pct, row.adr_target, 2, "%"), pickCriterion(row, "adr"), true, "ADR percent versus the DNA target."],
+          [versus(row.atr_5m_pct, row.atr_target, 2, "%"), pickCriterion(row, "atr"), true, "5-minute ATR percent versus the DNA target."],
+          [versus(row.spread_pct, row.spread_cap, 4, "%"), pickCriterion(row, "spread"), false, "Spread percent versus the maximum."],
+          [volumeVersus(row.dollar_volume, row.dollar_volume_floor), pickCriterion(row, "dollar_volume"), false, "Dollar volume versus the minimum."],
+          [priceVersus(row), pickCriterion(row, "price"), false, "Last price versus the DNA minimum and maximum."]
         ];
-        values.forEach(([text, hint]) => {
+        values.forEach(([text, criterion, failOnly, fallbackHint]) => {
           const cell = document.createElement("td");
-          cell.className = "pr-3 whitespace-nowrap";
+          cell.className = pickCellClass(criterion, failOnly);
           cell.textContent = text == null ? "" : text;
-          cell.title = hint;
+          cell.title = pickCriterionTitle(criterion, fallbackHint);
           line.appendChild(cell);
         });
         table.appendChild(line);

@@ -365,6 +365,49 @@ def test_pool_adds_dna_names_missing_from_most_actives():
     assert _pick_names(None, lambda: ["AAA"], {}, ["BE"]) == ["AAA", "BE"]
 
 
+def test_pick_rows_expose_per_criterion_pass_fail_flags():
+    from data_engine.screener import _assessment_row, assess_metrics
+
+    profile = Settings().target_dna_profile
+    scored = assess_metrics(
+        [_row("OK"), _row("WIDE", spread=profile.max_spread_pct + 1.0), _row("CHEAP", price=1.0)],
+        profile,
+        today=date(2026, 12, 4),
+    )
+    by_symbol = {row.symbol: row for row in scored}
+    ok = _assessment_row(by_symbol["OK"], profile)
+    wide = _assessment_row(by_symbol["WIDE"], profile)
+    cheap = _assessment_row(by_symbol["CHEAP"], profile)
+
+    assert ok["passed"] is True
+    assert ok["criteria"]["spread"]["passed"] is True
+    assert ok["criteria"]["dollar_volume"]["passed"] is True
+    assert ok["criteria"]["price"]["passed"] is True
+    assert ok["criteria"]["blacklist"]["passed"] is True
+    assert ok["criteria"]["result"]["passed"] is True
+    assert ok["criteria"]["adr"]["gate"] is False
+    assert ok["criteria"]["atr"]["gate"] is False
+    assert ok["criteria"]["spread"]["limit"] == profile.max_spread_pct
+
+    assert wide["status"] == "fail"
+    assert wide["fail_reasons"] == ["spread"]
+    assert wide["criteria"]["spread"]["passed"] is False
+    assert wide["criteria"]["price"]["passed"] is True
+    assert wide["criteria"]["result"]["passed"] is False
+    assert "cap" in wide["criteria"]["spread"]["detail"].lower() or "Cap" in wide["criteria"]["spread"]["label"]
+    assert wide["criteria"]["spread"]["limit"] == profile.max_spread_pct
+
+    assert cheap["fail_reasons"] == ["price"]
+    assert cheap["criteria"]["price"]["passed"] is False
+    assert cheap["criteria"]["price"]["limit"] == {
+        "min": profile.min_stock_price,
+        "max": profile.max_stock_price,
+    }
+    assert set(wide["fail_reasons"]) == {
+        key for key, item in wide["criteria"].items() if item.get("gate") and item.get("passed") is False and key != "result"
+    }
+
+
 def test_calibrator_writes_a_temp_copy_only(tmp_path):
     committed = subprocess.check_output(["git", "show", "HEAD:config/settings.yaml"], cwd=ROOT)
     market = StubMarket()

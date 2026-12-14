@@ -798,6 +798,10 @@ def test_optimizer_results_group_the_latest_backtest(tmp_path: Path):
     assert 'id="top-pane"' in page
     assert "sticky top-0" in page
     assert "same calculation" in page
+    assert "text-rose-400" in page
+    assert "pickCriterion" in page
+    assert "row.criteria" in page
+    assert "Failed criteria render in rose from the API flags." in page
 
 
 def test_pick_table_shows_a_saved_drop_reason(tmp_path: Path):

@@ -197,6 +197,7 @@ class CandidateAssessment:
     passed: bool
     reasons: tuple[str, ...]
     metrics: SymbolWindowMetrics | None = None
+    criteria: dict[str, dict] | None = None
 
 
 def assess_metrics(
@@ -213,19 +214,13 @@ def assess_metrics(
     gates = widen_source_gates(profile, rows, reference_symbols)
     assessed: list[CandidateAssessment] = []
     for row in rows:
-        reasons: list[str] = []
-        if _blacklisted(execution.get(row.symbol), as_of):
-            reasons.append("blacklist")
-        if row.average_spread_pct > gates.max_spread_pct:
-            reasons.append("spread")
-        if row.median_dollar_volume < gates.min_dollar_volume:
-            reasons.append("dollar_volume")
-        if not (gates.min_stock_price <= row.last_price <= gates.max_stock_price):
-            reasons.append("price")
+        blacklisted = _blacklisted(execution.get(row.symbol), as_of)
+        reasons, criteria = _gate_criteria(row, gates, blacklisted=blacklisted)
         distance = _distance(row, profile)
         base = 100.0 * (1.0 - distance)
         adjustment = _reliability_adjustment(execution.get(row.symbol))
         score = min(100.0, max(0.0, base + adjustment))
+        criteria = _with_similarity_criteria(criteria, profile, row, round(score, 4))
         assessed.append(
             CandidateAssessment(
                 symbol=row.symbol,
@@ -233,10 +228,270 @@ def assess_metrics(
                 passed=not reasons,
                 reasons=tuple(reasons),
                 metrics=row,
+                criteria=criteria,
             )
         )
     assessed.sort(key=lambda row: (not row.passed, -(row.similarity_score or 0.0), row.symbol))
     return assessed
+
+
+def _criterion(
+    key: str,
+    passed: bool | None,
+    *,
+    label: str,
+    value,
+    limit,
+    detail: str,
+    gate: bool = True,
+) -> dict:
+    """One screener rule, with the same pass or fail the UI should color from."""
+    return {
+        "key": key,
+        "passed": passed,
+        "gate": gate,
+        "label": label,
+        "value": value,
+        "limit": limit,
+        "detail": detail,
+    }
+
+
+def _gate_criteria(
+    row: SymbolWindowMetrics,
+    gates: TargetDnaProfile,
+    *,
+    blacklisted: bool,
+) -> tuple[list[str], dict[str, dict]]:
+    """Hard-gate pass or fail flags. Shared by assess_metrics and pick rows."""
+    spread_ok = row.average_spread_pct <= gates.max_spread_pct
+    volume_ok = row.median_dollar_volume >= gates.min_dollar_volume
+    price_ok = gates.min_stock_price <= row.last_price <= gates.max_stock_price
+    reasons: list[str] = []
+    if blacklisted:
+        reasons.append("blacklist")
+    if not spread_ok:
+        reasons.append("spread")
+    if not volume_ok:
+        reasons.append("dollar_volume")
+    if not price_ok:
+        reasons.append("price")
+    price_limit = {"min": gates.min_stock_price, "max": gates.max_stock_price}
+    criteria = {
+        "blacklist": _criterion(
+            "blacklist",
+            not blacklisted,
+            label="Blacklist",
+            value=blacklisted,
+            limit=False,
+            detail=(
+                "Blacklisted: this name is benched for poor fills."
+                if blacklisted
+                else "Not blacklisted."
+            ),
+        ),
+        "spread": _criterion(
+            "spread",
+            spread_ok,
+            label="Spread cap",
+            value=row.average_spread_pct,
+            limit=gates.max_spread_pct,
+            detail=(
+                f"Spread {row.average_spread_pct:.4f}% vs cap {gates.max_spread_pct:.4f}%."
+                + ("" if spread_ok else " Over the maximum.")
+            ),
+        ),
+        "dollar_volume": _criterion(
+            "dollar_volume",
+            volume_ok,
+            label="Dollar-volume floor",
+            value=row.median_dollar_volume,
+            limit=gates.min_dollar_volume,
+            detail=(
+                f"Dollar volume {row.median_dollar_volume:,.0f} vs floor {gates.min_dollar_volume:,.0f}."
+                + ("" if volume_ok else " Under the minimum.")
+            ),
+        ),
+        "price": _criterion(
+            "price",
+            price_ok,
+            label="Price band",
+            value=row.last_price,
+            limit=price_limit,
+            detail=(
+                f"Price {row.last_price:.2f} vs ${gates.min_stock_price:.2f}–${gates.max_stock_price:.2f}."
+                + ("" if price_ok else " Outside the band.")
+            ),
+        ),
+        "cache": _criterion(
+            "cache",
+            True,
+            label="Cache",
+            value=True,
+            limit=True,
+            detail="Bars and quotes were available to score this name.",
+        ),
+    }
+    criteria["result"] = _result_criterion(reasons)
+    return reasons, criteria
+
+
+def _result_criterion(reasons: list[str] | tuple[str, ...]) -> dict:
+    failed = list(reasons)
+    ok = not failed
+    detail = (
+        "Passed the DNA floors."
+        if ok
+        else "Failed: " + (", ".join(failed) if failed else "DNA floor")
+    )
+    return _criterion(
+        "result",
+        ok,
+        label="Result",
+        value="pass" if ok else "fail",
+        limit="pass",
+        detail=detail,
+    )
+
+
+def _with_similarity_criteria(
+    criteria: dict[str, dict],
+    profile: TargetDnaProfile,
+    row: SymbolWindowMetrics | None,
+    similarity: float | None,
+) -> dict[str, dict]:
+    """ADR/ATR are similarity targets, not hard gates. Flags stay for tooltips only."""
+    out = dict(criteria)
+    if row is None:
+        out["adr"] = _criterion(
+            "adr",
+            None,
+            label="ADR target",
+            value=None,
+            limit=profile.target_adr_pct,
+            detail=f"ADR target {profile.target_adr_pct:.2f}% (similarity only, not a hard gate).",
+            gate=False,
+        )
+        out["atr"] = _criterion(
+            "atr",
+            None,
+            label="5-minute ATR target",
+            value=None,
+            limit=profile.target_intraday_5m_atr_pct,
+            detail=(
+                f"5-minute ATR target {profile.target_intraday_5m_atr_pct:.2f}% "
+                "(similarity only, not a hard gate)."
+            ),
+            gate=False,
+        )
+        out["similarity"] = _criterion(
+            "similarity",
+            None,
+            label="Similarity",
+            value=similarity,
+            limit=None,
+            detail="Similarity was not scored.",
+            gate=False,
+        )
+        return out
+    out["adr"] = _criterion(
+        "adr",
+        True,
+        label="ADR target",
+        value=row.adr_pct,
+        limit=profile.target_adr_pct,
+        detail=(
+            f"ADR {row.adr_pct:.2f}% vs target {profile.target_adr_pct:.2f}% "
+            "(similarity only, not a hard gate)."
+        ),
+        gate=False,
+    )
+    out["atr"] = _criterion(
+        "atr",
+        True,
+        label="5-minute ATR target",
+        value=row.atr_5m_pct,
+        limit=profile.target_intraday_5m_atr_pct,
+        detail=(
+            f"5-minute ATR {row.atr_5m_pct:.2f}% vs target {profile.target_intraday_5m_atr_pct:.2f}% "
+            "(similarity only, not a hard gate)."
+        ),
+        gate=False,
+    )
+    out["similarity"] = _criterion(
+        "similarity",
+        True,
+        label="Similarity",
+        value=similarity,
+        limit=None,
+        detail=f"Similarity {similarity:.1f} of 100 from the DNA distance score.",
+        gate=False,
+    )
+    return out
+
+
+def _missing_criteria(profile: TargetDnaProfile, reasons: tuple[str, ...]) -> dict[str, dict]:
+    """Criteria for a name that could not be measured (usually a cache miss)."""
+    price_limit = {"min": profile.min_stock_price, "max": profile.max_stock_price}
+    cache_failed = "cache" in reasons
+    criteria = {
+        "blacklist": _criterion(
+            "blacklist",
+            True if "blacklist" not in reasons else False,
+            label="Blacklist",
+            value="blacklist" in reasons,
+            limit=False,
+            detail=(
+                "Blacklisted: this name is benched for poor fills."
+                if "blacklist" in reasons
+                else "Not blacklisted."
+            ),
+        ),
+        "spread": _criterion(
+            "spread",
+            None,
+            label="Spread cap",
+            value=None,
+            limit=profile.max_spread_pct,
+            detail=f"Spread cap {profile.max_spread_pct:.4f}%. No spread was measured.",
+        ),
+        "dollar_volume": _criterion(
+            "dollar_volume",
+            None,
+            label="Dollar-volume floor",
+            value=None,
+            limit=profile.min_dollar_volume,
+            detail=(
+                f"Dollar-volume floor {profile.min_dollar_volume:,.0f}. "
+                "No dollar volume was measured."
+            ),
+        ),
+        "price": _criterion(
+            "price",
+            None,
+            label="Price band",
+            value=None,
+            limit=price_limit,
+            detail=(
+                f"Price band ${profile.min_stock_price:.2f}–${profile.max_stock_price:.2f}. "
+                "No price was measured."
+            ),
+        ),
+        "cache": _criterion(
+            "cache",
+            not cache_failed,
+            label="Cache",
+            value=not cache_failed,
+            limit=True,
+            detail=(
+                "Missing bars or quotes, so the name could not be scored."
+                if cache_failed
+                else "Bars and quotes were available to score this name."
+            ),
+        ),
+    }
+    criteria["result"] = _result_criterion(list(reasons))
+    return _with_similarity_criteria(criteria, profile, None, None)
 
 
 def apply_dna_references(rows: list[dict], reference_symbols: list[str]) -> list[dict]:
@@ -383,10 +638,14 @@ def _pick_names(
 
 
 def _assessment_row(row: CandidateAssessment, profile: TargetDnaProfile) -> dict:
-    payload = _empty_row(row.symbol, profile, row.reasons)
+    reasons = tuple(row.reasons)
+    criteria = row.criteria or _missing_criteria(profile, reasons)
+    payload = _empty_row(row.symbol, profile, reasons, criteria=criteria)
     payload["similarity"] = row.similarity_score
     payload["passed"] = row.passed
     payload["status"] = "pass" if row.passed else "fail"
+    if "result" in payload["criteria"]:
+        payload["criteria"]["result"] = _result_criterion(reasons)
     metrics = row.metrics
     if metrics is None:
         return payload
@@ -402,13 +661,20 @@ def _assessment_row(row: CandidateAssessment, profile: TargetDnaProfile) -> dict
     return payload
 
 
-def _empty_row(symbol: str, profile: TargetDnaProfile, reasons: tuple[str, ...]) -> dict:
+def _empty_row(
+    symbol: str,
+    profile: TargetDnaProfile,
+    reasons: tuple[str, ...],
+    *,
+    criteria: dict[str, dict] | None = None,
+) -> dict:
     return {
         "symbol": symbol,
         "similarity": None,
         "passed": False,
         "status": "fail",
         "fail_reasons": list(reasons),
+        "criteria": criteria if criteria is not None else _missing_criteria(profile, reasons),
         "adr_pct": None,
         "adr_target": profile.target_adr_pct,
         "atr_5m_pct": None,
@@ -469,11 +735,8 @@ def _today(settings: Settings) -> date:
 
 
 def _passes(row: SymbolWindowMetrics, profile: TargetDnaProfile) -> bool:
-    return (
-        row.average_spread_pct <= profile.max_spread_pct
-        and row.median_dollar_volume >= profile.min_dollar_volume
-        and profile.min_stock_price <= row.last_price <= profile.max_stock_price
-    )
+    reasons, _criteria = _gate_criteria(row, profile, blacklisted=False)
+    return not reasons
 
 
 def _distance(row: SymbolWindowMetrics, profile: TargetDnaProfile) -> float:
