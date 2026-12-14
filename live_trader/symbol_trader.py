@@ -258,6 +258,7 @@ class SymbolTrader:
         self.steps_armed = 0
         self.pending_stop: float | None = None
         self._stop_task = None
+        self._stop_generation = 0
         self._bg_loop: asyncio.AbstractEventLoop | None = None
         self.bid = 0.0
         self.ask = 0.0
@@ -527,15 +528,20 @@ class SymbolTrader:
         self._schedule_stop()
 
     def _schedule_stop(self) -> None:
+        self._stop_generation += 1
+        generation = self._stop_generation
         if self._stop_task is not None and not self._stop_task.done():
-            return
+            self._stop_task.cancel()
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = self._background_loop()
-            self._stop_task = asyncio.run_coroutine_threadsafe(self._apply_stop_later(), loop)
+            self._stop_task = asyncio.run_coroutine_threadsafe(
+                self._apply_stop_later(generation),
+                loop,
+            )
             return
-        self._stop_task = loop.create_task(self._apply_stop_later())
+        self._stop_task = loop.create_task(self._apply_stop_later(generation))
 
     def _background_loop(self) -> asyncio.AbstractEventLoop:
         if self._bg_loop is not None:
@@ -545,35 +551,67 @@ class SymbolTrader:
         self._bg_loop = loop
         return loop
 
-    async def _apply_stop_later(self) -> None:
-        delay = self.params.stop_update_delay_sec
-        if delay > 0:
-            await asyncio.sleep(delay)
-        if self.state != TraderState.IN_POSITION or self.pending_stop is None or self.risk.trading_halted:
-            return
-        new_stop = self.pending_stop
+    def _sync_broker_stop_id(self) -> bool:
+        if self.client is None or not self.stop_order_id:
+            return False
+        try:
+            from live_trader.broker_reconcile import live_stops_for_symbol
+
+            stops = live_stops_for_symbol(self.client, self.symbol, self.side)
+        except Exception:
+            stops = []
+        if not stops:
+            return False
+        order = stops[0]
+        self.stop_order_id = str(getattr(order, "id", "") or "") or self.stop_order_id
+        price = getattr(order, "stop_price", None)
+        if price is not None:
+            self.stop_price = float(price)
+        return True
+
+    def _send_stop_replace(self, new_stop: float) -> bool:
+        if not self.stop_order_id:
+            return False
         replacement = ReplaceOrderRequest(stop_price=new_stop, time_in_force=TimeInForce.DAY)
         started = time.perf_counter()
-        try:
-            replaced = self.client.replace_order_by_id(self.stop_order_id, replacement)
-        except Exception as exc:
+        replaced = None
+        last_error: Exception | None = None
+        for attempt in range(2):
+            try:
+                replaced = self.client.replace_order_by_id(self.stop_order_id, replacement)
+                last_error = None
+                break
+            except Exception as exc:
+                last_error = exc
+                detail = str(exc)
+                if attempt == 0 and (
+                    "already replaced" in detail.lower() or "42210000" in detail
+                ):
+                    if not self._sync_broker_stop_id():
+                        break
+                    continue
+                break
+        if last_error is not None or replaced is None:
             emit_log(
                 "orders",
                 "ERROR",
                 "broker rejected stop update",
                 symbol=self.symbol,
                 event_type="broker_api_rejection",
-                context={"error": type(exc).__name__, "detail": str(exc)[:300], "stop": new_stop},
+                context={
+                    "error": type(last_error).__name__ if last_error else "unknown",
+                    "detail": str(last_error)[:300] if last_error else "",
+                    "stop": new_stop,
+                    "order_id": self.stop_order_id,
+                },
                 log_dir=self.log_dir,
             )
-            return
-        # Alpaca answers a replace with a new order id; the old id is closed as "replaced".
+            return False
         new_id = str(getattr(replaced, "id", "") or "")
         if new_id:
             self.stop_order_id = new_id
         latency_ms = (time.perf_counter() - started) * 1000.0
         self.stop_price = new_stop
-        self.pending_stop = None
         emit_log(
             "orders",
             "INFO",
@@ -581,8 +619,37 @@ class SymbolTrader:
             symbol=self.symbol,
             latency_ms=latency_ms,
             log_dir=self.log_dir,
+            context={"stop": new_stop, "order_id": self.stop_order_id},
         )
-        self._event(datetime.now().astimezone(), "stop_update", new_stop, self.bid, self.ask, new_stop, "trailing stop")
+        self._event(
+            datetime.now().astimezone(),
+            "stop_update",
+            new_stop,
+            self.bid,
+            self.ask,
+            new_stop,
+            "trailing stop",
+        )
+        return True
+
+    async def _apply_stop_later(self, generation: int) -> None:
+        delay = self.params.stop_update_delay_sec
+        try:
+            if delay > 0:
+                await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        if generation != self._stop_generation:
+            return
+        if self.state != TraderState.IN_POSITION or self.pending_stop is None or self.risk.trading_halted:
+            return
+        new_stop = float(self.pending_stop)
+        if self.stop_price and abs(new_stop - self.stop_price) < 0.005:
+            self.pending_stop = None
+            return
+        if self._send_stop_replace(new_stop):
+            if generation == self._stop_generation:
+                self.pending_stop = None
 
     def flatten(self, bid: float, ask: float, now: datetime, reason: str) -> bool:
         if self.state not in (TraderState.ENTERING, TraderState.IN_POSITION):

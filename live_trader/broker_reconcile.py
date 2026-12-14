@@ -159,6 +159,17 @@ def ensure_initial_stop(trader, now: datetime, log_dir) -> bool:
         return False
     if trader.client is None:
         return False
+    if trader.stop_order_id:
+        try:
+            order = trader.client.get_order_by_id(trader.stop_order_id)
+            status = str(getattr(getattr(order, "status", ""), "value", order.status)).lower()
+            if status in {"new", "accepted", "pending_new", "held", "partially_filled"}:
+                price = getattr(order, "stop_price", None)
+                if price is not None:
+                    trader.stop_price = float(price)
+                return True
+        except Exception:
+            pass
     stops = live_stops_for_symbol(trader.client, trader.symbol, trader.side)
     if not stops:
         time.sleep(0.4)
