@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from datetime import datetime
+from pathlib import Path
 
 from alpaca.trading.enums import OrderSide, QueryOrderStatus, TimeInForce
 from alpaca.trading.requests import GetOrdersRequest, MarketOrderRequest, StopOrderRequest
@@ -11,6 +12,14 @@ from alpaca.trading.requests import GetOrdersRequest, MarketOrderRequest, StopOr
 from db.database import connect
 from live_trader.symbol_trader import TraderState, submit_order
 from utils.logger import emit_log
+
+
+def _engine_db_path(engine) -> Path | None:
+    """LiveEngine uses ``_db_path``; dashboard reconcile passes ``db_path`` on a namespace."""
+    raw = getattr(engine, "db_path", None) or getattr(engine, "_db_path", None)
+    if raw is None:
+        return None
+    return Path(raw)
 
 
 _LIVE_STOP_STATUSES = frozenset(
@@ -236,9 +245,10 @@ def _latest_filled_exit_order(client, symbol: str, side: str, after: datetime | 
 
 def reconcile_missed_exits(client, engine, now: datetime) -> None:
     """Close DB trades when the broker is flat but we missed the fill event (e.g. during restart)."""
-    if engine.db_path is None or not engine.db_path.exists():
+    db_path = _engine_db_path(engine)
+    if db_path is None or not db_path.exists():
         return
-    log_dir = engine.log_dir
+    log_dir = getattr(engine, "log_dir", None)
     try:
         open_syms = {
             str(getattr(p, "symbol", "")).upper()
@@ -247,7 +257,7 @@ def reconcile_missed_exits(client, engine, now: datetime) -> None:
         }
     except Exception:
         return
-    conn = connect(engine.db_path)
+    conn = connect(db_path)
     try:
         rows = conn.execute(
             """
@@ -295,7 +305,7 @@ def reconcile_missed_exits(client, engine, now: datetime) -> None:
             else:
                 pnl_pct = (entry - price) / entry * 100.0
             pnl_usd = pnl_pct / 100.0 * entry * qty
-            conn = connect(engine.db_path)
+            conn = connect(db_path)
             try:
                 conn.execute(
                     """

@@ -1,13 +1,15 @@
 [Unit]
 Description=Deal Machine paper trading engine
 After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=30
 
 [Service]
 Type=simple
 WorkingDirectory=/root/trading_bot_v2
 EnvironmentFile=-/root/trading_bot_v2/.env
 ExecStart=/root/trading_bot_v2/.venv/bin/python -m live_trader.engine
-Restart=on-failure
+Restart=always
 RestartSec=5
 
 [Install]

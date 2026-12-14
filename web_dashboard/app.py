@@ -113,7 +113,7 @@ def create_app(
         except Exception:
             listed = 0
             today_rows = []
-        alert = _watchlist_alert(today_rows)
+        alert = _dashboard_alert(engine, session_is_open(now, settings, None), _watchlist_alert(today_rows))
         trading = trading_state(
             now,
             settings,
@@ -271,11 +271,11 @@ def create_app(
         tz = ZoneInfo(settings.trading_hours.timezone)
         today = datetime.now(tz).date()
         day = today.isoformat()
-        from live_trader.engine import session_is_open
         from live_trader.live_positions import fetch_open_positions
         from live_trader.monitor_snapshot import (
             build_dashboard_live_monitor,
             load_monitor_state,
+            merge_monitor_symbol_lists,
             partition_monitor_symbols,
         )
 
@@ -284,8 +284,9 @@ def create_app(
         payload["day"] = day
         payload["watchlist"] = symbols
         payload["watchlist_max"] = settings.max_daily_stocks
-        stale = not payload.get("feed_ok") or len(payload.get("symbols") or []) < len(symbols)
-        if symbols and stale and session_is_open(datetime.now(tz), settings):
+        engine_cards = list(payload.get("symbols") or [])
+        stale = not payload.get("feed_ok") or len(engine_cards) < len(symbols)
+        if symbols and stale:
             environ = _env(app)
             broker = app.state.broker
             if broker is None:
@@ -303,15 +304,23 @@ def create_app(
                 symbols,
                 client=broker,
             )
-            if fb.get("symbols"):
-                payload["symbols"] = fb["symbols"]
-                payload["feed_ok"] = True
-                payload["newest_at"] = fb.get("newest_at")
-                payload["source"] = "dashboard"
-                payload["message"] = fb.get("message")
-                for key in ("watchlist_cards", "carried_cards", "watchlist_count", "watchlist_max"):
-                    if key in fb:
-                        payload[key] = fb[key]
+            fb_cards = list(fb.get("symbols") or [])
+            merged = merge_monitor_symbol_lists(engine_cards, fb_cards, symbols)
+            if merged:
+                payload["symbols"] = merged
+                payload["feed_ok"] = len(merged) >= len(symbols)
+                payload["newest_at"] = fb.get("newest_at") or payload.get("newest_at")
+                if len(fb_cards) == len(symbols):
+                    payload["source"] = "dashboard"
+                    payload["message"] = fb.get("message")
+                elif engine_cards and fb_cards:
+                    payload["source"] = "mixed"
+                    payload["message"] = (
+                        "Engine snapshots warming up; quote-based levels shown for any missing symbols."
+                    )
+                else:
+                    payload["source"] = "engine" if payload.get("feed_ok") and engine_cards else "dashboard"
+                    payload["message"] = payload.get("message") or fb.get("message")
         else:
             payload["source"] = "engine" if payload.get("feed_ok") else "none"
         parts = partition_monitor_symbols(
@@ -453,6 +462,17 @@ def _engine_state(app: FastAPI) -> str:
     except Exception:
         return "unavailable"
     return state if state in ("up", "down") else "unavailable"
+
+
+def _dashboard_alert(engine: str, schedule_open: bool, watchlist_alert: dict | None) -> dict | None:
+    if engine == "down":
+        msg = (
+            "URGENT: Trading engine is DOWN"
+            + (" during market hours" if schedule_open else "")
+            + " — no new entries, trailing stops, or 15:55 flatten until it is running again."
+        )
+        return {"level": "error", "message": msg}
+    return watchlist_alert
 
 
 def _watchlist_alert(rows: list[dict]) -> dict | None:

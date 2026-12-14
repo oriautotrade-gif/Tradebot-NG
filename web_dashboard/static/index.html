@@ -786,13 +786,14 @@
           const trades = await get("/api/trades/today");
           renderTrades(trades.rows, trades.open_rows);
         } catch (_tradeErr) {}
-        const watchCards = data.watchlist_cards || (data.symbols || []).filter(
-          (s) => !data.watchlist || data.watchlist.includes(s.symbol)
-        );
+        const wlSet = new Set((data.watchlist || []).map((s) => String(s).toUpperCase()));
+        let watchCards = (data.watchlist_cards && data.watchlist_cards.length)
+          ? data.watchlist_cards
+          : (data.symbols || []).filter((s) => !wlSet.size || wlSet.has(String(s.symbol).toUpperCase()));
         watchBox.innerHTML = "";
         if (!watchCards.length) {
           watchBox.textContent = data.watchlist && data.watchlist.length
-            ? "Waiting for levels…"
+            ? "Loading live levels… (retrying every 2s)"
             : "No symbols on today's watchlist.";
         } else {
           watchCards.forEach((sym) => watchBox.appendChild(renderLiveSymbolCard(sym)));

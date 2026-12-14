@@ -19,7 +19,7 @@ from live_trader.symbol_trader import (
 )
 from optimizer.simulator import SimParams, _signal, _within
 
-MONITOR_STALE_SEC = 15
+MONITOR_STALE_SEC = 45
 
 
 def publish_monitor_state(db_path: Path, risk: RiskManager, traders, now: datetime) -> None:
@@ -195,6 +195,8 @@ def build_dashboard_live_monitor(
     built = [build_symbol_snapshot(trader, risk, now) for trader in traders]
     by_symbol = {item["symbol"]: item for item in built}
     snapshots = [by_symbol[sym] for sym in ordered_symbols if sym in by_symbol]
+    for item in snapshots:
+        item["_source"] = "dashboard"
     newest = now.isoformat()
     parts = partition_monitor_symbols(snapshots, symbols, settings.max_daily_stocks)
     return {
@@ -203,6 +205,22 @@ def build_dashboard_live_monitor(
         "message": "Live quote levels from the dashboard (Alpaca quotes and today's bars).",
         **parts,
     }
+
+
+def merge_monitor_symbol_lists(
+    engine_cards: list[dict], fallback_cards: list[dict], watchlist: list[str]
+) -> list[dict]:
+    """Prefer engine snapshots per symbol; fill gaps from dashboard fallback."""
+    by_engine = {str(c["symbol"]).upper(): c for c in engine_cards}
+    by_fallback = {str(c["symbol"]).upper(): c for c in fallback_cards}
+    merged: list[dict] = []
+    for sym in watchlist:
+        key = str(sym).upper()
+        if key in by_engine:
+            merged.append(by_engine[key])
+        elif key in by_fallback:
+            merged.append(by_fallback[key])
+    return merged
 
 
 def _open_stop_orders_map(client) -> dict[str, list]:

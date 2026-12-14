@@ -64,6 +64,17 @@ def test_exit_panel_warns_when_engine_stop_but_no_broker():
     assert "NO STOP ORDER at broker" in panel["stop_warning"]
 
 
+def test_engine_db_path_accepts_live_engine_private_attr():
+    from pathlib import Path
+
+    from live_trader.broker_reconcile import _engine_db_path
+
+    class FakeEngine:
+        _db_path = Path("/tmp/trading.db")
+
+    assert _engine_db_path(FakeEngine()) == Path("/tmp/trading.db")
+
+
 def test_live_stops_for_symbol_prefers_buy_stop_for_short():
     from live_trader.broker_reconcile import live_stops_for_symbol
 
