@@ -130,6 +130,23 @@ def connect_broker(
 
 
 def load_watchlist(conn, day, settings: Settings) -> list[dict]:
+    from config.mode_profiles import manual_mode, manual_trade_params_json
+
+    if manual_mode(settings):
+        symbols = list(settings.manual_profile.watchlist_symbols[: settings.max_daily_stocks])
+        if not symbols:
+            return []
+        params_json = manual_trade_params_json(settings)
+        return [
+            {
+                "symbol": symbol.upper(),
+                "params": trade_params_for_engine(params_json, settings),
+                "similarity_score": None,
+                "allocated_capital": None,
+                "entries_allowed": True,
+            }
+            for symbol in symbols
+        ]
     rows = conn.execute(
         """
         SELECT symbol, optimized_params_json, similarity_score, allocated_capital
@@ -356,8 +373,15 @@ class LiveEngine:
         """Reload today's watchlist without restarting the process (e.g. after the optimizer saves names)."""
         if self._broker_client is None or self._db_path is None or self._environ is None:
             return
+        from config.config_manager import load_settings, DEFAULT_SETTINGS_PATH
+        from config.mode_profiles import manual_mode
+
+        try:
+            self.settings = load_settings(DEFAULT_SETTINGS_PATH)
+        except Exception:
+            pass
         local_day = _local(now, self.settings).date()
-        if self.symbols and self._watchlist_day == local_day:
+        if self.symbols and self._watchlist_day == local_day and not manual_mode(self.settings):
             return
         conn = connect(self._db_path)
         try:

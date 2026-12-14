@@ -319,6 +319,18 @@ def run_trainer(
     started = time.perf_counter()
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     settings = load_settings(settings_path or DEFAULT_SETTINGS_PATH)
+    if settings.trading_mode == "manual":
+        day = datetime.now(ZoneInfo(settings.trading_hours.timezone)).date().isoformat()
+        return TrainResult(
+            symbols=[],
+            watchlist_date=day,
+            runtime_sec=0.0,
+            peak_rss_mb=0.0,
+            trials=0,
+            days=0,
+            analyst_source="manual_mode_skipped",
+            walk=[],
+        )
     cache = Path(cache_dir) if cache_dir is not None else _resolve_cache(debug)
     explicit = None if symbols is None else [symbol.upper() for symbol in symbols]
     engine = None

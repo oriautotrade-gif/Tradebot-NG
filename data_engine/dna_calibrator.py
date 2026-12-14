@@ -75,10 +75,12 @@ def calibrate(
     return CalibrationResult(per_stock=per_stock, profile=profile)
 
 
-def _write_profile(path: Path, _settings: Settings, profile: TargetDnaProfile) -> None:
+def _write_profile(path: Path, settings: Settings, profile: TargetDnaProfile) -> None:
+    auto = settings.automatic_profile.model_dump()
+    auto["target_dna_profile"] = profile.model_dump()
     update_settings(
         path,
-        {"target_dna_profile": profile.model_dump()},
+        {"automatic_profile": auto},
         source="dna_calibrator",
         actor="calibrate",
     )

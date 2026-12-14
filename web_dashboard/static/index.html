@@ -62,7 +62,7 @@
   <nav class="flex flex-wrap gap-2 px-4 py-3 border-b border-slate-800">
     <button class="tab bg-slate-800 px-3 py-1 rounded" data-tab="monitor" title="Today's watchlist, trades, profit, and risk limits.">Live monitor</button>
     <button class="tab px-3 py-1 rounded" data-tab="chart" title="Candles, bid, ask, entry, exit, and the stepped stop for one trade. Prices are US dollars.">Chart inspector</button>
-    <button class="tab px-3 py-1 rounded" data-tab="dna" title="Target DNA, risk limits, and the paper or live switch.">DNA + risk</button>
+    <button class="tab px-3 py-1 rounded" data-tab="dna" title="Trading mode, DNA, parameters, and the paper or live switch.">DNA and parameters</button>
     <button class="tab px-3 py-1 rounded" data-tab="strategy" title="How many cached sessions the simulator replays for each stock.">Strategy</button>
     <button class="tab px-3 py-1 rounded" data-tab="learning" title="Post-close lessons, and the button that writes one into settings.">Learning</button>
     <button class="tab px-3 py-1 rounded" data-tab="logs" title="Recent log lines, plus the git branch and tag this process is running.">Logs</button>
@@ -71,7 +71,10 @@
   <main class="p-4">
     <section id="monitor" class="grid md:grid-cols-2 gap-3">
       <article class="bg-slate-900 rounded p-3 md:col-span-2 border border-slate-800" title="Today's paper and live trades placed by the engine. Backtests are not listed here.">
-        <h2 class="font-semibold mb-2" title="Today's paper and live trades, one row per trade.">Trades</h2>
+        <div class="flex flex-wrap items-center gap-2 mb-2">
+          <h2 class="font-semibold" title="Today's paper and live trades, one row per trade.">Trades</h2>
+          <span id="trading-mode-badge" class="hidden text-xs font-semibold uppercase tracking-wide px-2 py-0.5 rounded border" title="Automatic: picker and optimizer choose names and parameters. Manual: you define symbols and parameters.">Mode</span>
+        </div>
         <p class="text-sm text-slate-400 mb-2" title="What this table lists and where backtests are.">Trades the engine placed today (New York date). Open rows are highlighted and reconciled against Alpaca every refresh.</p>
         <div id="card-trades" class="text-sm text-slate-300 overflow-x-auto" title="Symbol, side, quantity, entry, exit and stop prices, the dollar amounts of the opening and closing fills, profit in dollars and percent, time, and why the trade closed.">Loading</div>
       </article>
@@ -122,6 +125,35 @@
       <div id="tv" class="h-[480px] bg-slate-900 rounded" title="Five-minute candles by default, or the width you pick. Bid, ask, entry, exit, and the stepped stop share that scale. The lighter band is the time the trade was open. Hover shows open, high, low, close, bid, and ask in US dollars. Scroll or drag the slider to zoom."></div>
     </section>
     <section id="dna" class="hidden">
+      <div class="mb-4 bg-slate-900 rounded p-3 border border-slate-800" title="Automatic uses the picker and optimizer. Manual uses only your symbols and parameters. Each mode keeps its own saved values.">
+        <h2 class="font-semibold mb-2">Trading mode</h2>
+        <p class="text-sm text-slate-400 mb-3">The engine follows the active mode below. Edit parameters for each mode separately; saving one never overwrites the other.</p>
+        <div class="flex flex-wrap gap-4 items-end mb-3">
+          <label class="block text-sm" title="Which mode the engine runs right now. Changing this needs an engine restart when flat or via Restart engine.">
+            Active mode
+            <select id="trading-mode-active" class="mt-1 block bg-slate-950 border border-slate-700 rounded px-2 py-1" title="Automatic or manual for the live engine.">
+              <option value="automatic">Automatic</option>
+              <option value="manual">Manual</option>
+            </select>
+          </label>
+          <label class="block text-sm" title="Which parameter set you are editing on this form.">
+            Editing parameters for
+            <select id="profile-editor-mode" class="mt-1 block bg-slate-950 border border-slate-700 rounded px-2 py-1">
+              <option value="automatic">Automatic</option>
+              <option value="manual">Manual</option>
+            </select>
+          </label>
+        </div>
+        <div id="manual-stock-editor" class="hidden border-t border-slate-800 pt-3 mt-2">
+          <h3 class="text-sm font-semibold mb-2" title="Symbols the engine may trade in manual mode.">Manual watchlist</h3>
+          <p class="text-xs text-slate-400 mb-2">Add or remove tickers. Count cannot exceed max daily stocks in the manual parameter set.</p>
+          <div class="flex flex-wrap gap-2 mb-2">
+            <input id="manual-symbol-input" type="text" class="bg-slate-950 border border-slate-700 rounded px-2 py-1 uppercase" placeholder="SYM" maxlength="10" title="Ticker to add.">
+            <button id="manual-symbol-add" type="button" class="bg-slate-700 px-2 py-1 rounded text-sm">Add</button>
+          </div>
+          <ul id="manual-symbol-list" class="text-sm space-y-1"></ul>
+        </div>
+      </div>
       <div id="dna-conclusion" class="mb-4 bg-slate-900 rounded p-3" title="What the last DNA calibration wrote: the targets and the floors every later pick uses.">
         <h2 class="font-semibold mb-2" title="Targets and floors produced by calibrating the template stocks.">DNA run</h2>
         <p id="dna-conclusion-note" class="text-sm text-slate-300 mb-2" title="Which symbols were measured, and when.">Loading the saved DNA profile.</p>
@@ -797,8 +829,12 @@
         const maxN = data.watchlist_max != null ? data.watchlist_max : 4;
         const wlCount = data.watchlist_count != null ? data.watchlist_count : (data.watchlist || []).length;
         if (watchHeading) {
-          watchHeading.textContent = "Today's watchlist (" + wlCount + " of max " + maxN + ")";
+          const manual = data.trading_mode === "manual";
+          watchHeading.textContent = manual
+            ? "Manual watchlist (" + wlCount + " of max " + maxN + ")"
+            : "Today's watchlist (" + wlCount + " of max " + maxN + ")";
         }
+        paintTradingModeBadge(data.trading_mode || "automatic");
         renderOpenPositionsTable(data.open_positions || []);
         try {
           const trades = await get("/api/trades/today");
@@ -928,6 +964,7 @@
       const bp = document.getElementById("buying-power");
       if (bp) bp.textContent = status.buying_power_usd == null ? "unavailable" : money(status.buying_power_usd);
       renderStatusLights(status);
+      paintTradingModeBadge(status.trading_mode || "automatic");
       paintAlertBanner(status.alert_banner);
       const width = Math.min(100, Math.abs(Number(status.daily_pnl_pct || 0)) / Math.max(status.daily_profit_target_pct, 0.1) * 100);
       const bar = document.getElementById("pnl-bar");
@@ -951,9 +988,17 @@
         "trades " + status.max_trades_per_day,
         "concurrent " + status.max_concurrent_positions
       ].join(" · ");
-      const list = await get("/api/watchlist");
-      document.getElementById("card-watchlist").textContent = list.rows.length
-        ? list.rows.map((row) => {
+      let watchRows;
+      if (status.trading_mode === "manual") {
+        const mon = await get("/api/live/monitor");
+        watchRows = (mon.watchlist || []).map((s) => ({symbol: s, manual: true}));
+      } else {
+        const list = await get("/api/watchlist");
+        watchRows = list.rows;
+      }
+      document.getElementById("card-watchlist").textContent = watchRows.length
+        ? watchRows.map((row) => {
+            if (row.manual) return row.symbol + " (manual)";
             let tag = row.symbol + " " + Number(row.similarity_score || 0).toFixed(1);
             if (row.ai_verdict === "carried_forward") tag += " (carried forward)";
             try {
@@ -1509,6 +1554,89 @@
       return String(body.detail);
     }
     let settingsPayload = null;
+    let settingsFullPayload = null;
+    let editingProfile = "automatic";
+    const SHARED_SETTINGS_KEYS = ["trading_environment", "llm_provider", "llm_model", "llm_enabled", "trading_hours", "simulator_physics", "learning_settings", "trading_mode"];
+    const PROFILE_FIELD_KEYS = [
+      "daily_profit_target_pct", "max_daily_loss_pct", "max_trade_loss_pct", "max_trades_per_day",
+      "min_position_value_usd", "max_daily_stocks", "max_concurrent_positions", "capital_allocation_mode",
+      "reference_symbols", "target_dna_profile", "optimizer_bounds", "open_buffer_mins",
+      "simulation_days_per_stock", "optimizer_trials", "min_traded_pnl_pct", "fallback_fill_watchlist",
+      "watchlist_symbols", "trade_params"
+    ];
+    const SKIP_FORM_KEYS = new Set(["automatic_profile", "manual_profile"]);
+    function profileView(full, which) {
+      const bucket = (full && full[which + "_profile"]) || {};
+      const view = {};
+      SHARED_SETTINGS_KEYS.forEach((key) => { if (full && key in full) view[key] = full[key]; });
+      PROFILE_FIELD_KEYS.forEach((key) => {
+        if (key in bucket) view[key] = bucket[key];
+      });
+      return view;
+    }
+    function paintTradingModeBadge(mode) {
+      const node = document.getElementById("trading-mode-badge");
+      if (!node) return;
+      const label = mode === "manual" ? "Manual" : (mode === "automatic" ? "Automatic" : "");
+      if (!label) { node.classList.add("hidden"); return; }
+      node.textContent = label + " mode";
+      node.classList.remove("hidden");
+      if (mode === "manual") {
+        node.className = "text-xs font-semibold uppercase tracking-wide px-2 py-0.5 rounded border border-violet-500 text-violet-200 bg-violet-950";
+        node.title = "Manual: engine trades your saved symbols and parameters only.";
+      } else {
+        node.className = "text-xs font-semibold uppercase tracking-wide px-2 py-0.5 rounded border border-sky-600 text-sky-200 bg-sky-950";
+        node.title = "Automatic: picker and optimizer choose watchlist and parameters.";
+      }
+    }
+    function syncManualStockEditorVisibility() {
+      const panel = document.getElementById("manual-stock-editor");
+      const editing = document.getElementById("profile-editor-mode");
+      if (!panel || !editing) return;
+      panel.classList.toggle("hidden", editing.value !== "manual");
+    }
+    function renderManualStockList(symbols, maxStocks) {
+      const list = document.getElementById("manual-symbol-list");
+      if (!list) return;
+      list.innerHTML = "";
+      const cap = maxStocks != null ? Number(maxStocks) : 4;
+      (symbols || []).forEach((sym) => {
+        const row = document.createElement("li");
+        row.className = "flex items-center gap-2";
+        row.textContent = sym;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "text-red-400 text-xs";
+        btn.textContent = "Remove";
+        btn.title = "Remove " + sym + " from the manual watchlist.";
+        btn.addEventListener("click", () => {
+          if (!settingsFullPayload || !settingsFullPayload.manual_profile) return;
+          settingsFullPayload.manual_profile.watchlist_symbols = (settingsFullPayload.manual_profile.watchlist_symbols || []).filter((s) => s !== sym);
+          renderManualStockList(settingsFullPayload.manual_profile.watchlist_symbols, cap);
+        });
+        row.appendChild(btn);
+        list.appendChild(row);
+      });
+      if (!(symbols || []).length) {
+        const empty = document.createElement("li");
+        empty.className = "text-slate-500";
+        empty.textContent = "No symbols yet (max " + cap + ").";
+        list.appendChild(empty);
+      }
+    }
+    function updateAutoJobButtons(activeMode) {
+      const disabled = activeMode === "manual";
+      ["calibrate", "pick", "optimize"].forEach((id) => {
+        const btn = document.getElementById(id);
+        if (btn) {
+          btn.disabled = disabled;
+          btn.title = disabled ? "Disabled while manual mode is active." : btn.getAttribute("data-title-default") || btn.title;
+        }
+      });
+      const conclusion = document.getElementById("dna-conclusion");
+      const pickBlock = document.querySelector("#dna .mt-4.bg-slate-900");
+      if (conclusion) conclusion.classList.toggle("opacity-50", disabled);
+    }
     let settingChoices = {};
     function dnaNumber(value, digits) {
       if (value == null || value === "" || Number.isNaN(Number(value))) return "";
@@ -1580,13 +1708,48 @@
       }
     }
     async function loadSettings() {
-      [settingsPayload, settingChoices] = await Promise.all([get("/api/settings"), get("/api/settings/choices")]);
+      [settingsFullPayload, settingChoices] = await Promise.all([get("/api/settings"), get("/api/settings/choices")]);
+      const activeSel = document.getElementById("trading-mode-active");
+      const editSel = document.getElementById("profile-editor-mode");
+      if (activeSel) activeSel.value = settingsFullPayload.trading_mode || "automatic";
+      if (editSel) editingProfile = editSel.value || editingProfile;
+      settingsPayload = profileView(settingsFullPayload, editingProfile);
       const form = document.getElementById("settings-form");
       form.innerHTML = "";
-      Object.keys(settingsPayload).forEach((key) => form.appendChild(field(key, settingsPayload[key], settingsPayload)));
+      Object.keys(settingsPayload).forEach((key) => {
+        if (SKIP_FORM_KEYS.has(key) || key === "trading_mode" || key === "watchlist_symbols") return;
+        form.appendChild(field(key, settingsPayload[key], settingsPayload));
+      });
       renderDnaConclusion(settingsPayload);
       renderPickRules(settingsPayload);
+      renderManualStockList(
+        (settingsFullPayload.manual_profile && settingsFullPayload.manual_profile.watchlist_symbols) || [],
+        settingsFullPayload.manual_profile && settingsFullPayload.manual_profile.max_daily_stocks
+      );
+      syncManualStockEditorVisibility();
+      updateAutoJobButtons(settingsFullPayload.trading_mode || "automatic");
     }
+    document.getElementById("profile-editor-mode")?.addEventListener("change", async () => {
+      editingProfile = document.getElementById("profile-editor-mode").value;
+      await loadSettings();
+    });
+    document.getElementById("manual-symbol-add")?.addEventListener("click", () => {
+      if (!settingsFullPayload) return;
+      const input = document.getElementById("manual-symbol-input");
+      const sym = String(input.value || "").trim().toUpperCase();
+      if (!sym) return;
+      const mp = settingsFullPayload.manual_profile || (settingsFullPayload.manual_profile = {});
+      const list = mp.watchlist_symbols || (mp.watchlist_symbols = []);
+      const cap = mp.max_daily_stocks || 4;
+      if (list.includes(sym)) { input.value = ""; return; }
+      if (list.length >= cap) {
+        alert("Manual watchlist is full (max " + cap + "). Raise max daily stocks or remove a symbol.");
+        return;
+      }
+      list.push(sym);
+      input.value = "";
+      renderManualStockList(list, cap);
+    });
     function field(key, value, settings) {
       const wrap = document.createElement("fieldset");
       wrap.className = "border border-slate-800 rounded p-3";
@@ -1727,17 +1890,46 @@
         status.textContent = "Save failed: " + error.message;
         return;
       }
+      const activeMode = document.getElementById("trading-mode-active")?.value || next.trading_mode || "automatic";
+      next.trading_mode = activeMode;
+      const full = JSON.parse(JSON.stringify(settingsFullPayload || {}));
+      SHARED_SETTINGS_KEYS.forEach((key) => { if (key in next) full[key] = next[key]; });
+      const profilePatch = {};
+      PROFILE_FIELD_KEYS.forEach((key) => { if (key in next) profilePatch[key] = next[key]; });
+      if (full.manual_profile && full.manual_profile.watchlist_symbols) {
+        profilePatch.watchlist_symbols = full.manual_profile.watchlist_symbols;
+      }
+      if (editingProfile === "manual" && full.manual_profile) {
+        profilePatch.watchlist_symbols = full.manual_profile.watchlist_symbols || profilePatch.watchlist_symbols;
+      }
+      full[editingProfile + "_profile"] = { ...(full[editingProfile + "_profile"] || {}), ...profilePatch };
+      const modeChanged = (settingsFullPayload && settingsFullPayload.trading_mode) !== activeMode;
+      if (modeChanged) {
+        let warn = "Switch active mode to " + activeMode + "? Restart the engine when flat so it loads the new mode.";
+        try {
+          const st = await get("/api/status");
+          const opens = st.open_positions || [];
+          if (opens.length) {
+            warn += "\n\nYou have " + opens.length + " open position(s). Broker stops stay in place; restart only when you are comfortable.";
+          }
+        } catch (_e) {}
+        if (!confirm(warn)) return;
+      }
       if (next.trading_environment === "live") {
         if (!confirm("Switch the engine to LIVE?")) return;
         if (!confirm("Confirm again: LIVE uses the live account.")) return;
       }
-      const result = await postJson("/api/settings", next);
+      const result = await postJson("/api/settings", { ...full, editing_profile: editingProfile });
       const body = result.body;
       if (result.ok) {
         status.className = "text-sm mt-2 text-emerald-300";
-        status.textContent = "Settings saved (" + body.trading_environment + ")" + (body.restarted ? ". Engine restarted." : ".");
+        let msg = "Settings saved (" + body.trading_environment + ", " + (body.trading_mode || activeMode) + ")";
+        if (body.restarted) msg += ". Engine restarted.";
+        else if (body.needs_engine_restart) msg += ". Use Restart engine when flat to apply mode change.";
+        status.textContent = msg;
         await loadSettings();
         refreshHeader();
+        paintTradingModeBadge(body.trading_mode || activeMode);
       } else {
         status.className = "text-sm mt-2 text-rose-300";
         status.textContent = result.status === 401

@@ -33,7 +33,7 @@ USER_OWNED_SETTING_KEYS = (
 # Top-level keys each non-dashboard writer may update; None means no restriction (dashboard only).
 SETTINGS_WRITE_SCOPE: dict[str, frozenset[str] | None] = {
     "dashboard": None,
-    "dna_calibrator": frozenset({"target_dna_profile"}),
+    "dna_calibrator": frozenset({"automatic_profile"}),
     "learning_calibrator": frozenset({"simulator_physics"}),
     "learning_post_mortem": frozenset(),
     "test": None,
@@ -186,8 +186,82 @@ class LearningSettings(BaseModel):
     max_allowed_sim_vs_live_drift_pct: float = Field(default=0.15, ge=0)
 
 
+class TradeParamValues(BaseModel):
+    """Fixed trade parameters used in manual mode."""
+
+    model_config = ConfigDict(extra="forbid")
+    timeframe: str = "5m"
+    open_buffer_mins: int = Field(default=5, ge=0, le=120)
+    overextension_pct: float = Field(default=3.0, ge=0)
+    min_rvol: float = Field(default=1.0, ge=0)
+    initial_stop_offset_pct: float = Field(default=0.30, ge=0)
+    trailing_step_pct: float = Field(default=0.20, ge=0)
+    stop_update_delay_sec: int = Field(default=2, ge=0)
+
+    @field_validator("timeframe")
+    @classmethod
+    def _frame(cls, value: str) -> str:
+        if value not in ALLOWED_TIMEFRAMES:
+            raise ValueError(f"unsupported timeframe: {value}")
+        return value
+
+
+class ModeProfile(BaseModel):
+    """DNA, risk, sizing, and trade rules for one trading mode."""
+
+    model_config = ConfigDict(extra="forbid")
+    daily_profit_target_pct: float = Field(default=2.0, ge=0)
+    max_daily_loss_pct: float = Field(default=1.5, ge=0)
+    max_trade_loss_pct: float = Field(default=0.6, ge=0)
+    max_trades_per_day: int = Field(default=12, ge=1)
+    min_position_value_usd: int = Field(default=2500, gt=0)
+    max_daily_stocks: int = Field(default=4, ge=1)
+    max_concurrent_positions: int = Field(default=1, ge=1)
+    capital_allocation_mode: Literal["dynamic_concurrent", "fixed_per_stock"] = (
+        "dynamic_concurrent"
+    )
+    reference_symbols: list[str] = Field(
+        default_factory=lambda: ["NVDA", "TSLA", "AMD", "META"]
+    )
+    target_dna_profile: TargetDnaProfile = Field(default_factory=TargetDnaProfile)
+    optimizer_bounds: OptimizerBounds = Field(default_factory=OptimizerBounds)
+    open_buffer_mins: int = Field(default=5, ge=0, le=120)
+    simulation_days_per_stock: int = Field(default=10, ge=1)
+    optimizer_trials: int = Field(default=12, ge=1, le=500)
+    min_traded_pnl_pct: float = Field(default=0.5, ge=0)
+    fallback_fill_watchlist: bool = False
+    watchlist_symbols: list[str] = Field(default_factory=list)
+    trade_params: TradeParamValues = Field(default_factory=TradeParamValues)
+
+    @field_validator("reference_symbols", "watchlist_symbols")
+    @classmethod
+    def _symbols(cls, value: list[str]) -> list[str]:
+        return _clean_symbols(value)
+
+    @model_validator(mode="after")
+    def _watchlist_size(self) -> ModeProfile:
+        if len(self.watchlist_symbols) > self.max_daily_stocks:
+            raise ValueError("watchlist_symbols exceeds max_daily_stocks")
+        return self
+
+
+MODE_PROFILE_FIELDS = frozenset(ModeProfile.model_fields.keys())
+
+
+def _snapshot_profile_from_flat(data: dict) -> dict:
+    out = {key: data[key] for key in MODE_PROFILE_FIELDS if key in data}
+    if "watchlist_symbols" not in out:
+        out["watchlist_symbols"] = []
+    if "trade_params" not in out:
+        out["trade_params"] = TradeParamValues().model_dump()
+    return out
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    trading_mode: Literal["automatic", "manual"] = "automatic"
+    automatic_profile: ModeProfile = Field(default_factory=ModeProfile)
+    manual_profile: ModeProfile = Field(default_factory=ModeProfile)
     trading_environment: Literal["paper", "live"] = "paper"
     llm_provider: str = "openrouter"
     llm_model: str = "deepseek/deepseek-v4.1-flash"
@@ -230,6 +304,21 @@ class Settings(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
+    def _migrate_mode_profiles(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        if "automatic_profile" not in data:
+            snap = _snapshot_profile_from_flat(data)
+            data.setdefault("trading_mode", "automatic")
+            data["automatic_profile"] = dict(snap)
+            if "manual_profile" not in data:
+                manual = dict(snap)
+                manual["watchlist_symbols"] = []
+                data["manual_profile"] = manual
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
     def _migrate_open_buffer(cls, data: Any) -> Any:
         """Move legacy optimizer open-buffer range to the single DNA+risk field."""
         if not isinstance(data, dict):
@@ -257,7 +346,6 @@ class Settings(BaseModel):
     def _reference_symbols(cls, value: list[str]) -> list[str]:
         return _clean_symbols(value)
 
-
 TIMEFRAME_HELP = {
     "3m": "Breakout levels are the high and low of the previous completed 3-minute bar.",
     "4m": "Breakout levels are the high and low of the previous completed 4-minute bar.",
@@ -269,6 +357,10 @@ TIMEFRAME_HELP = {
 # Every enumerated setting the dashboard edits: dotted path -> allowed value -> what it does.
 # Keys must match the Literal types and ALLOWED_TIMEFRAMES exactly.
 SETTING_CHOICES: dict[str, dict[str, str]] = {
+    "trading_mode": {
+        "automatic": "The picker, premarket trainer, and optimizer choose names and parameters.",
+        "manual": "You choose symbols and parameters by hand; nightly jobs do not change them.",
+    },
     "trading_environment": {
         "paper": "Orders go to the Alpaca paper account; no real money moves.",
         "live": "Orders go to the Alpaca live account with real money. Saving asks twice and restarts the engine.",
@@ -365,6 +457,69 @@ def ensure_settings_file(settings_path: Path | None = None) -> Path:
     return path
 
 
+def _active_profile_key(data: dict) -> str:
+    return "manual_profile" if data.get("trading_mode") == "manual" else "automatic_profile"
+
+
+def _settings_top_profile_keys() -> frozenset[str]:
+    return frozenset(MODE_PROFILE_FIELDS) & frozenset(Settings.model_fields.keys())
+
+
+def _changed_profile_fields(changes: dict) -> set[str]:
+    touched: set[str] = set()
+    for key in ("automatic_profile", "manual_profile"):
+        block = changes.get(key)
+        if isinstance(block, dict):
+            touched |= set(block.keys())
+    touched |= set(changes.keys())
+    return touched & set(MODE_PROFILE_FIELDS)
+
+
+def _nested_profile_patch_keys(changes: dict | None, active_key: str) -> set[str]:
+    if not changes:
+        return set()
+    block = changes.get(active_key)
+    if isinstance(block, dict):
+        return set(block.keys())
+    return set()
+
+
+def _coalesce_settings_dict(
+    data: dict,
+    *,
+    profile_overrides: set[str] | None = None,
+    changes: dict | None = None,
+) -> dict:
+    """Keep top-level fields and the active profile bucket aligned (profile is the source of truth)."""
+    merged = dict(data)
+    key = _active_profile_key(merged)
+    profile = dict(merged.get(key) or {})
+    top_keys = _settings_top_profile_keys()
+    overrides = profile_overrides or set()
+    nested = _nested_profile_patch_keys(changes, key)
+    for name in MODE_PROFILE_FIELDS:
+        if name in top_keys:
+            if name in overrides and name in merged and name not in nested:
+                profile[name] = merged[name]
+            if name in profile:
+                merged[name] = profile[name]
+            elif name in merged:
+                profile[name] = merged[name]
+        elif name in profile:
+            continue
+        elif name in merged:
+            profile.setdefault(name, merged[name])
+    merged[key] = profile
+    return merged
+
+
+def finalize_settings(settings: Settings) -> Settings:
+    """Expose the active mode's parameters on the top-level Settings fields."""
+    active = settings.manual_profile if settings.trading_mode == "manual" else settings.automatic_profile
+    updates = {name: getattr(active, name) for name in _settings_top_profile_keys()}
+    return settings.model_copy(update=updates)
+
+
 def load_settings(path: Path | None = None) -> Settings:
     settings_path = ensure_settings_file(path)
     raw = yaml.safe_load(settings_path.read_text(encoding="utf-8"))
@@ -372,7 +527,7 @@ def load_settings(path: Path | None = None) -> Settings:
         raw = {}
     if not isinstance(raw, dict):
         raise ValueError("settings root must be a mapping")
-    return Settings.model_validate(raw)
+    return finalize_settings(Settings.model_validate(_coalesce_settings_dict(raw, profile_overrides=set())))
 
 
 def settings_changelog_path(settings_path: Path) -> Path:
@@ -442,9 +597,14 @@ def save_settings(
     before: Settings | None = None
     if settings_path.exists():
         before = load_settings(settings_path)
-    validated = Settings.model_validate(settings.model_dump())
+    payload = _coalesce_settings_dict(
+        settings.model_dump(),
+        profile_overrides=_settings_top_profile_keys(),
+    )
+    validated = finalize_settings(Settings.model_validate(payload))
     if before is not None:
         validated = _enforce_write_scope(before, validated, source)
+        validated = finalize_settings(validated)
     if source == "dashboard" and settings_path.exists():
         backup_settings_file(settings_path)
     payload = validated.model_dump(mode="python")
@@ -513,6 +673,11 @@ def update_settings(
     """Validate a top-level patch and save it. Invalid patches leave the file untouched."""
     current = load_settings(path).model_dump()
     merged = _deep_merge_settings(current, changes)
-    validated = Settings.model_validate(merged)
+    coalesced = _coalesce_settings_dict(
+        merged,
+        profile_overrides=_changed_profile_fields(changes),
+        changes=changes,
+    )
+    validated = finalize_settings(Settings.model_validate(coalesced))
     save_settings(validated, path, source=source, actor=actor)
     return validated

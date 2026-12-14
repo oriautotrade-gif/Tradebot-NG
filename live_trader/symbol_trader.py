@@ -154,9 +154,14 @@ def trade_params_for_engine(payload: str | dict | TradeParams, settings) -> Trad
             **{key: normalized[key] for key in TradeParams.__dataclass_fields__ if key in normalized}
         )
         effective_tf = base.timeframe
+    buffer_mins = int(
+        meta_holder.get("open_buffer_mins")
+        or getattr(base, "open_buffer_mins", None)
+        or settings.open_buffer_mins
+    )
     return TradeParams(
         timeframe=effective_tf,
-        open_buffer_mins=int(settings.open_buffer_mins),
+        open_buffer_mins=buffer_mins,
         overextension_pct=base.overextension_pct,
         min_rvol=base.min_rvol,
         initial_stop_offset_pct=base.initial_stop_offset_pct,

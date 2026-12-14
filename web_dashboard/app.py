@@ -20,7 +20,15 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import ValidationError
 
-from config.config_manager import DEFAULT_SETTINGS_PATH, Settings, load_settings, save_settings, setting_choices
+from config.config_manager import (
+    DEFAULT_SETTINGS_PATH,
+    MODE_PROFILE_FIELDS,
+    Settings,
+    load_settings,
+    save_settings,
+    setting_choices,
+)
+from config.mode_profiles import manual_mode, resolve_watchlist_symbols
 from db.database import DEFAULT_DB_PATH, connect
 from live_trader.engine import HALT_PATH, LIQUIDATE_AT, LIVE_KEY, LIVE_SECRET, PAPER_KEY, PAPER_SECRET, session_is_open
 
@@ -108,8 +116,12 @@ def create_app(
         snapshot = _paper_snapshot(app)
         engine = _engine_state(app)
         try:
-            listed = _watchlist_count(app.state.db_path, now.date())
-            today_rows = _watchlist(app.state.db_path, now.date().isoformat())
+            if manual_mode(settings):
+                listed = len(resolve_watchlist_symbols(settings))
+                today_rows = _manual_watchlist_rows(settings)
+            else:
+                listed = _watchlist_count(app.state.db_path, now.date())
+                today_rows = _watchlist(app.state.db_path, now.date().isoformat())
         except Exception:
             listed = 0
             today_rows = []
@@ -145,6 +157,7 @@ def create_app(
             "watchlist_count": listed,
             "alert_banner": alert,
             "open_positions": list(snapshot.get("positions") or []),
+            "trading_mode": settings.trading_mode,
         }
 
     @app.get("/api/settings")
@@ -163,24 +176,30 @@ def create_app(
         staying_live = proposed.trading_environment == "live"
         if staying_live and not _live_keys_present(_env(app)):
             raise HTTPException(status_code=400, detail="live keys are empty")
+        proposed = _mirror_profile_edits(proposed, body)
         save_settings(proposed, app.state.settings_path, source="dashboard", actor="user")
         restarted = False
+        mode_changed = proposed.trading_mode != current.trading_mode
         if switching_live:
             app.state.restarter()
             restarted = True
         return {
             "ok": True,
             "trading_environment": proposed.trading_environment,
+            "trading_mode": proposed.trading_mode,
             "restarted": restarted,
+            "needs_engine_restart": mode_changed and not restarted,
         }
 
     @app.post("/api/dna/calibrate")
     def dna_calibrate():
+        _require_automatic_trading(app, "DNA calibration")
         job_id = _start_job(app, "dna", lambda: _run_dna(app.state.settings_path))
         return {"job_id": job_id, "state": "running"}
 
     @app.post("/api/dna/pick")
     def dna_pick():
+        _require_automatic_trading(app, "Stock pick")
         job_id = _start_job(app, "pick", lambda: _run_pick(app))
         return {"job_id": job_id, "state": "running"}
 
@@ -190,6 +209,7 @@ def create_app(
 
     @app.post("/api/optimizer")
     def start_optimizer():
+        _require_automatic_trading(app, "Optimizer")
         job_id = _start_job(app, "optimizer", lambda: _run_optimizer(app))
         return {"job_id": job_id, "state": "running"}
 
@@ -295,11 +315,15 @@ def create_app(
             partition_monitor_symbols,
         )
 
-        symbols = [row["symbol"] for row in _watchlist(app.state.db_path, day)]
+        if manual_mode(settings):
+            symbols = resolve_watchlist_symbols(settings)
+        else:
+            symbols = [row["symbol"] for row in _watchlist(app.state.db_path, day)]
         payload = load_monitor_state(app.state.db_path, symbols)
         payload["day"] = day
         payload["watchlist"] = symbols
         payload["watchlist_max"] = settings.max_daily_stocks
+        payload["trading_mode"] = settings.trading_mode
         engine_cards = list(payload.get("symbols") or [])
         stale = not payload.get("feed_ok") or len(engine_cards) < len(symbols)
         if symbols and stale:
@@ -600,6 +624,33 @@ def _session_valid(app: FastAPI, token: str | None) -> bool:
 
 def _live_keys_present(environ: dict) -> bool:
     return bool(str(environ.get(LIVE_KEY) or "").strip()) and bool(str(environ.get(LIVE_SECRET) or "").strip())
+
+
+def _require_automatic_trading(app: FastAPI, label: str = "This action") -> None:
+    settings = load_settings(app.state.settings_path)
+    if settings.trading_mode == "manual":
+        raise HTTPException(status_code=400, detail=f"{label} is disabled while manual mode is on")
+
+
+def _manual_watchlist_rows(settings: Settings) -> list[dict]:
+    return [
+        {"symbol": symbol, "similarity_score": None, "manual": True}
+        for symbol in resolve_watchlist_symbols(settings)
+    ]
+
+
+def _mirror_profile_edits(proposed: Settings, body: dict) -> Settings:
+    """When the dashboard edits one profile bucket, keep the other profile untouched in YAML."""
+    if not isinstance(body, dict):
+        return proposed
+    editing = body.get("editing_profile")
+    if editing not in {"automatic", "manual"}:
+        return proposed
+    profile_key = f"{editing}_profile"
+    data = proposed.model_dump()
+    profile_patch = {key: data[key] for key in MODE_PROFILE_FIELDS if key in data}
+    data[profile_key] = {**data[profile_key], **profile_patch}
+    return Settings.model_validate(data)
 
 
 def _merge_settings(current: Settings, patch: dict) -> Settings:

@@ -1,3 +1,15 @@
+"trading_mode": "automatic"
+"automatic_profile": {}
+"manual_profile":
+  "watchlist_symbols": []
+  "trade_params":
+    "timeframe": "5m"
+    "open_buffer_mins": 5
+    "overextension_pct": 3.0
+    "min_rvol": 1.0
+    "initial_stop_offset_pct": 0.3
+    "trailing_step_pct": 0.2
+    "stop_update_delay_sec": 2
 "trading_environment": "paper"
 "llm_provider": "openrouter"
 "llm_model": "deepseek/deepseek-v4.1-flash"
