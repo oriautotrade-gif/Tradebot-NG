@@ -588,6 +588,19 @@ class LiveEngine:
             if snapshot.halt_entries:
                 trader.halt()
 
+    def refresh_equity_for_entry(self, now: datetime) -> float:
+        """Poll Alpaca equity before sizing; fall back to the last value the risk manager held."""
+        fallback = float(self.risk.equity or self.risk.start_equity or 0.0)
+        client = self._broker_client
+        if client is None:
+            return fallback if fallback > 0 else 0.0
+        try:
+            equity = _equity(client)
+        except Exception:
+            return fallback if fallback > 0 else 0.0
+        self.apply_equity(equity, now)
+        return float(self.risk.equity or equity)
+
 
 def build_traders(rows: list[dict], settings: Settings, risk: RiskManager, client, db_path, log_dir) -> list[SymbolTrader]:
     traders = []
@@ -648,11 +661,9 @@ def _clock(value: str) -> time:
 
 
 def _equity(client) -> float:
-    account = client.get_account()
-    value = float(getattr(account, "equity", 0.0) or 0.0)
-    if value <= 0:
-        raise RuntimeError("account equity is empty")
-    return value
+    from live_trader.account_equity import read_account_equity
+
+    return read_account_equity(client)
 
 
 def session_bars(environ: dict, settings: Settings, symbols: list[str], now: datetime, client=None) -> dict[str, list]:
@@ -736,6 +747,8 @@ def serve() -> None:
     engine._watchlist_day = (
         datetime.now(ZoneInfo(settings.trading_hours.timezone)).date() if rows else None
     )
+    for trader in engine.traders:
+        trader.bind_equity_refresh(engine.refresh_equity_for_entry)
     from live_trader.broker_reconcile import reconcile_on_startup
 
     reconcile_on_startup(client, engine, datetime.now(ZoneInfo(settings.trading_hours.timezone)))

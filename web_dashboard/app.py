@@ -130,6 +130,8 @@ def create_app(
             "daily_realized_usd": pnl_parts.get("realized_usd"),
             "daily_unrealized_usd": pnl_parts.get("unrealized_usd"),
             "cash_usd": snapshot["cash_usd"],
+            "equity_usd": snapshot.get("equity_usd"),
+            "buying_power_usd": snapshot.get("buying_power_usd"),
             "alpaca": "connected" if snapshot["alpaca_connected"] else "unavailable",
             "engine": engine,
             "trading": trading,
@@ -392,7 +394,14 @@ def _env(app: FastAPI) -> dict:
 
 CASH_TTL_SEC = 15.0
 ENGINE_UNIT = "trading-engine.service"
-_EMPTY_SNAPSHOT = {"cash_usd": None, "alpaca_connected": False, "market_open": None, "positions": None}
+_EMPTY_SNAPSHOT = {
+    "cash_usd": None,
+    "equity_usd": None,
+    "buying_power_usd": None,
+    "alpaca_connected": False,
+    "market_open": None,
+    "positions": None,
+}
 
 
 def _paper_snapshot(app: FastAPI) -> dict:
@@ -419,7 +428,10 @@ def _paper_snapshot(app: FastAPI) -> dict:
 
                 app.state.account = TradingClient(api_key=key, secret_key=secret, paper=True)
             client = app.state.account
-            snapshot["cash_usd"] = float(client.get_account().cash)
+            account = client.get_account()
+            snapshot["cash_usd"] = float(account.cash)
+            snapshot["equity_usd"] = float(account.equity)
+            snapshot["buying_power_usd"] = float(account.buying_power)
             snapshot["alpaca_connected"] = True
             try:
                 snapshot["market_open"] = bool(client.get_clock().is_open)
@@ -1546,6 +1558,7 @@ def _enrich_open_trades(app: FastAPI, rows: list[dict]) -> list[dict]:
             suffix = oid[-8:] if len(oid) >= 8 else (oid or "—")
             st = item.get("stop_order_status") or "accepted"
             item["stop_display"] = f"Stop at broker: ${float(item['stop_price']):.2f} ({suffix}, {st})"
+        item["entry_pct_of_equity"] = _entry_pct_of_equity(item)
         enriched.append(item)
     return enriched
 
@@ -1559,7 +1572,7 @@ def _open_trades(db_path: Path) -> list[dict]:
         rows = conn.execute(
             """
             SELECT t.trade_id, t.mode, t.date, t.symbol, t.side, t.entry_time, t.entry_price,
-                   t.exit_time, t.qty, (
+                   t.exit_time, t.qty, t.entry_sizing_equity, (
                        SELECT e.stop_price FROM trade_events e
                        WHERE e.trade_id = t.trade_id AND e.stop_price IS NOT NULL
                        ORDER BY e.id DESC LIMIT 1
@@ -1584,6 +1597,7 @@ def _session_trades(db_path: Path, day: str) -> list[dict]:
             """
             SELECT t.trade_id, t.mode, t.date, t.symbol, t.side, t.entry_time, t.entry_price,
                    t.exit_time, t.exit_price, t.qty, t.pnl_usd, t.pnl_pct, t.exit_reason,
+                   t.entry_sizing_equity,
                    (
                        SELECT e.stop_price FROM trade_events e
                        WHERE e.trade_id = t.trade_id AND e.stop_price IS NOT NULL
@@ -1609,8 +1623,18 @@ def _session_trades(db_path: Path, day: str) -> list[dict]:
         if entry_day and exit_day and entry_day != exit_day:
             item["carried_close"] = True
             item["opened_on"] = entry_day
+        item["entry_pct_of_equity"] = _entry_pct_of_equity(item)
         loaded.append(item)
     return loaded
+
+
+def _entry_pct_of_equity(row: dict) -> float | None:
+    eq = row.get("entry_sizing_equity")
+    qty, price = row.get("qty"), row.get("entry_price")
+    if eq is None or float(eq) <= 0 or qty is None or price is None:
+        return None
+    notional = float(qty) * float(price)
+    return notional / float(eq) * 100.0
 
 
 def _fill_amount(qty, price) -> float | None:

@@ -26,9 +26,17 @@
       <div id="pnl" class="text-lg font-semibold" title="Profit in US dollars. The percent is that amount divided by entry price times quantity, and is blank when quantity is missing.">$0.00</div>
       <div class="h-1.5 bg-slate-800 rounded mt-1" title="How far today's percent has moved toward the daily profit target. The width is a percent of that target."><div id="pnl-bar" class="h-1.5 rounded bg-slate-500" style="width:0%" title="Filled portion of the daily profit target, in percent of that target."></div></div>
     </div>
-    <div class="min-w-32" title="Cash in the Alpaca paper account, in US dollars. Refreshed about every 15 seconds.">
+    <div class="min-w-32" title="Account equity (net portfolio value). The engine sizes new trades from this, not from cash.">
+      <div class="text-xs text-slate-400" title="Alpaca account equity in US dollars.">Equity</div>
+      <div id="equity" class="text-lg font-semibold" title="Net portfolio value; position sizing uses equity.">…</div>
+    </div>
+    <div class="min-w-32" title="Cash in the Alpaca paper account, in US dollars. Can look high when shorts are open.">
       <div class="text-xs text-slate-400" title="Paper account cash in US dollars.">Cash</div>
       <div id="cash" class="text-lg font-semibold" title="Paper account cash in US dollars. Shows unavailable when the paper keys are missing or Alpaca did not answer.">…</div>
+    </div>
+    <div class="min-w-28" title="Alpaca buying power for new orders (margin rules apply).">
+      <div class="text-xs text-slate-400" title="Buying power in US dollars.">Buying power</div>
+      <div id="buying-power" class="text-lg font-semibold" title="Alpaca-reported buying power.">…</div>
     </div>
     <div class="min-w-28" title="Whether the Alpaca paper account answered the last check. Refreshed about every 15 seconds.">
       <div class="text-xs text-slate-400" title="Alpaca paper account connection.">Alpaca</div>
@@ -275,6 +283,7 @@
         ["Exit", "Average fill price when the trade closed, in US dollars. Blank while still open."],
         ["Stop", "Last protective stop price, in US dollars. The trailing stop moves it as price goes the trade's way."],
         ["Opening amount", "Dollars of the opening fill: shares times the exact fill price. Bought for a long, sold for a short."],
+        ["Size % equity", "Entry notional divided by account equity at entry time."],
         ["Closing amount", "Dollars of the closing fill: shares times the exact fill price. Sold for a long, bought back for a short. The gap between the two amounts is the profit."],
         ["PnL $", "Profit or loss in US dollars."],
         ["PnL %", "Profit divided by entry price times share count. Blank when quantity is missing."],
@@ -309,6 +318,7 @@
           [priceText(row.exit_price), row.exit_price == null ? "No exit yet." : "Exit fill price in US dollars."],
           [priceText(row.stop_price), row.stop_price == null ? "No stop was recorded for this trade." : "Last protective stop price in US dollars."],
           fillAmount(isShort ? "Sold" : "Bought", row.qty, row.entry_price, row.entry_amount_usd),
+          [row.entry_pct_of_equity != null ? Number(row.entry_pct_of_equity).toFixed(1) + "%" : "", "Entry size vs equity at entry when recorded."],
           fillAmount(isShort ? "Bought back" : "Sold", row.qty, row.exit_price, row.exit_amount_usd),
           [row.pnl_usd == null ? "" : money(row.pnl_usd), "Profit or loss in US dollars."],
           [percentText(row.pnl_on_notional_pct), qtyMissing || row.pnl_on_notional_pct == null ? "Quantity is missing, so the percent is blank." : "Profit divided by entry price times quantity, in percent."],
@@ -335,6 +345,7 @@
         ["Entry", "Average fill when the trade opened."],
         ["Last", "Latest price from Alpaca."],
         ["Stop", "Protective stop at the broker (stop-market)."],
+        ["Size % equity", "Entry notional as a percent of account equity at entry (after live refresh)."],
         ["Opening amount", "Opening fill notional."],
         ["Unrealized PnL $", "Live profit or loss in dollars."],
         ["Unrealized PnL %", "Live PnL versus entry notional."],
@@ -365,6 +376,9 @@
           || (row.stop_order_active
             ? ("Stop at broker " + priceText(row.stop_price))
             : (engStop ? ("NO STOP ORDER at broker (engine " + priceText(engStop) + ")") : "NO STOP ORDER at broker"));
+        const sizePct = row.entry_pct_of_equity != null
+          ? (Number(row.entry_pct_of_equity).toFixed(1) + "% of equity")
+          : "—";
         const opened = nyClock(row.entry_time);
         const values = [
           [row.symbol, "Paper or live trade."],
@@ -373,6 +387,7 @@
           [priceText(row.entry_price), "Entry price."],
           [priceText(row.last_price), "Current market price."],
           [stopText, row.stop_order_active ? "Protective stop-market order at Alpaca." : "Engine stop level from the trade log if the broker snapshot is stale."],
+          [sizePct, "Share count times entry price, divided by equity polled before entry."],
           fillAmount(isShort ? "Sold" : "Bought", row.qty, row.entry_price, row.entry_amount_usd),
           [uplText, "Live unrealized PnL from Alpaca."],
           [uplPctText, "Live unrealized percent."],
@@ -902,7 +917,11 @@
       }
       document.getElementById("pnl").textContent = pnlLine;
       document.getElementById("pnl").title = "Today's total: realized on trades closed today (New York date) plus unrealized on open positions at Alpaca.";
+      document.getElementById("equity").textContent = status.equity_usd == null ? "unavailable" : money(status.equity_usd);
+      document.getElementById("equity").title = "Net portfolio value. New entries size from equity, not cash.";
       document.getElementById("cash").textContent = status.cash_usd == null ? "unavailable" : money(status.cash_usd);
+      const bp = document.getElementById("buying-power");
+      if (bp) bp.textContent = status.buying_power_usd == null ? "unavailable" : money(status.buying_power_usd);
       renderStatusLights(status);
       paintAlertBanner(status.alert_banner);
       const width = Math.min(100, Math.abs(Number(status.daily_pnl_pct || 0)) / Math.max(status.daily_profit_target_pct, 0.1) * 100);

@@ -267,6 +267,23 @@ class SymbolTrader:
         self._retry_after: datetime | None = None
         self._last_rejection: dict[str, datetime] = {}
         self._minutes: list[tuple[datetime, float, float, float, float]] = []
+        self._equity_refresh = None
+        self._entry_sizing_equity: float | None = None
+
+    def bind_equity_refresh(self, callback) -> None:
+        self._equity_refresh = callback
+
+    def _equity_for_sizing(self, now: datetime) -> float:
+        fallback = float(self.risk.equity or self.risk.start_equity or 0.0)
+        if self._equity_refresh is None:
+            return fallback
+        try:
+            refreshed = float(self._equity_refresh(now))
+            if refreshed > 0:
+                return refreshed
+        except Exception:
+            pass
+        return fallback
 
     def request_entry(
         self,
@@ -291,6 +308,7 @@ class SymbolTrader:
         if move_exceeds(bid, ask, day_open, self.params.overextension_pct, swing):
             self._reject("overextension", now)
             return False
+        self._entry_sizing_equity = float(available_capital)
         plan = self.risk.plan_entry(
             ask if side == "long" else bid,
             available_capital,
@@ -459,7 +477,8 @@ class SymbolTrader:
         side = _signal(bid, ask, self.prev_high, self.prev_low, self.rvol, self.day_open, self.params)
         if side is None:
             return False
-        return self.request_entry(side, bid, ask, self.day_open, self.available_cash(), now)
+        capital = self._equity_for_sizing(now)
+        return self.request_entry(side, bid, ask, self.day_open, capital, now)
 
     def _entry_window(self, now: datetime) -> bool:
         tz = ZoneInfo(self.settings.trading_hours.timezone)
@@ -643,8 +662,8 @@ class SymbolTrader:
                 """
                 INSERT INTO trades (
                     trade_id, mode, date, symbol, side, entry_time, entry_price, entry_bid, entry_ask,
-                    qty, slippage_est, params_snapshot_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    qty, slippage_est, params_snapshot_json, entry_sizing_equity
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     self.trade_id,
@@ -659,6 +678,7 @@ class SymbolTrader:
                     self.qty,
                     abs(self.entry_price - (self.entry_ask if self.side == "long" else self.entry_bid)),
                     json.dumps(self.params.__dict__, sort_keys=True),
+                    self._entry_sizing_equity,
                 ),
             )
         finally:

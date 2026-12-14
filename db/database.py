@@ -34,7 +34,14 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
     conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
     conn.execute("PRAGMA foreign_keys=ON")
     _migrate_optimizer_walk(conn)
+    _migrate_trades_sizing_equity(conn)
     return conn
+
+
+def _migrate_trades_sizing_equity(conn: sqlite3.Connection) -> None:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(trades)")}
+    if cols and "entry_sizing_equity" not in cols:
+        conn.execute("ALTER TABLE trades ADD COLUMN entry_sizing_equity REAL")
 
 
 def _migrate_optimizer_walk(conn: sqlite3.Connection) -> None:
