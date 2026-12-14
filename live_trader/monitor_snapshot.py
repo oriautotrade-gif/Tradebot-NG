@@ -168,7 +168,6 @@ def build_dashboard_live_monitor(
     for trader in traders:
         trader.entries_allowed = trader.symbol in watch_set
         _attach_trader_monitor_meta(trader, db_path, settings, day, trader.symbol in watch_set)
-        trader._stop_order_state = _stop_state_for_symbol(trader.symbol, stop_orders, side=trader.side)
         for bar in bars.get(trader.symbol, []):
             trader.note_bar(
                 bar.timestamp,
@@ -185,6 +184,14 @@ def build_dashboard_live_monitor(
         pos = positions_by_symbol.get(trader.symbol)
         if pos is not None:
             trader.apply_broker_position(pos)
+        from live_trader.broker_reconcile import live_stops_for_symbol
+
+        sym_stops = live_stops_for_symbol(client, trader.symbol, trader.side)
+        trader._stop_order_state = _stop_state_for_symbol(
+            trader.symbol,
+            {trader.symbol: sym_stops} if sym_stops else {},
+            side=trader.side,
+        )
     built = [build_symbol_snapshot(trader, risk, now) for trader in traders]
     by_symbol = {item["symbol"]: item for item in built}
     snapshots = [by_symbol[sym] for sym in ordered_symbols if sym in by_symbol]
@@ -224,8 +231,14 @@ def _stop_state_for_symbol(symbol: str, stop_orders: dict[str, list], *, side: s
             "stop_price": stop_price,
             "stop_order_active": True,
             "stop_order_id": str(getattr(order, "id", "") or "") or None,
+            "stop_order_status": str(getattr(order.status, "value", order.status)).lower(),
         }
-    return {"stop_price": None, "stop_order_active": False, "stop_order_id": None}
+    return {
+        "stop_price": None,
+        "stop_order_active": False,
+        "stop_order_id": None,
+        "stop_order_status": None,
+    }
 
 
 def _attach_trader_monitor_meta(trader, db_path: Path, settings, day, on_watchlist: bool) -> None:
@@ -609,7 +622,10 @@ def _exit_panel(trader, local: datetime, *, stop_state: dict | None = None) -> d
     has_broker = stop_active
     panel["stop_management"] = "broker_stop_market"
     if has_broker and stop_price > 0:
-        panel["stop_status"] = f"Stop-market at broker @ {stop_price:.2f}"
+        oid = str(stop_state.get("stop_order_id") or "")
+        suffix = oid[-8:] if len(oid) >= 8 else (oid or "—")
+        st = stop_state.get("stop_order_status") or "accepted"
+        panel["stop_status"] = f"Stop at broker: ${stop_price:.2f} ({suffix}, {st})"
     elif engine_stop > 0 and not has_broker:
         panel["stop_warning"] = (
             f"NO STOP ORDER at broker — engine level {engine_stop:.2f}; resubmit expected if position is open"

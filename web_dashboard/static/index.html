@@ -59,6 +59,11 @@
   </div>
   <main class="p-4">
     <section id="monitor" class="grid md:grid-cols-2 gap-3">
+      <article class="bg-slate-900 rounded p-3 md:col-span-2 border border-slate-800" title="Today's paper and live trades placed by the engine. Backtests are not listed here.">
+        <h2 class="font-semibold mb-2" title="Today's paper and live trades, one row per trade.">Trades</h2>
+        <p class="text-sm text-slate-400 mb-2" title="What this table lists and where backtests are.">Trades the engine placed today (New York date). Open rows are highlighted and reconciled against Alpaca every refresh.</p>
+        <div id="card-trades" class="text-sm text-slate-300 overflow-x-auto" title="Symbol, side, quantity, entry, exit and stop prices, the dollar amounts of the opening and closing fills, profit in dollars and percent, time, and why the trade closed.">Loading</div>
+      </article>
       <article class="bg-slate-900 rounded p-3 md:col-span-2" title="Live quote levels and entry or exit rules from the trading engine. Refreshes every few seconds.">
         <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
           <h2 class="font-semibold" title="Bid, ask, spread, volume, and what must pass before the engine can enter or exit.">Symbol live levels</h2>
@@ -73,11 +78,6 @@
       </article>
       <article class="bg-slate-900 rounded p-3" title="Names chosen for today and their DNA similarity, from 0 to 100. This card does not show profit."><h2 class="font-semibold mb-2" title="Names chosen for today and their DNA similarity, from 0 to 100. This card does not show profit.">Watchlist</h2><div id="card-watchlist" class="text-sm text-slate-300" title="Each name is followed by its DNA similarity score, 0 to 100. Not a profit figure.">Loading</div></article>
       <article class="bg-slate-900 rounded p-3" title="Sum of today's closed paper and live profit in US dollars. Percent uses entry notional and stays blank if any of those trades is missing a quantity."><h2 class="font-semibold mb-2" title="Today's closed paper and live profit in US dollars, then percent of entry notional.">Daily PnL</h2><div id="card-pnl" class="text-sm text-slate-300" title="Dollar profit, then percent of entry price times quantity. Percent is blank when quantity is missing.">Loading</div></article>
-      <article class="bg-slate-900 rounded p-3 md:col-span-2" title="Today's paper and live trades placed by the engine. Backtests are not listed here.">
-        <h2 class="font-semibold mb-2" title="Today's paper and live trades, one row per trade.">Trades</h2>
-        <p class="text-sm text-slate-400 mb-2" title="What this table lists and where backtests are.">Trades the engine placed today (New York date), one row per trade. Open positions from earlier days appear in the Open positions panel above and in the table below when still open.</p>
-        <div id="card-trades" class="text-sm text-slate-300 overflow-x-auto" title="Symbol, side, quantity, entry, exit and stop prices, the dollar amounts of the opening and closing fills, profit in dollars and percent, time, and why the trade closed.">Loading</div>
-      </article>
       <article class="bg-slate-900 rounded p-3 md:col-span-2" title="Session state and the caps that stop new trades. Percents here are limits, not today's profit."><h2 class="font-semibold mb-2" title="Environment, schedule, halt flag, and the risk caps.">Risk</h2><div id="card-risk" class="text-sm text-slate-300" title="paper or live, whether the New York session is open, halt state, daily loss cap in percent of equity, trade count cap, and how many positions may be open at once.">Loading</div></article>
       <article class="bg-slate-900 rounded p-3 md:col-span-2" title="The optimizer walks the similarity list, one stock at a time, including DNA references. It keeps a name when the best day is at least 0.5% of entry notional, otherwise it drops that name and tries the next, until the daily stock limit is filled or the list ends.">
         <h2 class="font-semibold mb-2" title="One row per simulated day. Kept or dropped applies to the stock, from its best day across those days.">Optimizer results</h2>
@@ -295,6 +295,7 @@
       table.appendChild(head);
       rows.forEach((row) => {
         const line = document.createElement("tr");
+        line.className = "text-slate-500 opacity-80";
         const qtyMissing = row.qty == null;
         const opened = nyClock(row.entry_time);
         const closed = nyClock(row.exit_time);
@@ -353,15 +354,17 @@
       table.appendChild(head);
       rows.forEach((row) => {
         const line = document.createElement("tr");
+        line.className = "bg-amber-950/40 border-l-4 border-amber-400";
         const isShort = row.side === "short";
         const upl = row.unrealized_pl_usd;
         const uplPct = row.unrealized_pl_pct;
         const uplText = upl == null ? "—" : ((Number(upl) >= 0 ? "+" : "") + money(upl));
         const uplPctText = uplPct == null ? "—" : (Number(uplPct).toFixed(2) + "%");
         const engStop = row.engine_stop_level;
-        const stopText = row.stop_order_active
-          ? ("Stop-market " + priceText(row.stop_price))
-          : (engStop ? ("NO STOP ORDER at broker (engine " + priceText(engStop) + ")") : "NO STOP ORDER at broker");
+        const stopText = row.stop_display
+          || (row.stop_order_active
+            ? ("Stop at broker " + priceText(row.stop_price))
+            : (engStop ? ("NO STOP ORDER at broker (engine " + priceText(engStop) + ")") : "NO STOP ORDER at broker"));
         const opened = nyClock(row.entry_time);
         const values = [
           [row.symbol, "Paper or live trade."],
@@ -374,13 +377,13 @@
           [uplText, "Live unrealized PnL from Alpaca."],
           [uplPctText, "Live unrealized percent."],
           [opened, "Open time in New York."],
-          ["Still open", "Position is open at the broker."]
+          ["● LIVE OPEN", "Position is open at Alpaca right now."]
         ];
         values.forEach((pair) => {
           const text = pair[0];
           const hint = pair[1];
           const cell = document.createElement("td");
-          cell.className = "pr-3 whitespace-nowrap" + (String(text).indexOf("NO STOP") >= 0 ? " text-red-400 font-semibold" : "");
+          cell.className = "pr-3 whitespace-nowrap font-medium" + (String(text).indexOf("NO STOP") >= 0 ? " text-red-400 font-semibold" : "");
           cell.textContent = text == null ? "" : text;
           cell.title = hint || "";
           line.appendChild(cell);
@@ -402,8 +405,8 @@
       }
       if (open.length) {
         const note = document.createElement("p");
-        note.className = "text-amber-300 mb-2 font-medium";
-        note.textContent = "Still open (" + open.length + ")";
+        note.className = "text-amber-300 mb-2 font-semibold flex items-center gap-2";
+        note.innerHTML = "<span class=\"inline-block w-2 h-2 rounded-full bg-amber-400 animate-pulse\"></span> Still open at broker (" + open.length + ")";
         box.appendChild(note);
         appendOpenTradesTable(box, open);
       }
@@ -658,7 +661,7 @@
         exitBox.appendChild(head);
         if (ex.stop_status) {
           const stat = document.createElement("p");
-          stat.className = "text-emerald-300 text-sm mb-2";
+          stat.className = "text-emerald-300 text-sm mb-2 font-medium";
           stat.textContent = ex.stop_status;
           exitBox.appendChild(stat);
         } else if (ex.stop_warning) {
@@ -666,6 +669,14 @@
           warn.className = "text-red-400 font-semibold mb-2";
           warn.textContent = ex.stop_warning;
           exitBox.appendChild(warn);
+        } else if (ex.stop_order_active && ex.stop_price > 0) {
+          const stat = document.createElement("p");
+          stat.className = "text-emerald-300 text-sm mb-2 font-medium";
+          const oid = String(ex.stop_order_id || "");
+          const suffix = oid.length >= 8 ? oid.slice(-8) : (oid || "—");
+          const st = ex.stop_order_status || "accepted";
+          stat.textContent = "Stop at broker: " + money(ex.stop_price) + " (" + suffix + ", " + st + ")";
+          exitBox.appendChild(stat);
         }
         const stopPhrase = distancePhrase(ref, ex.stop_price, "stop", ex.side);
         if (ex.stop_price > 0) {
@@ -771,6 +782,10 @@
           watchHeading.textContent = "Today's watchlist (" + wlCount + " of max " + maxN + ")";
         }
         renderOpenPositionsTable(data.open_positions || []);
+        try {
+          const trades = await get("/api/trades/today");
+          renderTrades(trades.rows, trades.open_rows);
+        } catch (_tradeErr) {}
         const watchCards = data.watchlist_cards || (data.symbols || []).filter(
           (s) => !data.watchlist || data.watchlist.includes(s.symbol)
         );

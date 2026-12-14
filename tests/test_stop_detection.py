@@ -28,17 +28,19 @@ def test_stop_fields_short_picks_buy_stop():
         _order(side="sell", stop_price=99.0),
         _order(side="buy", stop_price=85.45, oid="buy-stop"),
     ]
-    price, oid, active = _stop_fields(orders, "short")
+    price, oid, active, status = _stop_fields(orders, "short")
     assert active is True
     assert price == 85.45
     assert oid == "buy-stop"
+    assert status == "accepted"
 
 
 def test_stop_fields_no_broker_stop_is_not_active_even_with_engine_level():
-    price, oid, active = _stop_fields([], "long")
+    price, oid, active, status = _stop_fields([], "long")
     assert active is False
     assert price is None
     assert oid is None
+    assert status is None
 
 
 def test_exit_panel_warns_when_engine_stop_but_no_broker():

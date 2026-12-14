@@ -253,6 +253,7 @@ def create_app(
     def trades_today():
         settings = load_settings(app.state.settings_path)
         day = datetime.now(ZoneInfo(settings.trading_hours.timezone)).date().isoformat()
+        _dashboard_reconcile_open_trades(app)
         open_rows = _enrich_open_trades(app, _open_trades(app.state.db_path))
         return {
             "day": day,
@@ -328,9 +329,14 @@ def create_app(
                 from live_trader.engine import connect_broker
 
                 broker, _, _ = connect_broker(settings, environ)
-            payload["open_positions"] = fetch_open_positions(broker, app.state.db_path, settings)
+            open_positions = fetch_open_positions(broker, app.state.db_path, settings)
+            payload["open_positions"] = open_positions
+            from live_trader.monitor_broker_overlay import sync_monitor_cards_with_broker
+
+            sync_monitor_cards_with_broker(payload, open_positions)
         except Exception:
             payload["open_positions"] = []
+        _dashboard_reconcile_open_trades(app)
         return payload
 
     @app.get("/api/live/positions")
@@ -1460,6 +1466,29 @@ def _trades(db_path: Path, mode: str | None, day: str | None) -> list[dict]:
     return loaded
 
 
+def _dashboard_reconcile_open_trades(app: FastAPI) -> None:
+    """Close DB rows when Alpaca is flat; safe to run on every dashboard poll."""
+    try:
+        from datetime import timezone
+        from types import SimpleNamespace
+
+        from live_trader.broker_reconcile import reconcile_missed_exits
+        from live_trader.engine import connect_broker
+
+        settings = load_settings(app.state.settings_path)
+        broker = app.state.broker
+        if broker is None:
+            broker, _, _ = connect_broker(settings, _env(app))
+        engine = SimpleNamespace(
+            db_path=app.state.db_path,
+            log_dir=app.state.log_dir,
+            by_symbol={},
+        )
+        reconcile_missed_exits(broker, engine, datetime.now(timezone.utc))
+    except Exception:
+        pass
+
+
 def _enrich_open_trades(app: FastAPI, rows: list[dict]) -> list[dict]:
     if not rows:
         return rows
@@ -1478,15 +1507,25 @@ def _enrich_open_trades(app: FastAPI, rows: list[dict]) -> list[dict]:
     enriched = []
     for row in rows:
         item = dict(row)
+        sym = str(item.get("symbol", "")).upper()
+        if sym not in live:
+            continue
         item["entry_amount_usd"] = _fill_amount(item.get("qty"), item.get("entry_price"))
-        pos = live.get(str(item.get("symbol", "")).upper())
-        if pos is not None:
-            item["last_price"] = pos.get("last_price")
-            item["unrealized_pl_usd"] = pos.get("unrealized_pl_usd")
-            item["unrealized_pl_pct"] = pos.get("unrealized_pl_pct")
-            if pos.get("stop_price") is not None:
-                item["stop_price"] = pos.get("stop_price")
-            item["stop_order_active"] = pos.get("stop_order_active")
+        pos = live[sym]
+        item["last_price"] = pos.get("last_price")
+        item["unrealized_pl_usd"] = pos.get("unrealized_pl_usd")
+        item["unrealized_pl_pct"] = pos.get("unrealized_pl_pct")
+        item["engine_stop_level"] = pos.get("engine_stop_level")
+        if pos.get("stop_price") is not None:
+            item["stop_price"] = pos.get("stop_price")
+        item["stop_order_active"] = pos.get("stop_order_active")
+        item["stop_order_id"] = pos.get("stop_order_id")
+        item["stop_order_status"] = pos.get("stop_order_status")
+        if item.get("stop_order_active") and item.get("stop_price"):
+            oid = str(item.get("stop_order_id") or "")
+            suffix = oid[-8:] if len(oid) >= 8 else (oid or "—")
+            st = item.get("stop_order_status") or "accepted"
+            item["stop_display"] = f"Stop at broker: ${float(item['stop_price']):.2f} ({suffix}, {st})"
         enriched.append(item)
     return enriched
 

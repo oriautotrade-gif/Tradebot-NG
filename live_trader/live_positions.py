@@ -64,7 +64,7 @@ def _enrich_position(pos, symbol: str, db_path: Path, settings, stop_orders: lis
         upl_pct_display = upl_pct
 
     trade_row, events_stop, params_meta, watch_meta = _db_context(db_path, symbol, settings)
-    stop_price, stop_order_id, stop_active = _stop_fields(stop_orders, side)
+    stop_price, stop_order_id, stop_active, stop_status = _stop_fields(stop_orders, side)
 
     params = params_meta.get("params_obj")
     next_trail = None
@@ -95,6 +95,7 @@ def _enrich_position(pos, symbol: str, db_path: Path, settings, stop_orders: lis
         "engine_stop_level": float(events_stop) if events_stop and events_stop > 0 else None,
         "stop_order_active": stop_active,
         "stop_order_id": stop_order_id,
+        "stop_order_status": stop_status,
         "next_trail_trigger_price": next_trail,
         "trailing_step_pct": trailing_step_pct,
         "trade_id": trade_id,
@@ -111,7 +112,9 @@ def _enrich_position(pos, symbol: str, db_path: Path, settings, stop_orders: lis
     }
 
 
-def _stop_fields(stop_orders: list, side: str | None = None) -> tuple[float | None, str | None, bool]:
+def _stop_fields(
+    stop_orders: list, side: str | None = None
+) -> tuple[float | None, str | None, bool, str | None]:
     stop_orders = _pick_stop_orders(stop_orders, side)
     if stop_orders:
         order = stop_orders[0]
@@ -121,8 +124,9 @@ def _stop_fields(stop_orders: list, side: str | None = None) -> tuple[float | No
         except (TypeError, ValueError):
             stop_price = None
         oid = str(getattr(order, "id", "") or "") or None
-        return stop_price, oid, True
-    return None, None, False
+        status = str(getattr(order.status, "value", order.status)).lower()
+        return stop_price, oid, True, status
+    return None, None, False, None
 
 
 def _pick_stop_orders(stop_orders: list, side: str | None) -> list:
