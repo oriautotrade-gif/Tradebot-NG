@@ -505,6 +505,74 @@ def test_optimize_picks_trial_with_highest_best_day(monkeypatch):
     assert params["trial_best_day_pct"] == pytest.approx(1.1)
 
 
+def test_sim_params_from_mapping_ignores_optimizer_metadata():
+    from optimizer.simulator import SimParams, sim_params_from_mapping
+
+    raw = {
+        "timeframe": "5m",
+        "open_buffer_mins": 5,
+        "overextension_pct": 2.0,
+        "min_rvol": 1.1,
+        "initial_stop_offset_pct": 0.3,
+        "trailing_step_pct": 0.2,
+        "stop_update_delay_sec": 5,
+        "optimizer_objective": "best_day_pct",
+        "trial_best_day_pct": 0.8,
+        "walk_rank": 1,
+    }
+    params = sim_params_from_mapping(raw)
+    assert isinstance(params, SimParams)
+    assert params.timeframe == "5m"
+
+
+def test_session_lanes_accepts_kept_params_with_optimizer_metadata(monkeypatch, tmp_path: Path):
+    from datetime import date
+
+    import pandas as pd
+
+    from optimizer import daily_trainer as dt
+    from optimizer.simulator import SimSession
+
+    day = date(2026, 12, 3)
+    bars = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2026-12-03 09:30", periods=3, freq="min", tz="America/New_York"),
+            "open": [10.0, 10.0, 10.0],
+            "high": [10.5, 10.5, 10.5],
+            "low": [9.5, 9.5, 9.5],
+            "close": [10.0, 10.0, 10.0],
+            "volume": [1000, 1000, 1000],
+        }
+    )
+    quotes = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2026-12-03 09:30", periods=3, freq="min", tz="America/New_York"),
+            "bid": [9.99, 9.99, 9.99],
+            "ask": [10.01, 10.01, 10.01],
+        }
+    )
+    loaded = {("AAA", day): (bars, quotes), ("BBB", day): (bars, quotes)}
+    kept_meta = {
+        "timeframe": "5m",
+        "open_buffer_mins": 5,
+        "overextension_pct": 2.0,
+        "min_rvol": 1.0,
+        "initial_stop_offset_pct": 0.3,
+        "trailing_step_pct": 0.2,
+        "stop_update_delay_sec": 5,
+        "optimizer_objective": "best_day_pct",
+    }
+    monkeypatch.setattr(dt, "simulate_session", lambda *_a, **_k: SimSession([], {}))
+    lanes = dt._session_lanes(
+        loaded,
+        day,
+        [("AAA", kept_meta)],
+        [("BBB", kept_meta)],
+    )
+    assert lanes is not None
+    assert len(lanes) == 2
+
+
 def test_keep_rule_uses_the_best_day_not_the_pooled_replay():
     from datetime import date
     from types import SimpleNamespace

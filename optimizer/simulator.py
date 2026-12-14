@@ -39,6 +39,14 @@ class SimParams:
     stop_update_delay_sec: int
 
 
+def sim_params_from_mapping(params: SimParams | dict) -> SimParams:
+    """Build SimParams from a dict, ignoring optimizer metadata keys."""
+    if isinstance(params, SimParams):
+        return params
+    fields = SimParams.__dataclass_fields__
+    return SimParams(**{key: params[key] for key in fields if key in params})
+
+
 @dataclass(frozen=True)
 class SimPhysics:
     measured_latency_ms: int

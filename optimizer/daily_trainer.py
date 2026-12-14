@@ -31,7 +31,15 @@ from data_engine.screener import (
 from db.database import DEFAULT_DB_PATH, connect
 from optimizer.ai_analyst import Candidate, analyze, params_look_overfit
 from optimizer.run_status import mark_idle, mark_running, write_status
-from optimizer.simulator import SessionLane, SimAccount, SimParams, SimPhysics, persist_backtest, simulate_session
+from optimizer.simulator import (
+    SessionLane,
+    SimAccount,
+    SimParams,
+    SimPhysics,
+    persist_backtest,
+    sim_params_from_mapping,
+    simulate_session,
+)
 from utils.logger import default_log_dir, emit_log
 
 DEBUG_TRIALS = 3
@@ -642,7 +650,7 @@ def _replay_symbol_days(
     physics = SimPhysics.from_settings(settings)
     kept = list(kept or [])
     symbol = symbol.upper()
-    sim_params = SimParams(**_sim_only_params(params_dict))
+    sim_params = sim_params_from_mapping(params_dict)
     loaded = _load_pairs(cache, catalog, [symbol, *[name for name, _ in kept]], days)
     closed: list = []
     outcomes: list[dict] = []
@@ -713,10 +721,12 @@ def _session_lanes(loaded, day, kept, candidates) -> list[SessionLane] | None:
     for symbol, params in kept:
         pair = loaded.get((symbol, day))
         if pair is not None:
-            lanes.append(SessionLane(symbol, pair[0], pair[1], params if isinstance(params, SimParams) else SimParams(**params)))
+            lanes.append(
+                SessionLane(symbol, pair[0], pair[1], sim_params_from_mapping(params))
+            )
     for symbol, params in tried:
         pair = loaded[(symbol, day)]
-        lanes.append(SessionLane(symbol, pair[0], pair[1], params))
+        lanes.append(SessionLane(symbol, pair[0], pair[1], sim_params_from_mapping(params)))
     return lanes
 
 
@@ -770,7 +780,7 @@ def _watchlist_session(cache, catalog, keepers, params_by_symbol, days, settings
     lanes_params = []
     for symbol in keepers:
         try:
-            lanes_params.append((symbol, SimParams(**_sim_only_params(params_by_symbol[symbol]))))
+            lanes_params.append((symbol, sim_params_from_mapping(params_by_symbol[symbol])))
         except (KeyError, TypeError):
             continue
     loaded = _load_pairs(cache, catalog, [symbol for symbol, _ in lanes_params], days)
