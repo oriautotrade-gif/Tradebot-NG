@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import sqlite3
 import secrets
 import subprocess
 import threading
@@ -885,11 +886,16 @@ def _format_elapsed(seconds: float) -> str:
 
 def _optimizer_results(app: FastAPI) -> dict:
     settings = load_settings(app.state.settings_path)
+    rows, summary = _optimizer_rows_with_summary(
+        app.state.db_path, float(settings.min_traded_pnl_pct), settings
+    )
+    replay_n = summary.get("replay_day_count") if summary else None
     return {
         "job": _latest_job(app, "optimizer"),
         "banner": _optimizer_banner(app),
-        "rows": _optimizer_rows(app.state.db_path, float(settings.min_traded_pnl_pct)),
-        "replay_sessions": int(settings.simulation_days_per_stock),
+        "rows": rows,
+        "walk_summary": summary,
+        "replay_sessions": replay_n if replay_n is not None else int(settings.simulation_days_per_stock),
         "replay_setting": "simulation_days_per_stock",
         "keep_floor_pct": float(settings.min_traded_pnl_pct),
     }
@@ -958,13 +964,155 @@ def _walk_rows(chosen: list[tuple]) -> list[dict]:
     return table
 
 
-def _optimizer_rows(db_path: Path, floor_pct: float) -> list[dict]:
-    """One row per stock per simulated day, only for names that cleared the keep floor."""
-    from optimizer.daily_trainer import clears_traded_pnl
+def _latest_walk_id(conn: sqlite3.Connection) -> str | None:
+    run = conn.execute(
+        "SELECT walk_id FROM optimizer_walk_run ORDER BY finished_at DESC LIMIT 1"
+    ).fetchone()
+    if run is not None:
+        return str(run["walk_id"])
+    row = conn.execute(
+        """
+        SELECT params_snapshot_json FROM trades
+        WHERE mode = 'backtest' AND params_snapshot_json LIKE '%walk_id%'
+        ORDER BY rowid DESC LIMIT 50
+        """
+    ).fetchall()
+    ids = []
+    for item in row:
+        snap = _load_json(item["params_snapshot_json"])
+        wid = str(snap.get("walk_id") or "")
+        if wid:
+            ids.append(wid)
+    return max(ids) if ids else None
+
+
+def _max_walk_rank(conn: sqlite3.Connection, walk_id: str) -> int:
+    max_rank = 0
+    rows = conn.execute(
+        """
+        SELECT params_snapshot_json FROM trades
+        WHERE mode = 'backtest' AND params_snapshot_json LIKE ?
+        """,
+        (f"%{walk_id}%",),
+    ).fetchall()
+    for row in rows:
+        snap = _load_json(row["params_snapshot_json"])
+        if str(snap.get("walk_id") or "") != walk_id:
+            continue
+        max_rank = max(max_rank, int(snap.get("walk_rank") or 0))
+    return max_rank
+
+
+def _replay_days_for_backfill(settings) -> list[date]:
+    from optimizer.daily_trainer import _cached_days, _resolve_cache
+
+    day_count = max(1, int(settings.simulation_days_per_stock))
+    cache = _resolve_cache(False)
+    catalog = _cached_days(cache)
+    all_days = sorted({day for days_for_symbol in catalog.values() for day in days_for_symbol})
+    try:
+        from data_engine.downloader import DataDownloader
+
+        engine = DataDownloader(settings_path=DEFAULT_SETTINGS_PATH)
+        return [session.day for session in engine.recent_sessions(day_count)]
+    except (RuntimeError, OSError, ValueError):
+        return all_days[-day_count:] if all_days else []
+
+
+def _rows_from_optimizer_walk_day(conn: sqlite3.Connection, walk_id: str) -> list[dict]:
+    rows = conn.execute(
+        """
+        SELECT walk_rank, symbol, session_date, pnl_pct, pnl_usd, trade_count,
+               is_best_day, kept, reason, params_json
+        FROM optimizer_walk_day
+        WHERE walk_id = ?
+        ORDER BY walk_rank, symbol, session_date
+        """,
+        (walk_id,),
+    ).fetchall()
+    table: list[dict] = []
+    for row in rows:
+        params = _load_json(row["params_json"])
+        item = {
+            "date": str(row["session_date"]),
+            "symbol": str(row["symbol"]),
+            "pnl_usd": row["pnl_usd"],
+            "pnl_pct": row["pnl_pct"],
+            "kept": bool(row["kept"]),
+            "walk_rank": int(row["walk_rank"]),
+            "reason": str(row["reason"] or ""),
+            "is_best_day": bool(row["is_best_day"]),
+            "trade_count": int(row["trade_count"] or 0),
+        }
+        for field in _RESULT_FIELDS:
+            item[field] = params.get(field)
+        item["optimizer_objective"] = params.get("optimizer_objective")
+        item["trial_best_day_pct"] = params.get("trial_best_day_pct")
+        table.append(item)
+    return table
+
+
+def _optimizer_rows_with_summary(
+    db_path: Path, floor_pct: float, settings
+) -> tuple[list[dict], dict | None]:
+    rows = _optimizer_rows(db_path, floor_pct, settings)
+    if not db_path.exists():
+        return rows, None
+    conn = connect(db_path)
+    try:
+        walk_id = _latest_walk_id(conn)
+        if not walk_id:
+            return rows, None
+        run = conn.execute(
+            "SELECT * FROM optimizer_walk_run WHERE walk_id = ?", (walk_id,)
+        ).fetchone()
+        if run is None:
+            return rows, None
+        replay_days = json.loads(run["replay_days_json"] or "[]")
+        return rows, {
+            "walk_id": walk_id,
+            "finished_at": str(run["finished_at"]),
+            "symbols_ranked": int(run["symbols_ranked"]),
+            "symbols_walked": int(run["symbols_walked"]),
+            "trials": int(run["trials"]),
+            "replay_days": replay_days,
+            "replay_day_count": len(replay_days),
+        }
+    finally:
+        conn.close()
+
+
+def _optimizer_rows(db_path: Path, floor_pct: float, settings: Settings | None = None) -> list[dict]:
+    """One row per walked stock per replay session, including days with no trades."""
+    from optimizer.daily_trainer import backfill_walk_day_grid_from_trades, clears_traded_pnl
+
     if not db_path.exists():
         return []
     conn = connect(db_path)
     try:
+        walk_id = _latest_walk_id(conn)
+        if walk_id:
+            grid = conn.execute(
+                "SELECT 1 FROM optimizer_walk_day WHERE walk_id = ? LIMIT 1", (walk_id,)
+            ).fetchone()
+            if grid is None and settings is not None:
+                days = _replay_days_for_backfill(settings)
+                walked = _max_walk_rank(conn, walk_id)
+                if days and walked:
+                    backfill_walk_day_grid_from_trades(
+                        db_path,
+                        walk_id,
+                        days,
+                        ranked_count=walked,
+                        symbols_walked=walked,
+                        trials=int(settings.optimizer_trials),
+                        floor_pct=floor_pct,
+                    )
+            grid = conn.execute(
+                "SELECT 1 FROM optimizer_walk_day WHERE walk_id = ? LIMIT 1", (walk_id,)
+            ).fetchone()
+            if grid is not None:
+                return _rows_from_optimizer_walk_day(conn, walk_id)
         watch = conn.execute(
             "SELECT optimized_params_json FROM daily_watchlist ORDER BY date DESC LIMIT 1"
         ).fetchone()

@@ -862,9 +862,11 @@ def test_optimizer_lists_each_checked_day(tmp_path: Path):
         "trailing_step_pct": 0.2,
         "stop_update_delay_sec": 5,
     }
+    day_good = date(2026, 12, 2)
+    day_flat = date(2026, 12, 3)
     _persist_walk(
         tmp_path / "phase6.db",
-        [date(2026, 12, 2), date(2026, 12, 3)],
+        [day_good, day_flat],
         [
             {
                 "symbol": "BE",
@@ -877,10 +879,20 @@ def test_optimizer_lists_each_checked_day(tmp_path: Path):
             }
         ],
         "walk-days",
+        ranked_count=3,
+        trials=5,
+        floor_pct=0.5,
+        skip_trade_persist=True,
     )
     client = _client(tmp_path, {}, lambda: None)
-    rows = client.get("/api/optimizer/results").json()["rows"]
-    assert rows == []
+    payload = client.get("/api/optimizer/results").json()
+    rows = payload["rows"]
+    assert len(rows) == 2
+    assert {row["date"] for row in rows} == {"2026-12-02", "2026-12-03"}
+    assert all(row["symbol"] == "BE" for row in rows)
+    assert payload["walk_summary"]["replay_day_count"] == 2
+    assert payload["walk_summary"]["symbols_walked"] == 1
+    assert payload["walk_summary"]["symbols_ranked"] == 3
 
 
 def test_pick_stocks_route_accepts_post(tmp_path: Path, monkeypatch):

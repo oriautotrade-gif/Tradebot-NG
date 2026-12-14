@@ -16,6 +16,8 @@ TABLES = (
     "learning_journal",
     "live_monitor_state",
     "symbol_execution_stats",
+    "optimizer_walk_run",
+    "optimizer_walk_day",
 )
 
 

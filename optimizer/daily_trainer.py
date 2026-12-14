@@ -479,7 +479,15 @@ def run_trainer(
 
     keepers, walk = walk_candidates(order, settings.max_daily_stocks, evaluate, keep_floor)
     _apply_fallback_fill(walk, keepers, settings)
-    _persist_walk(db_path, days, walk, walk_id)
+    _persist_walk(
+        db_path,
+        days,
+        walk,
+        walk_id,
+        ranked_count=len(order),
+        trials=trial_count,
+        floor_pct=keep_floor,
+    )
     by_symbol = {row.symbol: row for row in assessed}
     screened = [_hit(by_symbol[symbol]) for symbol in keepers if symbol in by_symbol]
     keepers = [hit.symbol for hit in screened]
@@ -699,32 +707,199 @@ def _watchlist_session(cache, catalog, keepers, params_by_symbol, days, settings
     return summary
 
 
-def _persist_walk(db_path, days: list[date], walk: list[dict], walk_id: str) -> None:
-    """Closed trades only. A day with no fill is not stored as a blank row."""
+def _persist_walk(
+    db_path,
+    days: list[date],
+    walk: list[dict],
+    walk_id: str,
+    *,
+    ranked_count: int = 0,
+    symbols_walked: int | None = None,
+    trials: int = 0,
+    floor_pct: float = 0.5,
+    skip_trade_persist: bool = False,
+) -> None:
+    """Store every replayed session day per walked symbol, including days with no fills."""
     conn = connect(db_path) if db_path is not None else connect()
+    finished = datetime.now(ZoneInfo("UTC")).isoformat()
     try:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO optimizer_walk_run (
+                walk_id, finished_at, replay_days_json, symbols_ranked, symbols_walked, trials
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                walk_id,
+                finished,
+                json.dumps([day.isoformat() for day in days]),
+                int(ranked_count or len(walk)),
+                int(symbols_walked if symbols_walked is not None else len(walk)),
+                int(trials),
+            ),
+        )
         for step in walk:
             snapshot = dict(step["params"])
             snapshot["walk_rank"] = step["rank"]
             snapshot["kept"] = bool(step["kept"])
             snapshot["walk_id"] = walk_id
             snapshot["reason"] = step.get("reason") or ""
+            params_json = json.dumps(snapshot, sort_keys=True)
             by_day: dict[date, list] = {}
             for trade in step.get("trades") or []:
                 by_day.setdefault(trade.day, []).append(trade)
-            ordered = list(days)
-            for day in by_day:
-                if day not in ordered:
-                    ordered.append(day)
-            for day in ordered:
-                day_trades = by_day.get(day, [])
-                if not day_trades:
+            day_pcts: dict[date, float | None] = {}
+            day_usd: dict[date, float] = {}
+            for day in days:
+                trades = by_day.get(day, [])
+                day_pcts[day] = _notional_pct(trades) if trades else None
+                day_usd[day] = sum(float(t.pnl_usd) for t in trades) if trades else 0.0
+            best_pct: float | None = None
+            for pct in day_pcts.values():
+                if pct is None:
                     continue
-                for trade in day_trades:
-                    trade.params_snapshot = dict(snapshot)
-                persist_backtest(conn, day_trades)
+                if best_pct is None or pct > best_pct:
+                    best_pct = pct
+            stock_reason = step.get("reason") or walk_reason(
+                bool(step.get("kept")), step.get("pnl_pct"), floor_pct
+            )
+            for day in days:
+                day_trades = by_day.get(day, [])
+                pct = day_pcts.get(day)
+                is_best = (
+                    best_pct is not None
+                    and pct is not None
+                    and abs(float(pct) - float(best_pct)) < 1e-9
+                )
+                if is_best:
+                    day_reason = stock_reason
+                elif not day_trades:
+                    day_reason = "No closed trades this session."
+                else:
+                    day_reason = ""
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO optimizer_walk_day (
+                        walk_id, walk_rank, symbol, session_date, pnl_pct, pnl_usd,
+                        trade_count, is_best_day, kept, reason, params_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        walk_id,
+                        int(step["rank"]),
+                        str(step["symbol"]),
+                        day.isoformat(),
+                        pct,
+                        day_usd.get(day, 0.0) if day_trades else None,
+                        len(day_trades),
+                        1 if is_best else 0,
+                        1 if step.get("kept") else 0,
+                        day_reason,
+                        params_json,
+                    ),
+                )
+                if day_trades and not skip_trade_persist:
+                    for trade in day_trades:
+                        trade.params_snapshot = dict(snapshot)
+                    persist_backtest(conn, day_trades)
+        conn.commit()
     finally:
         conn.close()
+
+
+def backfill_walk_day_grid_from_trades(
+    db_path,
+    walk_id: str,
+    days: list[date],
+    *,
+    ranked_count: int = 0,
+    symbols_walked: int = 0,
+    trials: int = 0,
+    floor_pct: float = 0.5,
+) -> bool:
+    """Rebuild optimizer_walk_day for an older run that only stored closed trades."""
+    path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
+    conn = connect(path)
+    try:
+        if conn.execute(
+            "SELECT 1 FROM optimizer_walk_day WHERE walk_id = ? LIMIT 1", (walk_id,)
+        ).fetchone():
+            return False
+        trades = conn.execute(
+            """
+            SELECT date, symbol, entry_price, qty, pnl_usd, params_snapshot_json
+            FROM trades
+            WHERE mode = 'backtest' AND exit_time IS NOT NULL
+              AND params_snapshot_json LIKE ?
+            ORDER BY trade_id
+            """,
+            (f"%{walk_id}%",),
+        ).fetchall()
+    finally:
+        conn.close()
+    if not trades:
+        return False
+    from types import SimpleNamespace
+
+    steps: dict[str, dict] = {}
+    max_rank = 0
+    for row in trades:
+        snap = json.loads(row["params_snapshot_json"] or "{}")
+        if str(snap.get("walk_id") or "") != walk_id:
+            continue
+        symbol = str(row["symbol"])
+        rank = int(snap.get("walk_rank") or 0)
+        max_rank = max(max_rank, rank)
+        bucket = steps.get(symbol)
+        if bucket is None:
+            param_keys = (
+                "timeframe",
+                "open_buffer_mins",
+                "overextension_pct",
+                "min_rvol",
+                "initial_stop_offset_pct",
+                "trailing_step_pct",
+                "stop_update_delay_sec",
+                "optimizer_objective",
+                "trial_best_day_pct",
+            )
+            bucket = {
+                "symbol": symbol,
+                "rank": rank,
+                "kept": bool(snap.get("kept")),
+                "reason": snap.get("reason") or "",
+                "pnl_pct": None,
+                "params": {key: snap[key] for key in param_keys if key in snap},
+                "trades": [],
+            }
+            steps[symbol] = bucket
+        day = date.fromisoformat(str(row["date"]))
+        bucket["trades"].append(
+            SimpleNamespace(
+                day=day,
+                pnl_usd=float(row["pnl_usd"] or 0.0),
+                entry_price=row["entry_price"],
+                qty=row["qty"],
+            )
+        )
+    if not steps:
+        return False
+    walk = sorted(steps.values(), key=lambda step: int(step["rank"]))
+    for step in walk:
+        step["pnl_pct"] = _best_day_pct(step["trades"])
+    walked = int(symbols_walked or max_rank or len(walk))
+    _persist_walk(
+        path,
+        days,
+        walk,
+        walk_id,
+        ranked_count=int(ranked_count or walked),
+        symbols_walked=walked,
+        trials=trials,
+        floor_pct=floor_pct,
+        skip_trade_persist=True,
+    )
+    return True
 
 
 def _notional_pct(trades) -> float | None:

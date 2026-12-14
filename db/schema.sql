@@ -84,3 +84,27 @@ CREATE TABLE IF NOT EXISTS symbol_execution_stats (
     execution_reliability_score REAL,
     blacklisted_until TEXT
 );
+
+CREATE TABLE IF NOT EXISTS optimizer_walk_run (
+    walk_id TEXT PRIMARY KEY,
+    finished_at TEXT NOT NULL,
+    replay_days_json TEXT NOT NULL,
+    symbols_ranked INTEGER NOT NULL,
+    symbols_walked INTEGER NOT NULL,
+    trials INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS optimizer_walk_day (
+    walk_id TEXT NOT NULL,
+    walk_rank INTEGER NOT NULL,
+    symbol TEXT NOT NULL,
+    session_date TEXT NOT NULL,
+    pnl_pct REAL,
+    pnl_usd REAL,
+    trade_count INTEGER NOT NULL DEFAULT 0,
+    is_best_day INTEGER NOT NULL DEFAULT 0,
+    kept INTEGER NOT NULL DEFAULT 0,
+    reason TEXT NOT NULL DEFAULT '',
+    params_json TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (walk_id, symbol, session_date)
+);

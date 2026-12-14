@@ -732,9 +732,10 @@
         return;
       }
       const columns = [
-        ["Date", "Simulated session date."],
+        ["Date", "Replay session calendar day."],
         ["Symbol", "Ticker replayed that day."],
-        ["Why", "Kept when this stock's best-day percent was at least 0.5% of that day's entry notional. Dropped when that best day was under 0.5%, with the percent or no closed trade, and the walk tried the next name."],
+        ["Best day", "Yes on the session that had the highest profit percent for this stock. The keep rule uses that best day only."],
+        ["Why", "On the best day: kept or dropped and why. Other days: no closed trades, or leave blank."],
         ["PnL $", "Closed backtest profit in US dollars."],
         ["PnL %", "Profit divided by entry price times share count. Blank when quantity is missing."],
         ["Objective", "Optimizer score name for the chosen trial."],
@@ -749,7 +750,7 @@
       ];
       const table = document.createElement("table");
       table.className = "w-full text-left";
-      table.title = "One row per day checked. Why says whether that stock was kept or dropped, and the 0.5% rule that decided it.";
+      table.title = "One row per stock per replay day. The Best day column marks which session set the keep-or-drop decision.";
       const head = document.createElement("tr");
       columns.forEach(([name, hint]) => {
         const cell = document.createElement("th");
@@ -761,10 +762,12 @@
       table.appendChild(head);
       rows.forEach((row) => {
         const line = document.createElement("tr");
+        if (row.is_best_day) line.classList.add("font-medium");
         const values = [
-          [row.date, "Simulated session date."],
+          [row.date, "Replay session calendar day."],
           [row.symbol, "Ticker."],
-          [row.reason || (row.kept ? "Kept" : "Dropped"), row.reason || "Whether this stock stayed in the traded set."],
+          [row.is_best_day ? "Yes" : "", "Best profit day for this stock (used for keep rule)."],
+          [row.reason || (row.is_best_day && row.kept ? "Kept" : row.is_best_day ? "Dropped" : ""), row.reason || "Keep/drop note on the best day only."],
           [row.pnl_usd == null ? "" : money(row.pnl_usd), "Profit or loss in US dollars."],
           [percentText(row.pnl_pct), row.pnl_pct == null ? "Quantity is missing, so the percent is blank." : "Profit divided by entry notional, in percent."],
           [row.optimizer_objective ?? "", "Optimizer objective used when this parameter set was chosen."],
@@ -842,17 +845,25 @@
         }
         const live = payload.job && (payload.job.state === "running" || payload.job.state === "stalled");
         if (live) return;
-        const dates = [];
-        (payload.rows || []).forEach((row) => {
-          if (row.date && dates.indexOf(row.date) < 0) dates.push(row.date);
-        });
-        dates.sort();
-        const replayN = payload.replay_sessions != null ? payload.replay_sessions : "";
-        const replayKey = payload.replay_setting || "simulation_days_per_stock";
-        const replayLabel = replayN === "" ? "" : replayKey + "=" + replayN + " sessions · ";
+        const summary = payload.walk_summary || {};
+        const replayDays = summary.replay_days && summary.replay_days.length ? summary.replay_days : [];
+        const dates = replayDays.length ? replayDays.slice() : [];
+        if (!dates.length) {
+          (payload.rows || []).forEach((row) => {
+            if (row.date && dates.indexOf(row.date) < 0) dates.push(row.date);
+          });
+          dates.sort();
+        }
+        const walked = summary.symbols_walked != null ? summary.symbols_walked : "";
+        const ranked = summary.symbols_ranked != null ? summary.symbols_ranked : "";
+        const stockLine =
+          walked !== "" && ranked !== ""
+            ? "Stocks: " + walked + " walked of " + ranked + " ranked · "
+            : "";
+        const replayN = summary.replay_day_count != null ? summary.replay_day_count : payload.replay_sessions;
         const daysLine = dates.length
-          ? "Days checked: " + replayLabel + dates.join(", ") + "."
-          : "Days checked: " + (replayN === "" ? "configure " + replayKey + " on DNA + risk." : replayLabel + "no backtest rows yet.");
+          ? stockLine + "Replay days (" + replayN + "): " + dates.join(", ") + "."
+          : stockLine + (replayN ? "Replay days: " + replayN + " configured — no finished walk rows yet." : "Configure simulation_days_per_stock on DNA + risk.");
         document.querySelectorAll("[data-optimizer-days]").forEach((node) => {
           node.textContent = daysLine;
         });
