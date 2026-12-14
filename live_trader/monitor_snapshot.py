@@ -118,29 +118,16 @@ def build_dashboard_live_monitor(
         row_map = {str(r["symbol"]).upper(): {**r, "entries_allowed": True} for r in rows}
     finally:
         conn.close()
-    extra: list[str] = []
     positions_by_symbol: dict[str, object] = {}
     if client is not None:
         try:
             for pos in client.get_all_positions():
                 sym = str(getattr(pos, "symbol", "")).upper()
-                if not sym:
-                    continue
-                positions_by_symbol[sym] = pos
-                if sym not in row_map and sym not in extra:
-                    extra.append(sym)
-                    params_json = _latest_params_json(db_path, sym)
-                    if params_json:
-                        from live_trader.symbol_trader import trade_params_for_engine
-
-                        row_map[sym] = {
-                            "symbol": sym,
-                            "params": trade_params_for_engine(params_json, settings),
-                            "entries_allowed": False,
-                        }
+                if sym:
+                    positions_by_symbol[sym] = pos
         except Exception:
             pass
-    ordered_symbols = list(symbols) + [s for s in extra if s not in symbols]
+    ordered_symbols = list(symbols)
     prepared_rows = [row_map[s] for s in ordered_symbols if s in row_map]
     if not prepared_rows:
         return {

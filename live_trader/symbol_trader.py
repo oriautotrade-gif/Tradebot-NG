@@ -343,6 +343,13 @@ class SymbolTrader:
             elif order_id == self.exit_order_id and self.state == TraderState.EXITING:
                 self.on_exit_fill(price, self.bid, self.ask, now, self._exit_reason)
             return
+        if event in ("rejected", "canceled", "expired") and order_id == self.stop_order_id:
+            if self.state == TraderState.IN_POSITION:
+                self.stop_order_id = None
+                from live_trader.broker_reconcile import ensure_initial_stop
+
+                ensure_initial_stop(self, now, self.log_dir)
+            return
         if event in ("rejected", "canceled", "expired") and order_id == self.entry_order_id:
             if self.state == TraderState.ENTERING:
                 self.state = TraderState.IDLE

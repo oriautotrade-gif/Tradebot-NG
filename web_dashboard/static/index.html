@@ -70,10 +70,6 @@
           <h3 id="live-watchlist-heading" class="text-sm font-semibold text-slate-200 mb-2" title="Names the optimizer saved for today; the engine may enter new trades on these only.">Today's watchlist (max 4)</h3>
           <div id="live-monitor-watchlist" class="flex flex-col gap-3"></div>
         </div>
-        <div id="live-carried-section" class="hidden">
-          <h3 class="text-sm font-semibold text-amber-300 mb-2" title="Open positions from earlier sessions that are not on today's four-name watchlist.">Carried open position — not on today's watchlist, no new entries</h3>
-          <div id="live-monitor-carried" class="flex flex-col gap-3"></div>
-        </div>
       </article>
       <article class="bg-slate-900 rounded p-3" title="Names chosen for today and their DNA similarity, from 0 to 100. This card does not show profit."><h2 class="font-semibold mb-2" title="Names chosen for today and their DNA similarity, from 0 to 100. This card does not show profit.">Watchlist</h2><div id="card-watchlist" class="text-sm text-slate-300" title="Each name is followed by its DNA similarity score, 0 to 100. Not a profit figure.">Loading</div></article>
       <article class="bg-slate-900 rounded p-3" title="Sum of today's closed paper and live profit in US dollars. Percent uses entry notional and stays blank if any of those trades is missing a quantity."><h2 class="font-semibold mb-2" title="Today's closed paper and live profit in US dollars, then percent of entry notional.">Daily PnL</h2><div id="card-pnl" class="text-sm text-slate-300" title="Dollar profit, then percent of entry price times quantity. Percent is blank when quantity is missing.">Loading</div></article>
@@ -669,8 +665,6 @@
     }
     async function loadLiveMonitor() {
       const watchBox = document.getElementById("live-monitor-watchlist");
-      const carriedBox = document.getElementById("live-monitor-carried");
-      const carriedSection = document.getElementById("live-carried-section");
       const watchHeading = document.getElementById("live-watchlist-heading");
       const meta = document.getElementById("live-monitor-meta");
       const banner = document.getElementById("live-monitor-banner");
@@ -701,25 +695,15 @@
         }
         renderOpenPositionsTable(data.open_positions || []);
         const watchCards = data.watchlist_cards || (data.symbols || []).filter(
-          (s) => s.panel !== "carried_position" && (!data.watchlist || data.watchlist.includes(s.symbol))
-        );
-        const carriedCards = data.carried_cards || (data.symbols || []).filter(
-          (s) => s.panel === "carried_position" || (data.watchlist && !data.watchlist.includes(s.symbol))
+          (s) => !data.watchlist || data.watchlist.includes(s.symbol)
         );
         watchBox.innerHTML = "";
-        carriedBox.innerHTML = "";
         if (!watchCards.length) {
           watchBox.textContent = data.watchlist && data.watchlist.length
             ? "Waiting for levels…"
             : "No symbols on today's watchlist.";
         } else {
           watchCards.forEach((sym) => watchBox.appendChild(renderLiveSymbolCard(sym)));
-        }
-        if (carriedCards.length) {
-          carriedSection.classList.remove("hidden");
-          carriedCards.forEach((sym) => carriedBox.appendChild(renderLiveSymbolCard(sym)));
-        } else if (carriedSection) {
-          carriedSection.classList.add("hidden");
         }
       } catch (error) {
         meta.textContent = "Live monitor failed to load";

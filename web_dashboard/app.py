@@ -316,6 +316,7 @@ def create_app(
             settings.max_daily_stocks,
         )
         payload.update(parts)
+        payload["carried_cards"] = []
         payload["watchlist_count"] = len(symbols)
         try:
             environ = _env(app)
