@@ -594,6 +594,15 @@ def _exit_panel(trader, local: datetime, *, stop_state: dict | None = None) -> d
         panel["unrealized_pl_usd"] = float(upl)
     if upl_pct is not None:
         panel["unrealized_pl_pct"] = float(upl_pct) * 100.0 if abs(float(upl_pct)) <= 1.5 else float(upl_pct)
-    if not stop_active:
-        panel["stop_warning"] = "NO STOP ORDER at broker"
+    engine_stop = float(trader.stop_price or 0.0)
+    has_broker = stop_active or bool(getattr(trader, "stop_order_id", None))
+    panel["stop_management"] = "broker_stop_market"
+    if has_broker:
+        panel["stop_status"] = f"Stop-market at broker @ {stop_price:.2f}"
+    elif engine_stop > 0:
+        panel["stop_status"] = f"Engine stop level {engine_stop:.2f} (stop-market placed on entry/trail)"
+    elif trader.pending_stop is not None:
+        panel["stop_status"] = f"Stop update pending @ {float(trader.pending_stop):.2f}"
+    else:
+        panel["stop_warning"] = "No stop price tracked — check engine and broker"
     return panel

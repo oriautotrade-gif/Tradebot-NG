@@ -152,9 +152,6 @@ def audit_positions_and_stops(client, engine, now: datetime) -> None:
                 context={"qty": qty_raw},
                 log_dir=log_dir,
             )
-            trader = engine.by_symbol.get(sym)
-            if trader is not None and trader.state == TraderState.IN_POSITION:
-                ensure_initial_stop(trader, now, log_dir)
 
 
 def reconcile_on_startup(client, engine, now: datetime) -> None:
@@ -172,14 +169,20 @@ def reconcile_on_startup(client, engine, now: datetime) -> None:
             log_dir=log_dir,
         )
         return
+    stops = open_stop_orders(client)
     for pos in positions:
         sym = str(getattr(pos, "symbol", "")).upper()
         trader = engine.by_symbol.get(sym)
         if trader is None:
             continue
         trader.apply_broker_position(pos)
-        cancel_open_orders_for_symbol(client, sym)
-        ensure_initial_stop(trader, now, log_dir)
+        sym_stops = stops.get(sym, [])
+        if sym_stops:
+            order = sym_stops[0]
+            trader.stop_order_id = str(getattr(order, "id", "") or "") or trader.stop_order_id
+            price = getattr(order, "stop_price", None)
+            if price is not None:
+                trader.stop_price = float(price)
     audit_positions_and_stops(client, engine, now)
     emit_log(
         "live_trader",

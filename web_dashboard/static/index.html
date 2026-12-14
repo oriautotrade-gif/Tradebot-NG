@@ -236,10 +236,15 @@
       session_flat_1555: "Closed at 15:55 New York",
       emergency_stop: "Emergency stop",
       profit_target: "Daily profit target reached",
-      max_daily_loss: "Daily loss limit reached"
+      max_daily_loss: "Daily loss limit reached",
+      manual_cover: "Manual cover (carried position)"
     };
     function closeReason(row) {
       if (!row.exit_time) return "Still open";
+      if (row.carried_close && row.opened_on) {
+        return "Carried — opened " + row.opened_on + ", closed today: "
+          + (CLOSE_REASONS[row.exit_reason] || row.exit_reason || "Closed");
+      }
       return CLOSE_REASONS[row.exit_reason] || row.exit_reason || "Closed";
     }
     function nyClock(value) {
@@ -353,9 +358,9 @@
         const uplPct = row.unrealized_pl_pct;
         const uplText = upl == null ? "—" : ((Number(upl) >= 0 ? "+" : "") + money(upl));
         const uplPctText = uplPct == null ? "—" : (Number(uplPct).toFixed(2) + "%");
-        const stopText = row.stop_order_active === false
-          ? "NO STOP ORDER"
-          : priceText(row.stop_price);
+        const stopText = row.stop_order_active
+          ? ("Stop-market " + priceText(row.stop_price))
+          : (row.stop_price ? ("Level " + priceText(row.stop_price)) : "—");
         const opened = nyClock(row.entry_time);
         const values = [
           [row.symbol, "Paper or live trade."],
@@ -363,7 +368,7 @@
           [row.qty, "Share count."],
           [priceText(row.entry_price), "Entry price."],
           [priceText(row.last_price), "Current market price."],
-          [stopText, row.stop_order_active === false ? "No working stop at the broker." : "Stop-market order price."],
+          [stopText, row.stop_order_active ? "Protective stop-market order at Alpaca." : "Engine stop level from the trade log if the broker snapshot is stale."],
           fillAmount(isShort ? "Sold" : "Bought", row.qty, row.entry_price, row.entry_amount_usd),
           [uplText, "Live unrealized PnL from Alpaca."],
           [uplPctText, "Live unrealized percent."],
@@ -650,14 +655,19 @@
         }
         head.textContent = posLine;
         exitBox.appendChild(head);
-        if (ex.stop_warning || ex.stop_order_active === false) {
+        if (ex.stop_status) {
+          const stat = document.createElement("p");
+          stat.className = "text-emerald-300 text-sm mb-2";
+          stat.textContent = ex.stop_status;
+          exitBox.appendChild(stat);
+        } else if (ex.stop_warning) {
           const warn = document.createElement("p");
           warn.className = "text-red-400 font-semibold mb-2";
-          warn.textContent = ex.stop_warning || "NO STOP ORDER at broker";
+          warn.textContent = ex.stop_warning;
           exitBox.appendChild(warn);
         }
         const stopPhrase = distancePhrase(ref, ex.stop_price, "stop", ex.side);
-        if (ex.stop_order_active !== false && ex.stop_price > 0) {
+        if (ex.stop_price > 0) {
           exitBox.appendChild(renderLevelLine(
             "Stop now",
             ex.stop_price,
@@ -715,8 +725,8 @@
             + (row.unrealized_pl_pct != null ? " (" + Number(row.unrealized_pl_pct).toFixed(2) + "%)" : ""))
           : "—";
         const stop = row.stop_order_active
-          ? money(row.stop_price)
-          : "<span class=\"text-red-400 font-semibold\">NO STOP ORDER</span>";
+          ? ("Stop-market " + money(row.stop_price))
+          : (row.stop_price ? ("Level " + money(row.stop_price)) : "—");
         const wl = row.on_watchlist_today ? "Yes" : "No — carried";
         tr.innerHTML = "<td>" + row.symbol + "</td><td>" + row.side + "</td><td>" + row.qty
           + "</td><td>" + money(row.entry_price) + "</td><td>" + money(row.last_price)
@@ -862,8 +872,18 @@
       banner.textContent = live ? "LIVE" : "PAPER";
       banner.title = live ? "LIVE: orders go to the real brokerage account." : "PAPER: orders are simulated. No real money moves.";
       banner.className = live ? "px-3 py-1 rounded font-semibold bg-red-700" : "px-3 py-1 rounded font-semibold bg-amber-500 text-slate-950";
-      const pnlLine = pnlText(status.daily_pnl_usd, status.daily_pnl_pct);
+      let pnlLine = pnlText(status.daily_pnl_usd, status.daily_pnl_pct);
+      const realized = status.daily_realized_usd;
+      const unrealized = status.daily_unrealized_usd;
+      if (realized != null || unrealized != null) {
+        const r = Number(realized || 0);
+        const u = Number(unrealized || 0);
+        pnlLine = money(status.daily_pnl_usd) + " (realized " + money(r) + " + open " + money(u) + ")";
+        const pct = percentText(status.daily_pnl_pct);
+        if (pct) pnlLine += " · " + pct + " on today's exits";
+      }
       document.getElementById("pnl").textContent = pnlLine;
+      document.getElementById("pnl").title = "Today's total: realized on trades closed today (New York date) plus unrealized on open positions at Alpaca.";
       document.getElementById("cash").textContent = status.cash_usd == null ? "unavailable" : money(status.cash_usd);
       renderStatusLights(status);
       paintAlertBanner(status.alert_banner);

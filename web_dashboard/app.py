@@ -103,7 +103,7 @@ def create_app(
     def status():
         settings = load_settings(app.state.settings_path)
         now = datetime.now(ZoneInfo(settings.trading_hours.timezone))
-        pnl, percent = _daily_pnl(app.state.db_path, now.date())
+        pnl, percent, pnl_parts = _daily_pnl(app.state.db_path, now.date(), app)
         halted = app.state.halt_path.exists()
         snapshot = _paper_snapshot(app)
         engine = _engine_state(app)
@@ -127,6 +127,8 @@ def create_app(
             "trading_environment": settings.trading_environment,
             "daily_pnl_usd": pnl,
             "daily_pnl_pct": percent,
+            "daily_realized_usd": pnl_parts.get("realized_usd"),
+            "daily_unrealized_usd": pnl_parts.get("unrealized_usd"),
             "cash_usd": snapshot["cash_usd"],
             "alpaca": "connected" if snapshot["alpaca_connected"] else "unavailable",
             "engine": engine,
@@ -1333,18 +1335,35 @@ def pnl_percent(pnl, entry, qty) -> float | None:
     return float(pnl) / notional * 100.0
 
 
-def _daily_pnl(db_path: Path, day: date) -> tuple[float, float | None]:
+def _daily_pnl(db_path: Path, day: date, app: FastAPI | None = None) -> tuple[float, float | None, dict]:
+    """Realized on NY exit date plus open unrealized from Alpaca."""
+    realized_usd, realized_pct = _realized_pnl_exit_day(db_path, day)
+    unrealized_usd = _unrealized_pnl_alpaca(app) if app is not None else 0.0
+    total = realized_usd + unrealized_usd
+    parts = {"realized_usd": realized_usd, "unrealized_usd": unrealized_usd}
+    if realized_pct is None and total == unrealized_usd:
+        return total, None, parts
+    if realized_pct is not None and unrealized_usd == 0:
+        return total, realized_pct, parts
+    return total, realized_pct, parts
+
+
+def _realized_pnl_exit_day(db_path: Path, day: date) -> tuple[float, float | None]:
     if not db_path.exists():
         return 0.0, None
+    prefix = day.isoformat()
     conn = connect(db_path)
     try:
         rows = conn.execute(
             """
-            SELECT pnl_usd, entry_price, qty
+            SELECT pnl_usd, entry_price, qty, exit_time, date, symbol, exit_reason
             FROM trades
-            WHERE date = ? AND mode IN ('paper', 'live') AND exit_time IS NOT NULL
+            WHERE mode IN ('paper', 'live')
+              AND exit_time IS NOT NULL
+              AND substr(exit_time, 1, 10) = ?
+            ORDER BY exit_time DESC
             """,
-            (day.isoformat(),),
+            (prefix,),
         ).fetchall()
     finally:
         conn.close()
@@ -1361,6 +1380,23 @@ def _daily_pnl(db_path: Path, day: date) -> tuple[float, float | None]:
     if missing or notional == 0:
         return dollars, None
     return dollars, dollars / notional * 100.0
+
+
+def _unrealized_pnl_alpaca(app: FastAPI) -> float:
+    try:
+        snapshot = _paper_snapshot(app)
+        if not snapshot.get("alpaca_connected"):
+            return 0.0
+        settings = load_settings(app.state.settings_path)
+        from live_trader.live_positions import fetch_open_positions
+
+        broker = app.state.account
+        if broker is None:
+            return 0.0
+        rows = fetch_open_positions(broker, app.state.db_path, settings)
+        return sum(float(row.get("unrealized_pl_usd") or 0.0) for row in rows)
+    except Exception:
+        return 0.0
 
 
 def _watchdog(log_dir: Path, halted: bool) -> str:
@@ -1495,7 +1531,8 @@ def _session_trades(db_path: Path, day: str) -> list[dict]:
                        ORDER BY e.id DESC LIMIT 1
                    ) AS stop_price
             FROM trades t
-            WHERE t.date = ? AND t.exit_time IS NOT NULL AND t.mode IN ('paper', 'live')
+            WHERE t.exit_time IS NOT NULL AND t.mode IN ('paper', 'live')
+              AND substr(t.exit_time, 1, 10) = ?
             ORDER BY COALESCE(t.entry_time, t.date) DESC
             """,
             (day,),
@@ -1508,6 +1545,11 @@ def _session_trades(db_path: Path, day: str) -> list[dict]:
         item["pnl_on_notional_pct"] = pnl_percent(item.get("pnl_usd"), item.get("entry_price"), item.get("qty"))
         item["entry_amount_usd"] = _fill_amount(item.get("qty"), item.get("entry_price"))
         item["exit_amount_usd"] = _fill_amount(item.get("qty"), item.get("exit_price"))
+        entry_day = str(item.get("date") or "")[:10]
+        exit_day = str(item.get("exit_time") or "")[:10]
+        if entry_day and exit_day and entry_day != exit_day:
+            item["carried_close"] = True
+            item["opened_on"] = entry_day
         loaded.append(item)
     return loaded
 
