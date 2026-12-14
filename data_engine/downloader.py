@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass, field
+from typing import Callable
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -28,6 +30,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CACHE_DIR = PROJECT_ROOT / "data_cache"
 CACHE_RETENTION_DAYS = 30
 QUOTE_CHUNK_MINUTES = 5
+QUOTE_REQUEST_TIMEOUT_SEC = 90.0
+PREFETCH_SYMBOL_TIMEOUT_SEC = 12 * 60
 BARS_SUFFIX = "_bars.parquet"
 QUOTES_SUFFIX = "_quotes_1s.parquet"
 PICK_QUOTES_SUFFIX = "_quotes_pick.parquet"
@@ -103,12 +107,16 @@ class DataDownloader:
         trading_client: object | None = None,
         feed: DataFeed | None = None,
         retry_sleep: float = 1.0,
+        on_quote_chunk: Callable[[str, date, int, int], None] | None = None,
+        quote_request_timeout_sec: float = QUOTE_REQUEST_TIMEOUT_SEC,
     ) -> None:
         self.cache_dir = Path(cache_dir) if cache_dir is not None else DEFAULT_CACHE_DIR
         self.settings_path = Path(settings_path) if settings_path is not None else DEFAULT_SETTINGS_PATH
         self.settings: Settings = load_settings(self.settings_path)
         self.log_dir = Path(log_dir) if log_dir is not None else default_log_dir()
         self.retry_sleep = retry_sleep
+        self.on_quote_chunk = on_quote_chunk
+        self.quote_request_timeout_sec = quote_request_timeout_sec
         self.api_calls = 0
         self._key = ""
         self._secret = ""
@@ -283,7 +291,14 @@ class DataDownloader:
 
     def _fetch_quotes(self, symbol: str, session: Session) -> pd.DataFrame:
         parts: list[pd.DataFrame] = []
-        for start, end in _chunks(session.start, session.end, QUOTE_CHUNK_MINUTES):
+        windows = list(_chunks(session.start, session.end, QUOTE_CHUNK_MINUTES))
+        total = len(windows)
+        for index, (start, end) in enumerate(windows, start=1):
+            if self.on_quote_chunk is not None:
+                try:
+                    self.on_quote_chunk(symbol.upper(), session.day, index, total)
+                except Exception:
+                    pass
             raw = self._call(
                 symbol,
                 "quotes",
@@ -334,10 +349,20 @@ class DataDownloader:
 
     def _call(self, symbol: str, label: str, fn):
         delay = self.retry_sleep
+        timeout = self.quote_request_timeout_sec if label == "quotes" else None
         for attempt in range(4):
             started = time.perf_counter()
             try:
-                result = fn()
+                result = self._invoke(fn, timeout)
+            except FuturesTimeoutError:
+                latency_ms = (time.perf_counter() - started) * 1000
+                if attempt < 3:
+                    self._log(symbol, "WARNING", f"alpaca {label} request timed out", latency_ms)
+                    time.sleep(delay)
+                    delay *= 2
+                    continue
+                self._log(symbol, "ERROR", f"alpaca {label} request timed out", latency_ms)
+                raise RuntimeError(f"alpaca {label} timed out after {self.quote_request_timeout_sec}s") from None
             except APIError as exc:
                 latency_ms = (time.perf_counter() - started) * 1000
                 status = exc.status_code
@@ -363,6 +388,13 @@ class DataDownloader:
                 self._log(symbol, "INFO", f"alpaca {label}", latency_ms)
                 return result
         raise RuntimeError(f"alpaca {label} retries exhausted")
+
+    def _invoke(self, fn, timeout: float | None):
+        if timeout is None or timeout <= 0:
+            return fn()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(fn)
+            return future.result(timeout=timeout)
 
     def _log(self, symbol: str, level: str, message: str, latency_ms: float) -> None:
         emit_log(

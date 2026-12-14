@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 STATIC = Path(__file__).resolve().parent / "static"
 LOG_DIR = ROOT / "logs"
 OPTIMIZER_STALL_SEC = 120
+OPTIMIZER_QUOTES_STALL_SEC = 900
 LOG_NAMES = (
     "live_trader.log",
     "errors_and_alerts.log",
@@ -536,7 +537,11 @@ def _job_view(job: dict) -> dict:
     started = float(job.get("started_at") or now)
     heartbeat = float(job.get("heartbeat_at") or started)
     state = job["state"]
-    if state == "running" and now - heartbeat > OPTIMIZER_STALL_SEC:
+    stall_limit = OPTIMIZER_STALL_SEC
+    progress = job.get("progress") or {}
+    if str(progress.get("phase") or "") == "quotes":
+        stall_limit = OPTIMIZER_QUOTES_STALL_SEC
+    if state == "running" and now - heartbeat > stall_limit:
         state = "stalled"
     return {
         "id": job["id"],

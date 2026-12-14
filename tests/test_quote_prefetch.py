@@ -26,15 +26,12 @@ def test_prefetch_calls_ensure_per_symbol():
     engine = MagicMock()
     engine.retry_sleep = 0
     engine.session_for_day.side_effect = lambda day: MagicMock(day=day)
-    engine.ensure.return_value = MagicMock(fetched=[], cached=[])
+    engine.ensure_symbol_day.return_value = MagicMock(fetched=[], cached=[])
     engine.cached_dates.return_value = {date(2026, 12, 4), date(2026, 12, 7)}
     days = [date(2026, 12, 4), date(2026, 12, 7)]
     gaps = _ensure_ranked_replay_tape(engine, ["ANT", "SNDK"], days, None, None)
     assert gaps == {}
-    assert engine.ensure.call_count == 2
-    assert [call.args[0] for call in engine.ensure.call_args_list] == [["ANT"], ["SNDK"]]
-    shared_sessions = engine.ensure.call_args_list[0].args[1]
-    assert engine.ensure.call_args_list[1].args[1] is shared_sessions
+    assert engine.ensure_symbol_day.call_count == 4
 
 
 def test_prefetch_records_gaps_when_quotes_stay_missing():
@@ -59,8 +56,9 @@ def test_run_trainer_prefetches_before_walk(tmp_path: Path, monkeypatch):
     engine.retry_sleep = 0
     engine.recent_sessions.return_value = [MagicMock(day=date(2026, 12, 9))]
     engine.session_for_day.side_effect = lambda day: MagicMock(day=day)
-    engine.ensure.return_value = MagicMock(fetched=[], cached=[])
+    engine.ensure_symbol_day.return_value = MagicMock(fetched=[], cached=[])
     engine.cached_dates.return_value = {date(2026, 12, 9)}
+    engine.on_quote_chunk = None
 
     monkeypatch.setattr(dl, "DataDownloader", lambda **_: engine)
 
@@ -96,4 +94,4 @@ def test_run_trainer_prefetches_before_walk(tmp_path: Path, monkeypatch):
         log_dir=log,
         trials=1,
     )
-    engine.ensure.assert_called_once()
+    engine.ensure_symbol_day.assert_called_once()

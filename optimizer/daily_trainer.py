@@ -18,7 +18,7 @@ import pandas as pd
 from zoneinfo import ZoneInfo
 
 from config.config_manager import DEFAULT_SETTINGS_PATH, Settings, load_settings
-from data_engine.downloader import DEFAULT_CACHE_DIR
+from data_engine.downloader import DEFAULT_CACHE_DIR, PREFETCH_SYMBOL_TIMEOUT_SEC
 from data_engine.metrics import metrics_for_symbol
 from data_engine.screener import (
     ScreenHit,
@@ -111,43 +111,79 @@ def _ensure_ranked_replay_tape(
     retries: int = 2,
 ) -> dict[str, list[date]]:
     """Download 1s quote tape for every ranked name before the optimizer walk."""
-    sessions = [engine.session_for_day(day) for day in replay_days]
     gaps: dict[str, list[date]] = {}
     total = len(symbols) * len(replay_days)
     done = 0
+    def _quote_chunk_progress(sym: str, day: date, chunk: int, chunks: int) -> None:
+        _report_quotes(
+            on_progress,
+            finished=done,
+            total=total,
+            symbol=sym,
+            day=day,
+        )
+        write_status(
+            log_dir,
+            running=True,
+            phase="quotes",
+            symbol=sym,
+            day=day.isoformat(),
+            quote_chunk=chunk,
+            quote_chunks=chunks,
+            stock_index=done,
+            stock_total=total,
+        )
+
+    engine.on_quote_chunk = _quote_chunk_progress
     for symbol in symbols:
         name = symbol.upper()
         _report_quotes(on_progress, finished=done, total=total, symbol=name)
+        symbol_started = time.perf_counter()
         last_error = ""
-        for attempt in range(retries + 1):
-            try:
-                report = engine.ensure([name], sessions)
-                emit_log(
-                    "optimizer",
-                    "INFO",
-                    "replay tape prefetch",
-                    symbol=name,
-                    context={
-                        "fetched": [f"{s}:{d.isoformat()}" for s, d in report.fetched],
-                        "cached": [f"{s}:{d.isoformat()}" for s, d in report.cached],
-                        "attempt": attempt + 1,
-                    },
-                    log_dir=log_dir,
-                )
-                break
-            except Exception as exc:
-                last_error = str(exc)
+        for day in replay_days:
+            if time.perf_counter() - symbol_started > PREFETCH_SYMBOL_TIMEOUT_SEC:
+                last_error = f"prefetch capped at {PREFETCH_SYMBOL_TIMEOUT_SEC}s for {name}"
                 emit_log(
                     "optimizer",
                     "ERROR",
-                    "replay tape prefetch failed",
+                    "replay tape prefetch time cap — skipping remaining days",
                     symbol=name,
-                    context={"attempt": attempt + 1, "error": last_error},
+                    context={"day": day.isoformat(), "cap_sec": PREFETCH_SYMBOL_TIMEOUT_SEC},
                     log_dir=log_dir,
                 )
-                if attempt < retries:
-                    time.sleep(engine.retry_sleep)
-        for day in replay_days:
+                for skipped in replay_days[replay_days.index(day) :]:
+                    gaps.setdefault(name, []).append(skipped)
+                break
+            for attempt in range(retries + 1):
+                try:
+                    report = engine.ensure_symbol_day(name, day)
+                    emit_log(
+                        "optimizer",
+                        "INFO",
+                        "replay tape prefetch day",
+                        symbol=name,
+                        context={
+                            "day": day.isoformat(),
+                            "fetched": [f"{s}:{d.isoformat()}" for s, d in report.fetched],
+                            "cached": [f"{s}:{d.isoformat()}" for s, d in report.cached],
+                            "attempt": attempt + 1,
+                        },
+                        log_dir=log_dir,
+                    )
+                    last_error = ""
+                    break
+                except Exception as exc:
+                    last_error = str(exc)
+                    emit_log(
+                        "optimizer",
+                        "ERROR",
+                        "replay tape prefetch failed",
+                        symbol=name,
+                        context={"day": day.isoformat(), "attempt": attempt + 1, "error": last_error},
+                        log_dir=log_dir,
+                    )
+                    if attempt < retries:
+                        time.sleep(engine.retry_sleep)
             done += 1
             _report_quotes(on_progress, finished=done, total=total, symbol=name, day=day)
             if day not in engine.cached_dates(name, "quotes_1s"):
