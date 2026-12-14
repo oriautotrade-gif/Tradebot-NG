@@ -144,6 +144,7 @@ def create_app(
             "max_concurrent_positions": settings.max_concurrent_positions,
             "watchlist_count": listed,
             "alert_banner": alert,
+            "open_positions": list(snapshot.get("positions") or []),
         }
 
     @app.get("/api/settings")
@@ -240,6 +241,19 @@ def create_app(
         if app.state.broker is not None:
             closed = _flatten_positions(app.state.broker)
         return {"halted": True, "closed": closed}
+
+    @app.post("/api/engine/restart")
+    def restart_engine():
+        snapshot = _paper_snapshot(app)
+        positions = list(snapshot.get("positions") or [])
+        outcome = _invoke_engine_restart(app)
+        return {
+            "ok": bool(outcome.get("ok")),
+            "error": outcome.get("error"),
+            "open_position_count": len(positions),
+            "open_positions": positions,
+            "engine": _engine_state(app),
+        }
 
     @app.get("/api/watchlist")
     def watchlist(day: str | None = None):
@@ -605,8 +619,40 @@ def _merge_settings(current: Settings, patch: dict) -> Settings:
         raise HTTPException(status_code=422, detail=json.loads(exc.json())) from exc
 
 
-def _restart_engine() -> None:
-    subprocess.run(["systemctl", "restart", "trading-engine.service"], check=False)
+def _restart_engine() -> dict[str, object]:
+    return _systemd_restart(ENGINE_UNIT)
+
+
+def _invoke_engine_restart(app: FastAPI) -> dict[str, object]:
+    restarter = app.state.restarter
+    try:
+        outcome = restarter()
+    except Exception as exc:
+        return {"ok": False, "error": type(exc).__name__}
+    if outcome is None:
+        return {"ok": True}
+    if isinstance(outcome, dict):
+        return outcome
+    return {"ok": bool(outcome)}
+
+
+def _systemd_restart(unit: str, *, timeout: float = 45.0) -> dict[str, object]:
+    try:
+        result = subprocess.run(
+            ["systemctl", "restart", unit],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": type(exc).__name__}
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        if not detail:
+            detail = f"systemctl exit {result.returncode}"
+        return {"ok": False, "error": detail}
+    return {"ok": True}
 
 
 def _start_job(app: FastAPI, kind: str, fn) -> str:

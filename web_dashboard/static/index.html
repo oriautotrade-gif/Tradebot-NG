@@ -42,9 +42,12 @@
       <div class="text-xs text-slate-400" title="Alpaca paper account connection.">Alpaca</div>
       <div id="alpaca-state" class="text-lg font-semibold" title="connected means the paper account answered. unavailable means it did not, or the paper keys are missing.">…</div>
     </div>
-    <div class="min-w-28" title="The trading engine process on this server (systemd trading-engine). This page is served by the dashboard, a separate process.">
+    <div class="min-w-28 flex flex-col gap-1" title="The trading engine process on this server (systemd trading-engine). This page is served by the dashboard, a separate process.">
       <div class="text-xs text-slate-400" title="Trading engine process on the server.">Server</div>
-      <div id="engine-state" class="text-lg font-semibold" title="Engine up means the trading-engine process is running. Engine down means it is stopped.">…</div>
+      <div class="flex flex-wrap items-center gap-2">
+        <div id="engine-state" class="text-lg font-semibold" title="Engine up means the trading-engine process is running. Engine down means it is stopped.">…</div>
+        <button id="restart-engine" type="button" class="text-sm px-2 py-1 rounded bg-slate-700 hover:bg-slate-600 border border-slate-600 font-medium" title="Restart systemd trading-engine after deploy or config changes. Does not cancel broker stop orders.">Restart engine</button>
+      </div>
     </div>
     <div class="flex-1 min-w-48" title="What the engine can do right now, from the engine process, the emergency stop, and the Alpaca market clock.">
       <div class="text-xs text-slate-400" title="Trading status right now.">Trading</div>
@@ -831,9 +834,11 @@
         const alpaca = status.alpaca === "connected" ? "connected" : "unavailable";
         setLight("alpaca-state", alpaca, alpaca === "connected" ? "good" : "bad",
           alpaca === "connected" ? "The Alpaca paper account answered the last check." : "Alpaca did not answer, or the paper keys are missing.");
-        const engine = status.engine === "up" ? "Engine up" : status.engine === "down" ? "Engine down" : "unavailable";
-        setLight("engine-state", engine, status.engine === "up" ? "good" : "bad",
-          status.engine === "up" ? "The trading-engine process is running." : status.engine === "down" ? "The trading-engine process is not running." : "The server did not report the engine state.");
+        if (!engineRestarting) {
+          const engine = status.engine === "up" ? "Engine up" : status.engine === "down" ? "Engine down" : "unavailable";
+          setLight("engine-state", engine, status.engine === "up" ? "good" : "bad",
+            status.engine === "up" ? "The trading-engine process is running." : status.engine === "down" ? "The trading-engine process is not running." : "The server did not report the engine state.");
+        }
         const trading = status.trading || {};
         const name = trading.state || "unavailable";
         const tone = trading.can_place_orders ? "good" : ["Halted", "Engine down", "Unknown"].includes(name) || !trading.state ? "bad" : "idle";
@@ -1129,6 +1134,80 @@
       const body = await response.json();
       alert(body.halted ? "Halted. Closed " + body.closed + "." : "Stop failed");
       refreshHeader();
+    });
+    let engineRestartPoll = null;
+  let engineRestarting = false;
+    async function confirmEngineRestart(openPositions) {
+      const rows = Array.isArray(openPositions) ? openPositions : [];
+      let msg = "Restart the trading engine now? New code and equity refresh apply after it comes back up.";
+      if (rows.length) {
+        const held = rows.map((p) => (p.symbol || "?") + " " + (p.side || "") + " " + (p.qty != null ? p.qty : "")).join(", ");
+        msg += "\n\nYou have " + rows.length + " open position(s): " + held + "."
+          + "\n\nBroker stop orders stay in place at Alpaca. On startup the engine re-adopts them and reconciles state.";
+      }
+      return confirm(msg);
+    }
+    async function pollEngineAfterRestart() {
+      const deadline = Date.now() + 90000;
+      engineRestarting = true;
+      setLight("engine-state", "Restarting…", "idle", "Sent systemctl restart trading-engine. Waiting for the process to report up.");
+      const btn = document.getElementById("restart-engine");
+      if (btn) btn.disabled = true;
+      if (engineRestartPoll) clearInterval(engineRestartPoll);
+      engineRestartPoll = setInterval(async () => {
+        try {
+          const status = await get("/api/status");
+          renderStatusLights(status);
+          if (status.engine === "up") {
+            clearInterval(engineRestartPoll);
+            engineRestartPoll = null;
+            engineRestarting = false;
+            if (btn) btn.disabled = false;
+            await refreshHeader();
+            return;
+          }
+          if (Date.now() > deadline) {
+            clearInterval(engineRestartPoll);
+            engineRestartPoll = null;
+            engineRestarting = false;
+            if (btn) btn.disabled = false;
+            setLight("engine-state", "Restart timed out", "bad", "Engine did not report up within 90 seconds. Check logs or systemd status.");
+          }
+        } catch (_err) {
+          /* keep polling */
+        }
+      }, 2000);
+    }
+    document.getElementById("restart-engine").addEventListener("click", async () => {
+      let status;
+      try {
+        status = await get("/api/status");
+      } catch (_err) {
+        alert("Could not load status. Try again after refreshing the page.");
+        return;
+      }
+      if (!(await confirmEngineRestart(status.open_positions))) return;
+      const btn = document.getElementById("restart-engine");
+      if (btn) btn.disabled = true;
+      setLight("engine-state", "Restarting…", "idle", "Sending restart to trading-engine…");
+      let response;
+      try {
+        response = await fetch("/api/engine/restart", {method: "POST"});
+      } catch (_err) {
+        if (btn) btn.disabled = false;
+        alert("Restart request failed (network).");
+        refreshHeader();
+        return;
+      }
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok || !body.ok) {
+        if (btn) btn.disabled = false;
+        const detail = body.error || body.detail || ("HTTP " + response.status);
+        alert("Engine restart failed: " + detail);
+        refreshHeader();
+        return;
+      }
+      await pollEngineAfterRestart();
     });
     let priceChart = null;
     let frameChosen = false;
