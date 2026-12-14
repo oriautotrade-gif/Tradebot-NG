@@ -257,10 +257,26 @@ def create_app(
         path = app.state.halt_path
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("1\n", encoding="utf-8")
-        closed = 0
-        if app.state.broker is not None:
-            closed = _flatten_positions(app.state.broker)
-        return {"halted": True, "closed": closed}
+        results: list[dict[str, object]] = []
+        errors: list[str] = []
+        try:
+            from live_trader.broker_reconcile import emergency_flatten_all_positions
+
+            client = _resolve_trading_client(app)
+            results = emergency_flatten_all_positions(client, app.state.log_dir, "dashboard_emergency_stop")
+        except Exception as exc:
+            errors.append(_public_error(exc))
+        closed = sum(1 for row in results if row.get("ok"))
+        return {"halted": True, "closed": closed, "results": results, "errors": errors}
+
+    @app.post("/api/emergency-resume")
+    def emergency_resume():
+        path = app.state.halt_path
+        removed = False
+        if path.exists():
+            path.unlink()
+            removed = True
+        return {"halted": path.exists(), "resumed": removed}
 
     @app.post("/api/engine/restart")
     def restart_engine():
@@ -618,7 +634,11 @@ def trading_state(
     if engine != "up":
         return state("Engine down", False, "The trading engine is not running, so it cannot place orders.")
     if halted:
-        return state("Halted", False, "Emergency stop is on. The engine places no new orders.")
+        return state(
+            "Halted",
+            False,
+            "Emergency stop is on (no new entries). Click Resume trading in the header when you are ready.",
+        )
     if market_open is None:
         return state("Unknown", False, "Alpaca did not answer, so the market clock is unknown.")
     if not market_open:
@@ -943,24 +963,16 @@ def _apply_lesson(app: FastAPI, journal_id: int) -> dict:
     return {"ok": True, "journal_id": journal_id}
 
 
-def _flatten_positions(broker) -> int:
-    from alpaca.trading.enums import OrderSide, TimeInForce
-    from alpaca.trading.requests import MarketOrderRequest
+def _resolve_trading_client(app: FastAPI):
+    """Alpaca trading client for flatten/reconcile; works even when app.state.broker is unset."""
+    broker = app.state.broker
+    if broker is not None:
+        return broker
+    from live_trader.engine import connect_broker
 
-    closed = 0
-    for position in broker.list_positions():
-        qty = float(getattr(position, "qty", 0) or 0)
-        if qty == 0:
-            continue
-        request = MarketOrderRequest(
-            symbol=str(position.symbol),
-            qty=abs(qty),
-            side=OrderSide.SELL if qty > 0 else OrderSide.BUY,
-            time_in_force=TimeInForce.DAY,
-        )
-        broker.submit_order(request)
-        closed += 1
-    return closed
+    settings = load_settings(app.state.settings_path)
+    client, _, _ = connect_broker(settings, _env(app))
+    return client
 
 
 _SECRET_MARKERS = ("api_key", "secret", "bearer", "password", "token")

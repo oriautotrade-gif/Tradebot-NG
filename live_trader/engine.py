@@ -208,6 +208,7 @@ class LiveEngine:
         self._seen_bars: set[str] = set()
         self._monitor_next: datetime | None = None
         self._stop_audit_next: datetime | None = None
+        self._halt_flatten_next: datetime | None = None
         self._watchlist_day = None
         self._broker_client = None
         self._db_path: Path | None = None
@@ -343,8 +344,12 @@ class LiveEngine:
         self.market_open = self._session_open(now)
         market = self.market_open
         if halt_requested(self.halt_path):
-            self.flatten_open(now, "emergency_stop")
-        elif market and liquidation_due(now, self.settings) and self._liquidated_on != _local(now, self.settings).date():
+            if self._halt_flatten_next is None or now >= self._halt_flatten_next:
+                self._halt_flatten_next = now + timedelta(seconds=30)
+                self.flatten_open(now, "emergency_stop")
+        else:
+            self._halt_flatten_next = None
+        if market and liquidation_due(now, self.settings) and self._liquidated_on != _local(now, self.settings).date():
             self._liquidated_on = _local(now, self.settings).date()
             self.flatten_open(now, "session_flat_1555")
         if market and self._broker_client is not None:
@@ -540,31 +545,19 @@ class LiveEngine:
 
     def flatten_open(self, now: datetime, reason: str) -> int:
         """Market-close every open position and halt new entries. No limit orders."""
-        from live_trader.broker_reconcile import flatten_broker_position
+        from live_trader.broker_reconcile import emergency_flatten_all_positions
 
         self.risk.entries_halted = True
         self.risk.trading_halted = True
         closed = 0
-        handled: set[str] = set()
         for trader in self.traders:
             if trader.flatten(trader.bid, trader.ask, now, reason):
                 closed += 1
-                handled.add(trader.symbol)
             trader.halt()
         if self._broker_client is not None:
             try:
-                for pos in self._broker_client.get_all_positions():
-                    sym = str(getattr(pos, "symbol", "")).upper()
-                    if not sym or sym in handled:
-                        continue
-                    qty_raw = float(getattr(pos, "qty", 0) or 0.0)
-                    if qty_raw == 0.0:
-                        continue
-                    side = "long" if qty_raw > 0 else "short"
-                    if flatten_broker_position(
-                        self._broker_client, sym, abs(qty_raw), side, self.log_dir, reason
-                    ):
-                        closed += 1
+                outcomes = emergency_flatten_all_positions(self._broker_client, self.log_dir, reason)
+                closed += sum(1 for row in outcomes if row.get("ok"))
             except Exception:
                 pass
         emit_log(

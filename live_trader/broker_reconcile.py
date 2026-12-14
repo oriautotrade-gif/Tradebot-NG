@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from alpaca.trading.enums import OrderSide, QueryOrderStatus, TimeInForce
-from alpaca.trading.requests import GetOrdersRequest, MarketOrderRequest, StopOrderRequest
+from alpaca.trading.requests import GetOrdersRequest, LimitOrderRequest, MarketOrderRequest, StopOrderRequest
 
 from db.database import connect
 from live_trader.symbol_trader import TraderState, submit_order
@@ -103,36 +103,189 @@ def _sync_stop_from_orders(trader, orders: list) -> bool:
     return True
 
 
+def _order_status_value(order) -> str:
+    return str(getattr(getattr(order, "status", ""), "value", order.status)).lower()
+
+
+def _broker_clock_open(client) -> bool | None:
+    try:
+        return bool(client.get_clock().is_open)
+    except Exception:
+        return None
+
+
+def _wait_order_done(client, order_id: str, *, timeout: float = 60.0):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        last = client.get_order_by_id(order_id)
+        status = _order_status_value(last)
+        if status in {"filled", "canceled", "cancelled", "expired", "rejected"}:
+            return last
+        time.sleep(0.25)
+    return last
+
+
 def flatten_broker_position(client, symbol: str, qty: float, side: str, log_dir, reason: str) -> bool:
     """Market-close one broker position. Long -> sell, short -> buy."""
-    if qty <= 0:
-        return False
+    outcome = emergency_flatten_position(client, str(symbol).upper(), log_dir, reason, qty_hint=qty, side_hint=side)
+    return bool(outcome.get("ok"))
+
+
+def emergency_flatten_position(
+    client,
+    symbol: str,
+    log_dir,
+    reason: str,
+    *,
+    qty_hint: float | None = None,
+    side_hint: str | None = None,
+    wait_timeout: float = 75.0,
+) -> dict[str, object]:
+    """Flatten one symbol at the broker. Releases stop-held qty when needed; waits for fill."""
+    sym = str(symbol).upper()
+    result: dict[str, object] = {
+        "symbol": sym,
+        "ok": False,
+        "qty": 0.0,
+        "side": side_hint,
+        "fill_price": None,
+        "order_type": None,
+        "error": None,
+    }
+    qty = float(qty_hint or 0.0)
+    side = side_hint
+    try:
+        positions = [p for p in client.get_all_positions() if str(getattr(p, "symbol", "")).upper() == sym]
+    except Exception as exc:
+        result["error"] = type(exc).__name__
+        return result
+    if not positions:
+        result["ok"] = True
+        result["note"] = "already_flat"
+        cancel_open_orders_for_symbol(client, sym)
+        return result
+    pos = positions[0]
+    qty_raw = float(getattr(pos, "qty", 0) or 0.0)
+    if qty_raw == 0.0:
+        result["ok"] = True
+        result["note"] = "already_flat"
+        cancel_open_orders_for_symbol(client, sym)
+        return result
+    qty = abs(qty_raw)
+    side = "long" if qty_raw > 0 else "short"
+    result["qty"] = qty
+    result["side"] = side
     exit_side = OrderSide.SELL if side == "long" else OrderSide.BUY
-    request = MarketOrderRequest(
-        symbol=str(symbol).upper(),
-        qty=qty,
-        side=exit_side,
-        time_in_force=TimeInForce.DAY,
-    )
-    submit_order(client, request, symbol, f"market exit ({reason})", log_dir)
-    return True
+    market_open = _broker_clock_open(client)
+
+    def _submit_market():
+        request = MarketOrderRequest(
+            symbol=sym,
+            qty=qty,
+            side=exit_side,
+            time_in_force=TimeInForce.DAY,
+        )
+        return submit_order(client, request, sym, f"emergency exit ({reason})", log_dir)
+
+    order = None
+    order_type = "market"
+    try:
+        order = _submit_market()
+    except Exception as exc:
+        lowered = str(exc).lower()
+        if "held_for_orders" in lowered or "40310000" in lowered:
+            cancel_open_orders_for_symbol(client, sym)
+            time.sleep(0.5)
+            try:
+                order = _submit_market()
+            except Exception as retry_exc:
+                result["error"] = type(retry_exc).__name__
+                return result
+        elif market_open is False:
+            order = None
+        else:
+            result["error"] = type(exc).__name__
+            return result
+
+    if order is None and market_open is False:
+        cancel_open_orders_for_symbol(client, sym)
+        time.sleep(0.3)
+        mkt = float(getattr(pos, "current_price", 0) or 0.0)
+        if mkt <= 0:
+            result["error"] = "no_quote"
+            return result
+        cushion = 1.02 if exit_side == OrderSide.BUY else 0.98
+        limit_price = round(mkt * cushion, 2)
+        try:
+            order = client.submit_order(
+                LimitOrderRequest(
+                    symbol=sym,
+                    qty=qty,
+                    side=exit_side,
+                    time_in_force=TimeInForce.DAY,
+                    limit_price=limit_price,
+                    extended_hours=True,
+                )
+            )
+            order_type = "limit_extended"
+        except Exception as exc:
+            result["error"] = type(exc).__name__
+            return result
+
+    if order is None:
+        result["error"] = "order_not_submitted"
+        return result
+
+    result["order_type"] = order_type
+    order_id = str(getattr(order, "id", "") or "")
+    if not order_id:
+        result["error"] = "missing_order_id"
+        return result
+    final = _wait_order_done(client, order_id, timeout=wait_timeout)
+    if final is None:
+        result["error"] = "timeout"
+    else:
+        status = _order_status_value(final)
+        if status == "filled":
+            result["ok"] = True
+            avg = getattr(final, "filled_avg_price", None)
+            if avg is not None:
+                result["fill_price"] = float(avg)
+        else:
+            result["error"] = status or "unknown"
+
+    cancel_open_orders_for_symbol(client, sym)
+    try:
+        still = [p for p in client.get_all_positions() if str(getattr(p, "symbol", "")).upper() == sym]
+        if not still:
+            result["ok"] = True
+    except Exception:
+        pass
+    return result
+
+
+def emergency_flatten_all_positions(client, log_dir, reason: str) -> list[dict[str, object]]:
+    try:
+        positions = list(client.get_all_positions())
+    except Exception:
+        return []
+    symbols: list[str] = []
+    for pos in positions:
+        qty_raw = float(getattr(pos, "qty", 0) or 0.0)
+        if qty_raw != 0.0:
+            symbols.append(str(getattr(pos, "symbol", "")).upper())
+    outcomes: list[dict[str, object]] = []
+    for sym in symbols:
+        if sym:
+            outcomes.append(emergency_flatten_position(client, sym, log_dir, reason))
+    return outcomes
 
 
 def flatten_all_broker_positions(client, log_dir, reason: str) -> int:
     """Market-close every open position at the broker."""
-    try:
-        positions = list(client.get_all_positions())
-    except Exception:
-        return 0
-    closed = 0
-    for pos in positions:
-        qty_raw = float(getattr(pos, "qty", 0) or 0.0)
-        if qty_raw == 0.0:
-            continue
-        side = "long" if qty_raw > 0 else "short"
-        if flatten_broker_position(client, str(pos.symbol), abs(qty_raw), side, log_dir, reason):
-            closed += 1
-    return closed
+    outcomes = emergency_flatten_all_positions(client, log_dir, reason)
+    return sum(1 for item in outcomes if item.get("ok"))
 
 
 def cancel_open_orders_for_symbol(client, symbol: str) -> int:

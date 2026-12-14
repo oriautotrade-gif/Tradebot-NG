@@ -57,7 +57,8 @@
     <div id="watchdog" class="px-2 py-1 rounded bg-slate-800 text-sm" title="Feed health. ok means ticks are arriving. stalled means the feed went quiet. halted means emergency stop is on.">watchdog</div>
     <div class="flex flex-wrap items-center gap-2 shrink-0 ml-auto" title="Engine restart and emergency flatten. Always visible at the top of every tab.">
       <button id="restart-engine" type="button" class="bg-sky-700 hover:bg-sky-600 px-3 py-2 rounded font-semibold border border-sky-500 whitespace-nowrap" title="Restart systemd trading-engine after deploy or config changes. Broker stop orders stay at Alpaca and are re-adopted on startup.">Restart engine</button>
-      <button id="stop" class="bg-red-700 hover:bg-red-600 px-3 py-2 rounded font-semibold whitespace-nowrap" title="Market-close open positions and halt new entries. Does not place a new directional trade.">Emergency Stop</button>
+      <button id="stop" class="bg-red-700 hover:bg-red-600 px-3 py-2 rounded font-semibold whitespace-nowrap" title="Market-close every open position at Alpaca, cancel leftover orders, and halt new entries.">Emergency Stop</button>
+      <button id="resume-trading" type="button" class="hidden bg-emerald-700 hover:bg-emerald-600 px-3 py-2 rounded font-semibold whitespace-nowrap border border-emerald-500" title="Remove the emergency halt flag so the engine can trade again after you are flat and ready.">Resume trading</button>
     </div>
   </header>
   <div id="alert-banner" class="hidden px-4 py-2 text-sm font-medium border-b" role="alert" title="Watchlist or engine alerts."></div>
@@ -887,6 +888,7 @@
         const detail = document.getElementById("trading-detail");
         detail.textContent = trading.state ? where + ", " + able + "." : "";
         detail.title = trading.detail || "";
+        syncResumeButton(status);
       } catch (error) {
         setLight("trading-state", "unavailable", "bad", "The status check failed.");
       }
@@ -1176,11 +1178,54 @@
         return;
       }
     }
+    function formatEmergencyResult(body) {
+      const lines = [];
+      if (body.halted) lines.push("Trading halted.");
+      lines.push("Positions flattened: " + (body.closed != null ? body.closed : 0) + ".");
+      const rows = Array.isArray(body.results) ? body.results : [];
+      rows.forEach((row) => {
+        const sym = row.symbol || "?";
+        if (row.ok) {
+          const px = row.fill_price != null ? (" at $" + Number(row.fill_price).toFixed(2)) : "";
+          lines.push(sym + ": closed" + px + (row.order_type ? " (" + row.order_type + ")" : "") + ".");
+        } else {
+          lines.push(sym + ": failed" + (row.error ? " — " + row.error : "") + ".");
+        }
+      });
+      (body.errors || []).forEach((err) => lines.push("Error: " + err));
+      return lines.join("\n");
+    }
+    function syncResumeButton(status) {
+      const btn = document.getElementById("resume-trading");
+      if (!btn) return;
+      if (status && status.halted) {
+        btn.classList.remove("hidden");
+      } else {
+        btn.classList.add("hidden");
+      }
+    }
     document.getElementById("stop").addEventListener("click", async () => {
-      if (!confirm("Flatten open positions and halt new entries?")) return;
+      if (!confirm("Flatten ALL open positions at the broker (market or after-hours limit) and halt new entries?")) return;
       const response = await fetch("/api/emergency-stop", {method: "POST"});
-      const body = await response.json();
-      alert(body.halted ? "Halted. Closed " + body.closed + "." : "Stop failed");
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok || !body.halted) {
+        alert("Emergency stop failed.\n" + formatEmergencyResult(body));
+      } else {
+        alert(formatEmergencyResult(body));
+      }
+      refreshHeader();
+    });
+    document.getElementById("resume-trading").addEventListener("click", async () => {
+      if (!confirm("Clear the emergency halt and allow the engine to trade again?\n\nOnly do this when you are flat and want new entries.")) return;
+      const response = await fetch("/api/emergency-resume", {method: "POST"});
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        alert("Resume failed.");
+      } else if (body.resumed) {
+        alert("Halt cleared. The header should show Trading or Flat when the engine is running.");
+      } else {
+        alert("Halt was already off.");
+      }
       refreshHeader();
     });
     let engineRestartPoll = null;

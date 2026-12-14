@@ -54,10 +54,22 @@ class Broker:
 
     def submit_order(self, request):
         self.submitted.append(request)
-        return SimpleNamespace(id="order-1")
+        return SimpleNamespace(id="order-1", status="filled")
 
     def list_positions(self):
         return self.positions
+
+    def get_all_positions(self):
+        return self.positions
+
+    def get_clock(self):
+        return SimpleNamespace(is_open=True)
+
+    def get_order_by_id(self, _order_id):
+        return SimpleNamespace(status="filled", filled_avg_price=10.0)
+
+    def get_orders(self, filter=None):  # noqa: A002
+        return []
 
     def cancel_order_by_id(self, _order_id):
         return None
@@ -257,12 +269,13 @@ def test_fifteen_fifty_five_flattens_with_a_market_order(tmp_path: Path):
 def test_emergency_stop_uses_a_market_order_only_for_a_position(tmp_path: Path):
     flat = Broker()
     quiet = _client(tmp_path / "flat", {}, lambda _value: None, broker=flat)
-    assert quiet.post("/api/emergency-stop").json() == {"halted": True, "closed": 0}
+    quiet_body = quiet.post("/api/emergency-stop").json()
+    assert quiet_body["halted"] is True and quiet_body["closed"] == 0
     assert flat.submitted == []
     held = Broker([SimpleNamespace(symbol="NVDA", qty="2")])
     client = _client(tmp_path / "held", {}, lambda _value: None, broker=held)
     body = client.post("/api/emergency-stop").json()
-    assert body == {"halted": True, "closed": 1}
+    assert body["halted"] is True and body["closed"] == 1
     order = held.submitted[0]
     assert type(order) is MarketOrderRequest
     assert order.side == OrderSide.SELL
