@@ -27,8 +27,15 @@ def publish_monitor_state(db_path: Path, risk: RiskManager, traders, now: dateti
     if db_path is None:
         return
     payloads = [build_symbol_snapshot(trader, risk, now) for trader in traders]
+    active = {item["symbol"] for item in payloads}
     conn = connect(db_path)
     try:
+        if active:
+            marks = ",".join("?" * len(active))
+            conn.execute(
+                f"DELETE FROM live_monitor_state WHERE symbol NOT IN ({marks})",
+                tuple(active),
+            )
         for item in payloads:
             conn.execute(
                 """
