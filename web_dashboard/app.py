@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import ValidationError
 
 from config.config_manager import (
@@ -94,7 +94,7 @@ def create_app(
 
     @app.get("/")
     def index():
-        return FileResponse(STATIC / "index.html")
+        return _dashboard_index_response()
 
     @app.post("/api/login")
     def login(body: dict, response: Response):
@@ -419,6 +419,37 @@ def create_app(
         return {"git": _git_meta(), "logs": tails}
 
     return app
+
+
+def _dashboard_build_id() -> str:
+    """Changes when index.html changes so browsers can detect stale cached HTML."""
+    try:
+        stat = (STATIC / "index.html").stat()
+        return f"{int(stat.st_mtime)}-{stat.st_size}"
+    except OSError:
+        return "unknown"
+
+
+def _dashboard_index_response() -> Response:
+    path = STATIC / "index.html"
+    build = _dashboard_build_id()
+    raw = path.read_text(encoding="utf-8")
+    if "<!-- dashboard-build:" in raw:
+        lines = raw.split("\n", 2)
+        if len(lines) >= 2 and lines[1].startswith("<!-- dashboard-build:"):
+            lines[1] = f"<!-- dashboard-build: {build} -->"
+            body = "\n".join(lines)
+        else:
+            body = raw.replace("<!-- dashboard-build: dev -->", f"<!-- dashboard-build: {build} -->", 1)
+    else:
+        body = raw
+    headers = {
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Pragma": "no-cache",
+        "Expires": "0",
+        "X-Dashboard-Build": build,
+    }
+    return Response(content=body, media_type="text/html; charset=utf-8", headers=headers)
 
 
 def _env(app: FastAPI) -> dict:
