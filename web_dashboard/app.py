@@ -251,7 +251,15 @@ def create_app(
     def trades_today():
         settings = load_settings(app.state.settings_path)
         day = datetime.now(ZoneInfo(settings.trading_hours.timezone)).date().isoformat()
-        return {"day": day, "rows": _session_trades(app.state.db_path, day)}
+        return {
+            "day": day,
+            "rows": _session_trades(app.state.db_path, day),
+            "open_rows": _open_trades(app.state.db_path),
+        }
+
+    @app.get("/api/trades/open")
+    def trades_open():
+        return {"rows": _open_trades(app.state.db_path)}
 
     @app.get("/api/live/monitor")
     def live_monitor():
@@ -260,12 +268,18 @@ def create_app(
         today = datetime.now(tz).date()
         day = today.isoformat()
         from live_trader.engine import session_is_open
-        from live_trader.monitor_snapshot import build_dashboard_live_monitor, load_monitor_state
+        from live_trader.live_positions import fetch_open_positions
+        from live_trader.monitor_snapshot import (
+            build_dashboard_live_monitor,
+            load_monitor_state,
+            partition_monitor_symbols,
+        )
 
         symbols = [row["symbol"] for row in _watchlist(app.state.db_path, day)]
         payload = load_monitor_state(app.state.db_path, symbols)
         payload["day"] = day
         payload["watchlist"] = symbols
+        payload["watchlist_max"] = settings.max_daily_stocks
         stale = not payload.get("feed_ok") or len(payload.get("symbols") or []) < len(symbols)
         if symbols and stale and session_is_open(datetime.now(tz), settings):
             environ = _env(app)
@@ -291,12 +305,44 @@ def create_app(
                 payload["newest_at"] = fb.get("newest_at")
                 payload["source"] = "dashboard"
                 payload["message"] = fb.get("message")
-                payload["open_position_symbols"] = [
-                    item["symbol"] for item in fb["symbols"] if item.get("exit")
-                ]
+                for key in ("watchlist_cards", "carried_cards", "watchlist_count", "watchlist_max"):
+                    if key in fb:
+                        payload[key] = fb[key]
         else:
             payload["source"] = "engine" if payload.get("feed_ok") else "none"
+        parts = partition_monitor_symbols(
+            payload.get("symbols") or [],
+            symbols,
+            settings.max_daily_stocks,
+        )
+        payload.update(parts)
+        payload["watchlist_count"] = len(symbols)
+        try:
+            environ = _env(app)
+            broker = app.state.broker
+            if broker is None:
+                from live_trader.engine import connect_broker
+
+                broker, _, _ = connect_broker(settings, environ)
+            payload["open_positions"] = fetch_open_positions(broker, app.state.db_path, settings)
+        except Exception:
+            payload["open_positions"] = []
         return payload
+
+    @app.get("/api/live/positions")
+    def live_positions():
+        settings = load_settings(app.state.settings_path)
+        try:
+            environ = _env(app)
+            broker = app.state.broker
+            if broker is None:
+                from live_trader.engine import connect_broker
+
+                broker, _, _ = connect_broker(settings, environ)
+            rows = fetch_open_positions(broker, app.state.db_path, settings)
+        except Exception:
+            rows = []
+        return {"rows": rows}
 
     @app.get("/api/chart-data")
     def chart_data(trade_id: str, timeframe: str | None = None):
@@ -1374,6 +1420,30 @@ def _trades(db_path: Path, mode: str | None, day: str | None) -> list[dict]:
         item["pnl_on_notional_pct"] = pnl_percent(item.get("pnl_usd"), item.get("entry_price"), item.get("qty"))
         loaded.append(item)
     return loaded
+
+
+def _open_trades(db_path: Path) -> list[dict]:
+    """Paper/live trades still open, including positions opened on prior session dates."""
+    if not db_path.exists():
+        return []
+    conn = connect(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT t.trade_id, t.mode, t.date, t.symbol, t.side, t.entry_time, t.entry_price,
+                   t.exit_time, t.qty, (
+                       SELECT e.stop_price FROM trade_events e
+                       WHERE e.trade_id = t.trade_id AND e.stop_price IS NOT NULL
+                       ORDER BY e.id DESC LIMIT 1
+                   ) AS stop_price
+            FROM trades t
+            WHERE t.exit_time IS NULL AND t.mode IN ('paper', 'live')
+            ORDER BY t.entry_time DESC
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+    return [dict(row) for row in rows]
 
 
 def _session_trades(db_path: Path, day: str) -> list[dict]:

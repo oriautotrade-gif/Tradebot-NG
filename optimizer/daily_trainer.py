@@ -1345,6 +1345,9 @@ def _report(callback, **fields) -> None:
 
 def _carry_forward_watchlist(db_path, target_day: date, log_dir: Path | None) -> list[str]:
     """When the walk keeps no names, copy the newest prior day instead of clearing."""
+    from config.config_manager import load_settings
+
+    settings = load_settings()
     path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
     conn = connect(path)
     copied: list[str] = []
@@ -1384,7 +1387,18 @@ def _carry_forward_watchlist(db_path, target_day: date, log_dir: Path | None) ->
         age_days = (target_day - source).days
         conn.execute("DELETE FROM daily_watchlist WHERE date = ?", (target_day.isoformat(),))
         for item in rows:
-            reason = json.loads(item["selection_reason_json"] or "{}")
+            from live_trader.param_policy import normalize_params_dict
+
+            raw_params = json.loads(item["optimized_params_json"] or "{}")
+            normalized_params, tf_meta = normalize_params_dict(
+                raw_params if isinstance(raw_params, dict) else {},
+                settings,
+            )
+            if tf_meta.get("timeframe_adjusted"):
+                reason = json.loads(item["selection_reason_json"] or "{}")
+                reason["timeframe_adjusted_on_carry"] = tf_meta
+            else:
+                reason = json.loads(item["selection_reason_json"] or "{}")
             reason["carried_forward"] = True
             reason["carried_forward_from"] = source.isoformat()
             reason["carried_forward_age_days"] = age_days
@@ -1407,7 +1421,7 @@ def _carry_forward_watchlist(db_path, target_day: date, log_dir: Path | None) ->
                     "carried_forward",
                     item["allocated_capital"],
                     json.dumps(reason, sort_keys=True),
-                    item["optimized_params_json"],
+                    json.dumps(normalized_params, sort_keys=True),
                 ),
             )
             copied.append(str(item["symbol"]))

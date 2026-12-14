@@ -148,6 +148,7 @@ def load_watchlist(conn, day, settings: Settings) -> list[dict]:
                 "params": trade_params_for_engine(row["optimized_params_json"], settings),
                 "similarity_score": row["similarity_score"],
                 "allocated_capital": row["allocated_capital"],
+                "entries_allowed": True,
             }
         )
     return loaded
@@ -454,6 +455,7 @@ class LiveEngine:
                     "params": trade_params_for_engine(prior["optimized_params_json"], self.settings),
                     "similarity_score": prior["similarity_score"],
                     "allocated_capital": prior["allocated_capital"],
+                    "entries_allowed": False,
                 }
             )
             seen.add(symbol)
@@ -569,6 +571,7 @@ def build_traders(rows: list[dict], settings: Settings, risk: RiskManager, clien
                 db_path=db_path,
                 log_dir=log_dir,
                 margin_requirement=margin_requirement(client, row["symbol"], log_dir),
+                entries_allowed=bool(row.get("entries_allowed", True)),
             )
         )
     return traders

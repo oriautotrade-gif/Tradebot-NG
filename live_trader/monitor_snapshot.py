@@ -8,6 +8,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from db.database import connect
+from live_trader.param_policy import normalize_params_dict
 from live_trader.risk_manager import RiskManager
 from live_trader.symbol_trader import (
     TraderState,
@@ -114,7 +115,7 @@ def build_dashboard_live_monitor(
     conn = connect(db_path)
     try:
         rows = load_watchlist(conn, day, settings)
-        row_map = {str(r["symbol"]).upper(): r for r in rows}
+        row_map = {str(r["symbol"]).upper(): {**r, "entries_allowed": True} for r in rows}
     finally:
         conn.close()
     extra: list[str] = []
@@ -135,6 +136,7 @@ def build_dashboard_live_monitor(
                         row_map[sym] = {
                             "symbol": sym,
                             "params": trade_params_for_engine(params_json, settings),
+                            "entries_allowed": False,
                         }
         except Exception:
             pass
@@ -160,10 +162,15 @@ def build_dashboard_live_monitor(
         equity = 100_000.0
     risk = RiskManager(settings, equity if equity > 0 else 100_000.0)
     risk.open_positions = len(positions_by_symbol)
+    watch_set = {str(s).upper() for s in symbols}
+    stop_orders = _open_stop_orders_map(client)
     traders = build_traders(prepared_rows, settings, risk, client, db_path, None)
     bars = session_bars(environ, settings, [t.symbol for t in traders], now, client=None)
     quotes = _latest_quotes(environ, [t.symbol for t in traders])
     for trader in traders:
+        trader.entries_allowed = trader.symbol in watch_set
+        _attach_trader_monitor_meta(trader, db_path, settings, day, trader.symbol in watch_set)
+        trader._stop_order_state = _stop_state_for_symbol(trader.symbol, stop_orders)
         for bar in bars.get(trader.symbol, []):
             trader.note_bar(
                 bar.timestamp,
@@ -184,10 +191,69 @@ def build_dashboard_live_monitor(
     by_symbol = {item["symbol"]: item for item in built}
     snapshots = [by_symbol[sym] for sym in ordered_symbols if sym in by_symbol]
     newest = now.isoformat()
+    parts = partition_monitor_symbols(snapshots, symbols, settings.max_daily_stocks)
     return {
         "symbols": snapshots,
         "newest_at": newest,
         "message": "Live quote levels from the dashboard (Alpaca quotes and today's bars).",
+        **parts,
+    }
+
+
+def _open_stop_orders_map(client) -> dict[str, list]:
+    from live_trader.live_positions import _open_stop_orders
+
+    return _open_stop_orders(client)
+
+
+def _stop_state_for_symbol(symbol: str, stop_orders: dict[str, list]) -> dict:
+    orders = stop_orders.get(str(symbol).upper(), [])
+    if orders:
+        order = orders[0]
+        price = getattr(order, "stop_price", None)
+        try:
+            stop_price = float(price) if price is not None else None
+        except (TypeError, ValueError):
+            stop_price = None
+        return {
+            "stop_price": stop_price,
+            "stop_order_active": True,
+            "stop_order_id": str(getattr(order, "id", "") or "") or None,
+        }
+    return {"stop_price": None, "stop_order_active": False, "stop_order_id": None}
+
+
+def _attach_trader_monitor_meta(trader, db_path: Path, settings, day, on_watchlist: bool) -> None:
+    import json as _json
+
+    trader._timeframe_meta = {}
+    trader._watchlist_meta = {"on_watchlist_today": on_watchlist}
+    if not db_path.exists():
+        return
+    conn = connect(db_path)
+    try:
+        row = conn.execute(
+            """
+            SELECT optimized_params_json, selection_reason_json, date
+            FROM daily_watchlist
+            WHERE symbol = ?
+            ORDER BY date DESC
+            LIMIT 1
+            """,
+            (trader.symbol,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return
+    raw = _json.loads(row["optimized_params_json"] or "{}")
+    _, meta = normalize_params_dict(raw if isinstance(raw, dict) else {}, settings)
+    trader._timeframe_meta = meta
+    reason = _json.loads(row["selection_reason_json"] or "{}")
+    trader._watchlist_meta = {
+        "on_watchlist_today": on_watchlist and str(row["date"]) == day.isoformat(),
+        "carried_forward": bool(reason.get("carried_forward")),
+        "carried_forward_from": reason.get("carried_forward_from"),
     }
 
 
@@ -255,10 +321,22 @@ def build_symbol_snapshot(trader, risk: RiskManager, now: datetime) -> dict:
     params: SimParams = trader.params
     levels = _entry_levels(trader, bid, ask, now)
     entry = _entry_panel(trader, risk, bid, ask, now, levels, spread)
-    exit_ = _exit_panel(trader, local)
+    if not getattr(trader, "entries_allowed", True):
+        entry = {
+            **entry,
+            "status": "Carried open position",
+            "detail": "Not on today's watchlist. Manage-only — no new entries.",
+        }
+    stop_state = getattr(trader, "_stop_order_state", None) or {}
+    exit_ = _exit_panel(trader, local, stop_state=stop_state)
+    on_watchlist = bool(getattr(trader, "entries_allowed", True))
+    meta = getattr(trader, "_timeframe_meta", None) or {}
+    meta_watch = getattr(trader, "_watchlist_meta", None) or {}
     return {
         "symbol": trader.symbol,
         "updated_at": now.astimezone(tz).isoformat(),
+        "carried_forward": bool(meta_watch.get("carried_forward")),
+        "carried_forward_from": meta_watch.get("carried_forward_from"),
         "current": {
             "bid": bid,
             "ask": ask,
@@ -270,10 +348,31 @@ def build_symbol_snapshot(trader, risk: RiskManager, now: datetime) -> dict:
             "relative_volume": levels.get("rvol"),
             "min_relative_volume": float(params.min_rvol),
             "timeframe": str(params.timeframe),
+            "timeframe_stored": meta.get("timeframe_stored"),
+            "timeframe_adjusted": bool(meta.get("timeframe_adjusted")),
+            "timeframe_note": meta.get("timeframe_note"),
         },
         "entry": entry,
         "exit": exit_,
         "engine_state": trader.state.value,
+        "panel": "watchlist" if on_watchlist else "carried_position",
+        "entries_allowed": on_watchlist,
+    }
+
+
+def partition_monitor_symbols(symbols: list[dict], watchlist: list[str], max_daily_stocks: int) -> dict:
+    watch_set = {str(s).upper() for s in watchlist}
+    watchlist_cards = [item for item in symbols if item.get("panel") == "watchlist" or item["symbol"] in watch_set]
+    carried_cards = [item for item in symbols if item.get("panel") == "carried_position" or item["symbol"] not in watch_set]
+    # If panel missing, split strictly by watchlist membership.
+    if not any(item.get("panel") for item in symbols):
+        watchlist_cards = [item for item in symbols if item["symbol"] in watch_set]
+        carried_cards = [item for item in symbols if item["symbol"] not in watch_set]
+    return {
+        "watchlist_cards": watchlist_cards,
+        "carried_cards": carried_cards,
+        "watchlist_count": len(watchlist),
+        "watchlist_max": int(max_daily_stocks),
     }
 
 
@@ -462,9 +561,10 @@ def _entry_status_line(trader, risk, now, long_checks, short_checks, prev_high, 
     return "Watching", "No entry signal on the latest quote."
 
 
-def _exit_panel(trader, local: datetime) -> dict | None:
+def _exit_panel(trader, local: datetime, *, stop_state: dict | None = None) -> dict | None:
     if trader.state != TraderState.IN_POSITION:
         return None
+    stop_state = stop_state or {}
     step = float(trader.params.trailing_step_pct) / 100.0
     next_trigger = None
     next_stop = None
@@ -477,11 +577,16 @@ def _exit_panel(trader, local: datetime) -> dict | None:
             next_trigger = round(trader.entry_price * (1 - n * step), 2)
             next_stop = round(trader.entry_price * (1 - (n - 1) * step), 2) if n > 0 else trader.stop_price
     flat = local.replace(hour=15, minute=55, second=0, microsecond=0)
+    broker_stop = stop_state.get("stop_price")
+    stop_active = bool(stop_state.get("stop_order_active"))
+    stop_price = float(broker_stop) if broker_stop is not None else float(trader.stop_price or 0.0)
     panel = {
         "side": trader.side,
         "qty": float(trader.qty or 0.0),
         "entry_price": float(trader.entry_price or 0.0),
-        "stop_price": float(trader.stop_price or 0.0),
+        "stop_price": stop_price,
+        "stop_order_active": stop_active,
+        "stop_order_id": stop_state.get("stop_order_id"),
         "trailing_step_pct": float(trader.params.trailing_step_pct),
         "steps_armed": int(trader.steps_armed),
         "next_trail_trigger_price": next_trigger,
@@ -495,4 +600,6 @@ def _exit_panel(trader, local: datetime) -> dict | None:
         panel["unrealized_pl_usd"] = float(upl)
     if upl_pct is not None:
         panel["unrealized_pl_pct"] = float(upl_pct) * 100.0 if abs(float(upl_pct)) <= 1.5 else float(upl_pct)
+    if not stop_active:
+        panel["stop_warning"] = "NO STOP ORDER at broker"
     return panel

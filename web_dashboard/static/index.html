@@ -65,13 +65,21 @@
           <p id="live-monitor-meta" class="text-xs text-slate-400" title="When the engine last wrote these numbers and whether the feed is active.">Loading</p>
         </div>
         <p id="live-monitor-banner" class="text-sm text-slate-400 mb-2 hidden" title="Explains missing data when the engine has not published yet."></p>
-        <div id="live-monitor-symbols" class="flex flex-col gap-3" title="One card per watchlist symbol."></div>
+        <div id="live-open-positions" class="mb-4 text-sm" title="Open paper positions at Alpaca, including carried from prior days."></div>
+        <div class="mb-4">
+          <h3 id="live-watchlist-heading" class="text-sm font-semibold text-slate-200 mb-2" title="Names the optimizer saved for today; the engine may enter new trades on these only.">Today's watchlist (max 4)</h3>
+          <div id="live-monitor-watchlist" class="flex flex-col gap-3"></div>
+        </div>
+        <div id="live-carried-section" class="hidden">
+          <h3 class="text-sm font-semibold text-amber-300 mb-2" title="Open positions from earlier sessions that are not on today's four-name watchlist.">Carried open position — not on today's watchlist, no new entries</h3>
+          <div id="live-monitor-carried" class="flex flex-col gap-3"></div>
+        </div>
       </article>
       <article class="bg-slate-900 rounded p-3" title="Names chosen for today and their DNA similarity, from 0 to 100. This card does not show profit."><h2 class="font-semibold mb-2" title="Names chosen for today and their DNA similarity, from 0 to 100. This card does not show profit.">Watchlist</h2><div id="card-watchlist" class="text-sm text-slate-300" title="Each name is followed by its DNA similarity score, 0 to 100. Not a profit figure.">Loading</div></article>
       <article class="bg-slate-900 rounded p-3" title="Sum of today's closed paper and live profit in US dollars. Percent uses entry notional and stays blank if any of those trades is missing a quantity."><h2 class="font-semibold mb-2" title="Today's closed paper and live profit in US dollars, then percent of entry notional.">Daily PnL</h2><div id="card-pnl" class="text-sm text-slate-300" title="Dollar profit, then percent of entry price times quantity. Percent is blank when quantity is missing.">Loading</div></article>
       <article class="bg-slate-900 rounded p-3 md:col-span-2" title="Today's paper and live trades placed by the engine. Backtests are not listed here.">
         <h2 class="font-semibold mb-2" title="Today's paper and live trades, one row per trade.">Trades</h2>
-        <p class="text-sm text-slate-400 mb-2" title="What this table lists and where backtests are.">Trades the engine placed today (New York date), one row per trade. Backtest results are only in the optimizer table.</p>
+        <p class="text-sm text-slate-400 mb-2" title="What this table lists and where backtests are.">Trades the engine placed today (New York date), one row per trade. Open positions from earlier days appear in the Open positions panel above and in the table below when still open.</p>
         <div id="card-trades" class="text-sm text-slate-300 overflow-x-auto" title="Symbol, side, quantity, entry, exit and stop prices, the dollar amounts of the opening and closing fills, profit in dollars and percent, time, and why the trade closed.">Loading</div>
       </article>
       <article class="bg-slate-900 rounded p-3 md:col-span-2" title="Session state and the caps that stop new trades. Percents here are limits, not today's profit."><h2 class="font-semibold mb-2" title="Environment, schedule, halt flag, and the risk caps.">Risk</h2><div id="card-risk" class="text-sm text-slate-300" title="paper or live, whether the New York session is open, halt state, daily loss cap in percent of equity, trade count cap, and how many positions may be open at once.">Loading</div></article>
@@ -256,13 +264,8 @@
       if (amount == null) return ["", "No fill yet."];
       return [verb + " " + amountText(amount), verb + " " + qty + " shares at $" + Number(price) + " = " + amountText(amount) + "."];
     }
-    function renderTrades(rows) {
-      const box = document.getElementById("card-trades");
-      box.innerHTML = "";
-      if (!rows.length) {
-        box.textContent = "No paper trade today.";
-        return;
-      }
+    function appendTradesTable(parent, rows) {
+      if (!rows.length) return;
       const columns = [
         ["Symbol", "Ticker the engine traded."],
         ["Side", "Long bought first and sells to close. Short sold first and buys back to close."],
@@ -319,7 +322,36 @@
         });
         table.appendChild(line);
       });
-      box.appendChild(table);
+      parent.appendChild(table);
+    }
+    function renderTrades(rows, openRows) {
+      const box = document.getElementById("card-trades");
+      box.innerHTML = "";
+      const open = openRows || [];
+      if (!rows.length && !open.length) {
+        box.textContent = "No paper trade closed today. Open positions, if any, are listed below.";
+        return;
+      }
+      if (open.length) {
+        const note = document.createElement("p");
+        note.className = "text-amber-300 mb-2 font-medium";
+        note.textContent = "Still open (" + open.length + ") — live PnL is on the Open positions panel above.";
+        box.appendChild(note);
+        appendTradesTable(box, open);
+      }
+      if (rows.length) {
+        if (open.length) {
+          const sub = document.createElement("p");
+          sub.className = "text-slate-400 mt-3 mb-1";
+          sub.textContent = "Closed today:";
+          box.appendChild(sub);
+        } else if (!open.length) {
+          box.textContent = "No paper trade closed today.";
+        }
+        appendTradesTable(box, rows);
+      } else if (!open.length) {
+        box.textContent = "No paper trade today.";
+      }
     }
     function pct4(value) {
       if (value == null || Number.isNaN(Number(value))) return "";
@@ -427,15 +459,27 @@
     }
     function renderLiveSymbolCard(sym) {
       const card = document.createElement("article");
-      card.className = "border border-slate-800 rounded p-3 bg-slate-950/40";
+      const panel = sym.panel || (sym.entries_allowed === false ? "carried_position" : "watchlist");
+      card.className = "border rounded p-3 "
+        + (panel === "carried_position"
+          ? "border-amber-700/80 bg-amber-950/20"
+          : "border-slate-800 bg-slate-950/40");
       const cur = sym.current || {};
       const entry = sym.entry || {};
       const header = document.createElement("div");
       header.className = "flex flex-wrap items-baseline justify-between gap-2 mb-2";
       const h = document.createElement("h3");
       h.className = "text-lg font-semibold";
-      h.textContent = sym.symbol;
-      h.title = "Ticker on today's watchlist.";
+      h.textContent = sym.symbol + (panel === "carried_position" ? " · carried" : "");
+      h.title = panel === "carried_position"
+        ? "Open position from a prior session; not counted in today's watchlist and no new entries."
+        : "Ticker on today's watchlist.";
+      if (panel === "carried_position") {
+        const badge = document.createElement("p");
+        badge.className = "text-xs text-amber-300 font-medium w-full";
+        badge.textContent = "Carried open position — manage only, no new entries";
+        card.appendChild(badge);
+      }
       const stamp = document.createElement("span");
       stamp.className = "text-xs text-slate-500";
       const src = sym._source || (window._liveMonitorSource || "engine");
@@ -478,7 +522,10 @@
         ["Day open", cur.day_open, "First regular-session open price today."],
         ["Rel. volume", cur.relative_volume != null ? Number(cur.relative_volume).toFixed(2) : "", "Today's volume pace versus recent bars at this time of day."],
         ["Need vol ≥", cur.min_relative_volume, "Minimum relative volume the strategy requires before an entry."],
-        ["Bar size", cur.timeframe, "Minute bar size used to build breakout levels."]
+        ["Bar size", cur.timeframe_stored && cur.timeframe_adjusted
+          ? (cur.timeframe + " (stored " + cur.timeframe_stored + ", adjusted)")
+          : cur.timeframe,
+          cur.timeframe_note || "Minute bar size used to build breakout levels."]
       ];
       quoteFields.forEach(([label, val, hint]) => {
         const cell = document.createElement("div");
@@ -542,14 +589,22 @@
         }
         head.textContent = posLine;
         exitBox.appendChild(head);
+        if (ex.stop_warning || ex.stop_order_active === false) {
+          const warn = document.createElement("p");
+          warn.className = "text-red-400 font-semibold mb-2";
+          warn.textContent = ex.stop_warning || "NO STOP ORDER at broker";
+          exitBox.appendChild(warn);
+        }
         const stopPhrase = distancePhrase(ref, ex.stop_price, "stop", ex.side);
-        exitBox.appendChild(renderLevelLine(
-          "Stop now",
-          ex.stop_price,
-          stopPhrase.text,
-          "Protective stop the engine is working at the broker.",
-          stopPhrase.near
-        ));
+        if (ex.stop_order_active !== false && ex.stop_price > 0) {
+          exitBox.appendChild(renderLevelLine(
+            "Stop now",
+            ex.stop_price,
+            stopPhrase.text,
+            "Protective stop the engine is working at the broker.",
+            stopPhrase.near
+          ));
+        }
         const trailPhrase = distancePhrase(ref, ex.next_trail_trigger_price, "trail", ex.side);
         exitBox.appendChild(renderLevelLine(
           "Next trail trigger",
@@ -572,11 +627,54 @@
       }
       return card;
     }
+    function renderOpenPositionsTable(rows) {
+      const box = document.getElementById("live-open-positions");
+      if (!box) return;
+      if (!rows || !rows.length) {
+        box.innerHTML = "";
+        return;
+      }
+      const wrap = document.createElement("div");
+      wrap.className = "rounded border border-slate-700 bg-slate-950/50 p-3";
+      const title = document.createElement("p");
+      title.className = "font-semibold mb-2 text-slate-100";
+      title.textContent = "Open positions at Alpaca";
+      wrap.appendChild(title);
+      const table = document.createElement("table");
+      table.className = "w-full text-left text-xs md:text-sm";
+      const head = document.createElement("thead");
+      head.innerHTML = "<tr class=\"text-slate-500\"><th>Symbol</th><th>Side</th><th>Qty</th><th>Entry</th><th>Last</th><th>PnL</th><th>Stop</th><th>On watchlist</th></tr>";
+      table.appendChild(head);
+      const body = document.createElement("tbody");
+      rows.forEach((row) => {
+        const tr = document.createElement("tr");
+        tr.className = "border-t border-slate-800";
+        const pnl = row.unrealized_pl_usd != null
+          ? ((row.unrealized_pl_usd >= 0 ? "+" : "") + money(row.unrealized_pl_usd)
+            + (row.unrealized_pl_pct != null ? " (" + Number(row.unrealized_pl_pct).toFixed(2) + "%)" : ""))
+          : "—";
+        const stop = row.stop_order_active
+          ? money(row.stop_price)
+          : "<span class=\"text-red-400 font-semibold\">NO STOP ORDER</span>";
+        const wl = row.on_watchlist_today ? "Yes" : "No — carried";
+        tr.innerHTML = "<td>" + row.symbol + "</td><td>" + row.side + "</td><td>" + row.qty
+          + "</td><td>" + money(row.entry_price) + "</td><td>" + money(row.last_price)
+          + "</td><td>" + pnl + "</td><td>" + stop + "</td><td>" + wl + "</td>";
+        body.appendChild(tr);
+      });
+      table.appendChild(body);
+      wrap.appendChild(table);
+      box.innerHTML = "";
+      box.appendChild(wrap);
+    }
     async function loadLiveMonitor() {
-      const box = document.getElementById("live-monitor-symbols");
+      const watchBox = document.getElementById("live-monitor-watchlist");
+      const carriedBox = document.getElementById("live-monitor-carried");
+      const carriedSection = document.getElementById("live-carried-section");
+      const watchHeading = document.getElementById("live-watchlist-heading");
       const meta = document.getElementById("live-monitor-meta");
       const banner = document.getElementById("live-monitor-banner");
-      if (!box) return;
+      if (!watchBox) return;
       try {
         const data = await get("/api/live/monitor");
         const fetched = new Date();
@@ -596,15 +694,36 @@
         } else {
           banner.classList.add("hidden");
         }
-        box.innerHTML = "";
-        if (!data.symbols || !data.symbols.length) {
-          box.textContent = data.watchlist && data.watchlist.length ? "Waiting for the engine to publish levels…" : "No symbols on today's watchlist.";
-          return;
+        const maxN = data.watchlist_max != null ? data.watchlist_max : 4;
+        const wlCount = data.watchlist_count != null ? data.watchlist_count : (data.watchlist || []).length;
+        if (watchHeading) {
+          watchHeading.textContent = "Today's watchlist (" + wlCount + " of max " + maxN + ")";
         }
-        data.symbols.forEach((sym) => box.appendChild(renderLiveSymbolCard(sym)));
+        renderOpenPositionsTable(data.open_positions || []);
+        const watchCards = data.watchlist_cards || (data.symbols || []).filter(
+          (s) => s.panel !== "carried_position" && (!data.watchlist || data.watchlist.includes(s.symbol))
+        );
+        const carriedCards = data.carried_cards || (data.symbols || []).filter(
+          (s) => s.panel === "carried_position" || (data.watchlist && !data.watchlist.includes(s.symbol))
+        );
+        watchBox.innerHTML = "";
+        carriedBox.innerHTML = "";
+        if (!watchCards.length) {
+          watchBox.textContent = data.watchlist && data.watchlist.length
+            ? "Waiting for levels…"
+            : "No symbols on today's watchlist.";
+        } else {
+          watchCards.forEach((sym) => watchBox.appendChild(renderLiveSymbolCard(sym)));
+        }
+        if (carriedCards.length) {
+          carriedSection.classList.remove("hidden");
+          carriedCards.forEach((sym) => carriedBox.appendChild(renderLiveSymbolCard(sym)));
+        } else if (carriedSection) {
+          carriedSection.classList.add("hidden");
+        }
       } catch (error) {
         meta.textContent = "Live monitor failed to load";
-        box.textContent = "Could not load live levels.";
+        if (watchBox) watchBox.textContent = "Could not load live levels.";
       }
     }
     function setLight(id, text, tone, hint) {
@@ -738,7 +857,7 @@
           }).join(", ")
         : "No watchlist";
       const trades = await get("/api/trades/today");
-      renderTrades(trades.rows);
+      renderTrades(trades.rows, trades.open_rows);
       loadOptimizerResults();
     }
     function renderOptimizer(box, rows) {

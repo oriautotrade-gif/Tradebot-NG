@@ -132,14 +132,30 @@ def params_from_json(payload: str | None) -> TradeParams:
 
 def trade_params_for_engine(payload: str | dict | TradeParams, settings) -> TradeParams:
     """Optimizer params plus DNA+risk fields that are not part of the search."""
+    from live_trader.param_policy import normalize_params_dict
+
+    meta_holder: dict = {}
     if isinstance(payload, TradeParams):
         base = payload
+        effective_tf = base.timeframe
     elif isinstance(payload, dict):
-        base = TradeParams(**{key: payload[key] for key in TradeParams.__dataclass_fields__ if key in payload})
+        normalized, meta_holder = normalize_params_dict(payload, settings)
+        base = TradeParams(
+            **{key: normalized[key] for key in TradeParams.__dataclass_fields__ if key in normalized}
+        )
+        effective_tf = base.timeframe
     else:
-        base = params_from_json(payload if isinstance(payload, str) else json.dumps(payload))
+        raw = params_from_json(payload if isinstance(payload, str) else json.dumps(payload))
+        normalized, meta_holder = normalize_params_dict(
+            {key: getattr(raw, key) for key in TradeParams.__dataclass_fields__},
+            settings,
+        )
+        base = TradeParams(
+            **{key: normalized[key] for key in TradeParams.__dataclass_fields__ if key in normalized}
+        )
+        effective_tf = base.timeframe
     return TradeParams(
-        timeframe=base.timeframe,
+        timeframe=effective_tf,
         open_buffer_mins=int(settings.open_buffer_mins),
         overextension_pct=base.overextension_pct,
         min_rvol=base.min_rvol,
@@ -208,8 +224,10 @@ class SymbolTrader:
         log_dir: Path | None = None,
         max_spread_pct: float | None = None,
         margin_requirement: dict[str, float] | None = None,
+        entries_allowed: bool = True,
     ) -> None:
         self.symbol = symbol.upper()
+        self.entries_allowed = bool(entries_allowed)
         self.margin_requirement = dict(margin_requirement or {})
         self.settings = settings
         self.risk = risk
@@ -410,6 +428,8 @@ class SymbolTrader:
 
     def consider_entry(self, bid: float, ask: float, now: datetime) -> bool:
         """Ask for a paper entry when the simulator rules pass. Otherwise leave the book alone."""
+        if not self.entries_allowed:
+            return False
         if self.settings.trading_environment != "paper":
             return False
         if self.state == TraderState.COOLDOWN:
