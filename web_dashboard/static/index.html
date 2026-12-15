@@ -1602,8 +1602,29 @@
     const MANUAL_PROFILE_FIELD_KEYS = [
       "daily_profit_target_pct", "max_daily_loss_pct", "max_trade_loss_pct", "max_trades_per_day",
       "min_position_value_usd", "max_daily_stocks", "max_concurrent_positions", "capital_allocation_mode",
-      "trade_params", "symbol_trade_params"
+      "watchlist_symbols", "trade_params", "symbol_trade_params"
     ];
+    let settingsDirty = false;
+    function markSettingsDirty() {
+      settingsDirty = true;
+      const status = document.getElementById("settings-save-status");
+      const btn = document.getElementById("save");
+      if (status && !status.textContent.startsWith("Saved")) {
+        status.className = "text-sm mt-2 text-amber-300";
+        status.textContent = "Unsaved changes — click Save settings.";
+      }
+      if (btn) btn.classList.add("ring-2", "ring-amber-400");
+    }
+    function markSettingsSaved(msg) {
+      settingsDirty = false;
+      const btn = document.getElementById("save");
+      if (btn) btn.classList.remove("ring-2", "ring-amber-400");
+      const status = document.getElementById("settings-save-status");
+      if (status) {
+        status.className = "text-sm mt-2 text-emerald-300";
+        status.textContent = msg;
+      }
+    }
     const MANUAL_TRADE_PARAM_KEYS = [
       "timeframe", "open_buffer_mins", "overextension_pct", "min_rvol",
       "initial_stop_offset_pct", "trailing_step_pct", "stop_update_delay_sec"
@@ -1965,9 +1986,18 @@
       );
       syncManualStockEditorVisibility();
       updateAutoJobButtons(settingsFullPayload.trading_mode || "automatic");
+      const saveBtn = document.getElementById("save");
+      if (saveBtn) saveBtn.classList.remove("ring-2", "ring-amber-400");
     }
+    document.getElementById("manual-live-params")?.addEventListener("input", () => markSettingsDirty());
+    document.getElementById("settings-form")?.addEventListener("input", () => markSettingsDirty());
     document.getElementById("profile-editor-mode")?.addEventListener("change", async () => {
+      if (settingsDirty && !confirm("Discard unsaved changes and switch parameter set?")) {
+        document.getElementById("profile-editor-mode").value = editingProfile;
+        return;
+      }
       editingProfile = document.getElementById("profile-editor-mode").value;
+      settingsDirty = false;
       await loadSettings();
     });
     document.getElementById("manual-symbol-add")?.addEventListener("click", () => {
@@ -1986,6 +2016,7 @@
       list.push(sym);
       input.value = "";
       renderManualStockList(list, cap);
+      markSettingsDirty();
     });
     function field(key, value, settings) {
       const wrap = document.createElement("fieldset");
@@ -2133,13 +2164,12 @@
       SHARED_SETTINGS_KEYS.forEach((key) => { if (key in next) full[key] = next[key]; });
       const profilePatch = {};
       profileFieldKeys(editingProfile).forEach((key) => { if (key in next) profilePatch[key] = next[key]; });
-      if (full.manual_profile && full.manual_profile.watchlist_symbols) {
-        profilePatch.watchlist_symbols = full.manual_profile.watchlist_symbols;
-      }
-      if (editingProfile === "manual" && full.manual_profile) {
-        profilePatch.watchlist_symbols = full.manual_profile.watchlist_symbols || profilePatch.watchlist_symbols;
-        if (full.manual_profile.symbol_trade_params) {
-          profilePatch.symbol_trade_params = full.manual_profile.symbol_trade_params;
+      if (editingProfile === "manual") {
+        const mp = full.manual_profile || {};
+        profilePatch.watchlist_symbols = [...(mp.watchlist_symbols || [])];
+        profilePatch.symbol_trade_params = mp.symbol_trade_params ? JSON.parse(JSON.stringify(mp.symbol_trade_params)) : {};
+        if (mp.trade_params && !profilePatch.trade_params) {
+          profilePatch.trade_params = mp.trade_params;
         }
       }
       full[editingProfile + "_profile"] = { ...(full[editingProfile + "_profile"] || {}), ...profilePatch };
@@ -2159,14 +2189,28 @@
         if (!confirm("Switch the engine to LIVE?")) return;
         if (!confirm("Confirm again: LIVE uses the live account.")) return;
       }
+      const saveBtn = document.getElementById("save");
+      if (saveBtn) {
+        saveBtn.disabled = true;
+        saveBtn.textContent = "Saving…";
+      }
+      status.className = "text-sm mt-2 text-slate-300";
+      status.textContent = "Saving settings…";
       const result = await postJson("/api/settings", { ...full, editing_profile: editingProfile });
       const body = result.body;
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = "Save settings";
+      }
       if (result.ok) {
-        status.className = "text-sm mt-2 text-emerald-300";
-        let msg = "Settings saved (" + body.trading_environment + ", " + (body.trading_mode || activeMode) + ")";
+        let msg = "Saved — " + (body.trading_environment || "paper") + ", " + (body.trading_mode || activeMode);
+        if (editingProfile === "manual" && full.manual_profile && full.manual_profile.watchlist_symbols) {
+          msg += ". Manual symbols: " + full.manual_profile.watchlist_symbols.join(", ");
+        }
         if (body.restarted) msg += ". Engine restarted.";
-        else if (body.needs_engine_restart) msg += ". Use Restart engine when flat to apply mode change.";
-        status.textContent = msg;
+        else if (body.needs_engine_restart) msg += ". Restart engine when flat to apply mode change.";
+        markSettingsSaved(msg);
+        settingsFullPayload = JSON.parse(JSON.stringify(full));
         await loadSettings();
         refreshHeader();
         paintTradingModeBadge(body.trading_mode || activeMode);

@@ -170,13 +170,18 @@ def create_app(
 
     @app.post("/api/settings")
     def post_settings(body: dict):
+        patch = dict(body) if isinstance(body, dict) else {}
+        editing_profile = patch.pop("editing_profile", None)
+        mirror_body = dict(patch)
+        if editing_profile in {"automatic", "manual"}:
+            mirror_body["editing_profile"] = editing_profile
         current = load_settings(app.state.settings_path)
-        proposed = _merge_settings(current, body)
+        proposed = _merge_settings(current, patch)
         switching_live = proposed.trading_environment == "live" and current.trading_environment != "live"
         staying_live = proposed.trading_environment == "live"
         if staying_live and not _live_keys_present(_env(app)):
             raise HTTPException(status_code=400, detail="live keys are empty")
-        proposed = _mirror_profile_edits(proposed, body)
+        proposed = _mirror_profile_edits(proposed, mirror_body)
         save_settings(proposed, app.state.settings_path, source="dashboard", actor="user")
         restarted = False
         mode_changed = proposed.trading_mode != current.trading_mode
