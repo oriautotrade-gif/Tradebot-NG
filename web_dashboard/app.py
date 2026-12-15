@@ -235,10 +235,20 @@ def create_app(
                 raise HTTPException(status_code=422, detail="replay_days must be an integer") from exc
         use_draft = bool(body.get("use_draft"))
         draft_profile = body.get("manual_profile") if use_draft else None
+        replay_stop_mode = body.get("replay_dynamic_stop_mode")
+        if replay_stop_mode is not None:
+            replay_stop_mode = str(replay_stop_mode).strip().lower()
+            if replay_stop_mode not in {"off", "tiered"}:
+                raise HTTPException(status_code=422, detail="replay_dynamic_stop_mode must be off or tiered")
         job_id = _start_job(
             app,
             "manual_replay",
-            lambda: _run_manual_replay_job(app, replay_days=replay_days, draft_profile=draft_profile),
+            lambda: _run_manual_replay_job(
+                app,
+                replay_days=replay_days,
+                draft_profile=draft_profile,
+                replay_dynamic_stop_mode=replay_stop_mode,
+            ),
         )
         return {"job_id": job_id, "state": "running"}
 
@@ -984,6 +994,7 @@ def _run_manual_replay_job(
     *,
     replay_days: int | None,
     draft_profile: dict | None,
+    replay_dynamic_stop_mode: str | None = None,
 ) -> dict:
     from config.config_manager import finalize_settings
     from optimizer.manual_replay import run_manual_replay, symbols_and_params_from_settings
@@ -998,10 +1009,18 @@ def _run_manual_replay_job(
         settings = finalize_settings(Settings.model_validate(merged))
         source = "unsaved_form"
     symbols, overrides = symbols_and_params_from_settings(settings)
+    overrides = dict(overrides or {})
     if draft_profile:
         sym_params = draft_profile.get("symbol_trade_params") or {}
         if isinstance(sym_params, dict):
-            overrides = {str(k).upper(): dict(v) for k, v in sym_params.items() if isinstance(v, dict)}
+            for key, val in sym_params.items():
+                if isinstance(val, dict):
+                    overrides[str(key).upper()] = dict(val)
+    if replay_dynamic_stop_mode:
+        for sym in symbols:
+            key = str(sym).upper()
+            overrides.setdefault(key, {})
+            overrides[key]["dynamic_stop_mode"] = replay_dynamic_stop_mode
     days = replay_days if replay_days is not None else int(settings.manual_profile.simulation_days_per_stock or 10)
     cache = _first_cache(app.state.cache_dirs)
     day_count = int(replay_days if replay_days is not None else settings.manual_profile.simulation_days_per_stock or 10)
@@ -1107,6 +1126,9 @@ _RESULT_FIELDS = (
     "initial_stop_offset_pct",
     "trailing_step_pct",
     "stop_update_delay_sec",
+    "dynamic_stop_mode",
+    "tier_full_profit_pct",
+    "min_stop_offset_pct",
 )
 
 

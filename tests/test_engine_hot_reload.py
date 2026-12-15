@@ -148,6 +148,56 @@ def test_open_position_keeps_stop_params(tmp_path: Path, monkeypatch):
     assert engine.risk.settings.max_daily_loss_pct == updated.max_daily_loss_pct
 
 
+def test_open_position_keeps_dynamic_stop_params(tmp_path: Path, monkeypatch):
+    base = load_example_settings()
+    manual = base.model_copy(
+        update={
+            "trading_mode": "manual",
+            "manual_profile": base.manual_profile.model_copy(
+                update={
+                    "watchlist_symbols": ["NVDA"],
+                    "trade_params": base.manual_profile.trade_params.model_copy(
+                        update={"dynamic_stop_mode": "tiered", "tier_full_profit_pct": 0.45}
+                    ),
+                }
+            ),
+        }
+    )
+    settings_path = tmp_path / "settings.yaml"
+    save_settings(manual, settings_path, source="test")
+    monkeypatch.setattr("live_trader.engine.DEFAULT_SETTINGS_PATH", settings_path)
+    engine = _engine(tmp_path, manual)
+    trader = engine.traders[0]
+    trader.state = TraderState.IN_POSITION
+    trader.params = TradeParams(
+        **{
+            **trader.params.__dict__,
+            "dynamic_stop_mode": "tiered",
+            "tier_full_profit_pct": 0.45,
+            "min_stop_offset_pct": 0.08,
+        }
+    )
+    updated = manual.model_copy(
+        update={
+            "manual_profile": manual.manual_profile.model_copy(
+                update={
+                    "trade_params": manual.manual_profile.trade_params.model_copy(
+                        update={
+                            "dynamic_stop_mode": "off",
+                            "tier_full_profit_pct": 0.9,
+                            "min_stop_offset_pct": 0.2,
+                        }
+                    ),
+                }
+            ),
+        }
+    )
+    save_settings(updated, settings_path, source="test")
+    engine.maybe_reload_runtime(DAY)
+    assert trader.params.dynamic_stop_mode == "tiered"
+    assert trader.params.tier_full_profit_pct == 0.45
+
+
 def test_removed_watchlist_symbol_with_broker_position_stays(tmp_path: Path, monkeypatch):
     base = load_example_settings()
     manual = base.model_copy(

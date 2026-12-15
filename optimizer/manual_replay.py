@@ -24,9 +24,10 @@ TAPE_RETRIES = 2
 
 def _params_dict_for_symbol(settings: Settings, symbol: str, overrides: dict | None) -> dict:
     sym = str(symbol).upper()
+    base = manual_params_for_symbol(settings, sym)
     if overrides and sym in overrides:
-        return dict(overrides[sym])
-    return manual_params_for_symbol(settings, sym)
+        return {**base, **dict(overrides[sym])}
+    return base
 
 
 def _replay_sessions(engine: DataDownloader, replay_days: int) -> list[date]:

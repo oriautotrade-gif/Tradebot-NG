@@ -197,6 +197,9 @@ class TradeParamValues(BaseModel):
     initial_stop_offset_pct: float = Field(default=0.30, ge=0)
     trailing_step_pct: float = Field(default=0.20, ge=0)
     stop_update_delay_sec: int = Field(default=2, ge=0)
+    dynamic_stop_mode: Literal["off", "tiered"] = "off"
+    tier_full_profit_pct: float = Field(default=0.45, gt=0)
+    min_stop_offset_pct: float = Field(default=0.08, ge=0)
 
     @field_validator("timeframe")
     @classmethod

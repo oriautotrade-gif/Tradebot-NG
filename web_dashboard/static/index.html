@@ -210,6 +210,13 @@
               <input id="manual-replay-use-draft" type="checkbox" title="Run with the values on this form even if you have not clicked Save settings yet.">
               Use unsaved form values
             </label>
+            <label class="text-sm">Stop mode for replay
+              <select id="manual-replay-stop-mode" class="mt-1 block bg-slate-950 border border-slate-700 rounded px-2 py-1" title="Override dynamic_stop_mode for this replay only (saved settings used when “Use saved”).">
+                <option value="">Use saved</option>
+                <option value="off">Step trail only (off)</option>
+                <option value="tiered">Profit-tiered (hybrid)</option>
+              </select>
+            </label>
             <button id="manual-replay-run" type="button" class="bg-violet-700 hover:bg-violet-600 px-3 py-2 rounded font-semibold">Run manual replay</button>
           </div>
           <p id="manual-replay-status" class="text-sm text-slate-400"></p>
@@ -1666,6 +1673,9 @@
       "trade_params.min_rvol": "Minimum relative volume on the signal bar (bar volume ÷ median prior bars). Unit: ratio.",
       "trade_params.initial_stop_offset_pct": "First stop-market offset from entry bid/ask. Unit: percent of that quote.",
       "trade_params.trailing_step_pct": "Each favorable step ratchets the stop by this % of entry. Unit: percent.",
+      "trade_params.dynamic_stop_mode": "off = step trail only. tiered = profit-tiered distance from the favorable extreme, hybrid max(long)/min(short) with step trail so the stop never loosens.",
+      "trade_params.tier_full_profit_pct": "When unrealized gain reaches this %, tiered offset shrinks to the floor. Example: initial 0.30%, tier full 0.45%, at +0.45% MFE offset → min_stop_offset_pct.",
+      "trade_params.min_stop_offset_pct": "Floor for tiered stop distance from extreme (%). Example: extreme $100 long, floor 0.08% → stop no tighter than $99.92 below extreme.",
       "trade_params.stop_update_delay_sec": "Seconds the previous stop stays live before a trailing replace is sent. Unit: seconds."
     };
     const AUTOMATIC_ONLY_PROFILE_KEYS = new Set([
@@ -1700,7 +1710,8 @@
     }
     const MANUAL_TRADE_PARAM_KEYS = [
       "timeframe", "open_buffer_mins", "overextension_pct", "min_rvol",
-      "initial_stop_offset_pct", "trailing_step_pct", "stop_update_delay_sec"
+      "initial_stop_offset_pct", "trailing_step_pct", "stop_update_delay_sec",
+      "dynamic_stop_mode", "tier_full_profit_pct", "min_stop_offset_pct"
     ];
     const MANUAL_TRADE_LABELS = {
       timeframe: "Breakout candle width",
@@ -1709,7 +1720,10 @@
       min_rvol: "Min relative volume",
       initial_stop_offset_pct: "Initial stop offset (%)",
       trailing_step_pct: "Trailing step (%)",
-      stop_update_delay_sec: "Stop replace delay (sec)"
+      stop_update_delay_sec: "Stop replace delay (sec)",
+      dynamic_stop_mode: "Dynamic stop mode",
+      tier_full_profit_pct: "Tier full profit (%)",
+      min_stop_offset_pct: "Min stop offset (%)"
     };
     const MANUAL_TIMEFRAME_OPTIONS = ["3m", "4m", "5m", "10m", "rolling_5m"];
     function describe(path) {
@@ -1787,6 +1801,20 @@
           opt.value = tf;
           opt.textContent = tf;
           opt.selected = value === tf;
+          select.appendChild(opt);
+        });
+        label.appendChild(select);
+        return label;
+      }
+      if (path.endsWith(".dynamic_stop_mode")) {
+        const select = document.createElement("select");
+        select.dataset.path = path;
+        select.className = "mt-1 w-full bg-slate-950 border border-slate-700 rounded px-2 py-1";
+        [["off", "off (step only)"], ["tiered", "tiered (hybrid)"]].forEach(([val, text]) => {
+          const opt = document.createElement("option");
+          opt.value = val;
+          opt.textContent = text;
+          opt.selected = (value || "off") === val;
           select.appendChild(opt);
         });
         label.appendChild(select);
@@ -2247,6 +2275,8 @@
         return;
       }
       const body = { replay_days: replayDays, use_draft: !!(useDraft && useDraft.checked) };
+      const stopModeEl = document.getElementById("manual-replay-stop-mode");
+      if (stopModeEl && stopModeEl.value) body.replay_dynamic_stop_mode = stopModeEl.value;
       if (body.use_draft) body.manual_profile = manualProfileDraftFromForm();
       if (btn) { btn.disabled = true; btn.textContent = "Running…"; }
       if (status) status.textContent = "Starting manual replay…";

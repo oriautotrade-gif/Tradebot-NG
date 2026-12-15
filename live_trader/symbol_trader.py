@@ -41,6 +41,9 @@ class TradeParams:
     initial_stop_offset_pct: float = 0.30
     trailing_step_pct: float = 0.20
     stop_update_delay_sec: int = 2
+    dynamic_stop_mode: str = "off"
+    tier_full_profit_pct: float = 0.45
+    min_stop_offset_pct: float = 0.08
 
 
 SESSION_OPEN_MINUTE = 9 * 60 + 30
@@ -193,6 +196,9 @@ def trade_params_for_engine(payload: str | dict | TradeParams, settings) -> Trad
         initial_stop_offset_pct=base.initial_stop_offset_pct,
         trailing_step_pct=base.trailing_step_pct,
         stop_update_delay_sec=base.stop_update_delay_sec,
+        dynamic_stop_mode=getattr(base, "dynamic_stop_mode", "off"),
+        tier_full_profit_pct=getattr(base, "tier_full_profit_pct", 0.45),
+        min_stop_offset_pct=getattr(base, "min_stop_offset_pct", 0.08),
     )
 
 
@@ -517,23 +523,22 @@ class SymbolTrader:
             self.steps_armed = steps
 
     def _proposed_trailing_stop(self) -> float | None:
-        step = self.params.trailing_step_pct / 100.0
-        if step <= 0 or self.entry_price <= 0 or self.side is None:
+        from live_trader.dynamic_stop import propose_dynamic_stop
+
+        if self.side is None or self.entry_price <= 0:
             return None
-        if self.side == "long":
-            gain = self.extreme / self.entry_price - 1.0 if self.extreme > 0 else 0.0
-        else:
-            gain = (self.entry_price / self.extreme - 1.0) if self.extreme > 0 else 0.0
-        steps = int(gain / step)
-        if steps <= 0:
-            return None
-        moved = (steps - 1) * step
-        if self.side == "long":
-            return round(self.entry_price * (1.0 + moved), 2)
-        return round(self.entry_price * (1.0 - moved), 2)
+        return propose_dynamic_stop(
+            self.side,
+            self.entry_price,
+            self.extreme,
+            self.steps_armed,
+            self.params.__dict__,
+        )
 
     def _try_arm_trailing_stop(self, now: datetime) -> None:
-        if self.state != TraderState.IN_POSITION or self.entry_price <= 0:
+        from live_trader.dynamic_stop import stop_improves
+
+        if self.state != TraderState.IN_POSITION or self.entry_price <= 0 or self.side is None:
             return
         step = self.params.trailing_step_pct / 100.0
         if step <= 0:
@@ -543,17 +548,19 @@ class SymbolTrader:
         else:
             gain = (self.entry_price / self.extreme - 1.0) if self.extreme > 0 else 0.0
         steps = int(gain / step)
-        if steps <= self.steps_armed:
+        step_increased = steps > self.steps_armed
+        if steps > self.steps_armed:
+            self.steps_armed = steps
+        mode = str(self.params.dynamic_stop_mode or "off").lower()
+        if mode == "off" and not step_increased:
             return
-        self.steps_armed = steps
         proposed = self._proposed_trailing_stop()
         if proposed is None:
             return
-        if self.side == "long":
-            improves = proposed > (self.stop_price or 0.0)
-        else:
-            improves = proposed < (self.stop_price or float("inf"))
-        if not improves:
+        current = self.stop_price or (0.0 if self.side == "long" else float("inf"))
+        if not stop_improves(self.side, current, proposed):
+            return
+        if self.stop_price and abs(proposed - self.stop_price) < 0.005:
             return
         self.pending_stop = proposed
         self._schedule_stop()

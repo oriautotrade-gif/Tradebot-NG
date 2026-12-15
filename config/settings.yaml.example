@@ -11,6 +11,9 @@
     "initial_stop_offset_pct": 0.3
     "trailing_step_pct": 0.2
     "stop_update_delay_sec": 2
+    "dynamic_stop_mode": "off"
+    "tier_full_profit_pct": 0.45
+    "min_stop_offset_pct": 0.08
 "trading_environment": "paper"
 "llm_provider": "openrouter"
 "llm_model": "deepseek/deepseek-v4.1-flash"

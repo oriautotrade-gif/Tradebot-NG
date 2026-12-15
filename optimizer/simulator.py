@@ -37,6 +37,9 @@ class SimParams:
     initial_stop_offset_pct: float
     trailing_step_pct: float
     stop_update_delay_sec: int
+    dynamic_stop_mode: str = "off"
+    tier_full_profit_pct: float = 0.45
+    min_stop_offset_pct: float = 0.08
 
 
 def sim_params_from_mapping(params: SimParams | dict) -> SimParams:
@@ -507,6 +510,9 @@ def _open_position(state, pending_entry, now, bid, ask, slip):
             "initial_stop_offset_pct": params.initial_stop_offset_pct,
             "trailing_step_pct": params.trailing_step_pct,
             "stop_update_delay_sec": params.stop_update_delay_sec,
+            "dynamic_stop_mode": params.dynamic_stop_mode,
+            "tier_full_profit_pct": params.tier_full_profit_pct,
+            "min_stop_offset_pct": params.min_stop_offset_pct,
         },
     )
     trade.events.append(SimEvent(now, "entry", entry, bid, ask, None, side))
@@ -545,29 +551,43 @@ def _fill_exit(state, now, bid, ask, default_slip) -> bool:
 
 
 def _arm_trail(position, now, bid, ask, step, latency: timedelta) -> None:
-    """Live trailing: whole steps of gain from the fill price, stops in cents, one replace in flight at a time."""
+    """Live trailing: step + optional profit-tiered hybrid (mirrors SymbolTrader)."""
+    from live_trader.dynamic_stop import propose_dynamic_stop, stop_improves
+
     if step <= 0:
         return
-    if position["side"] == "long":
+    side = position["side"]
+    entry = float(position["entry"])
+    if side == "long":
         position["extreme"] = max(position["extreme"], bid)
-        gain = (position["extreme"] / position["entry"]) - 1.0
+        gain = (position["extreme"] / entry) - 1.0
     else:
         position["extreme"] = min(position["extreme"], ask)
-        gain = (position["entry"] / position["extreme"]) - 1.0 if position["extreme"] > 0 else 0.0
+        gain = (entry / position["extreme"]) - 1.0 if position["extreme"] > 0 else 0.0
     steps = int(gain / step)
-    if steps <= position["steps_armed"]:
+    step_increased = steps > position["steps_armed"]
+    if steps > position["steps_armed"]:
+        position["steps_armed"] = steps
+    snap = position["trade"].params_snapshot
+    mode = str(snap.get("dynamic_stop_mode") or "off").lower()
+    if mode == "off" and not step_increased:
         return
-    position["steps_armed"] = steps
-    moved = (steps - 1) * step
-    if position["side"] == "long":
-        proposed = round(position["entry"] * (1.0 + moved), 2)
-    else:
-        proposed = round(position["entry"] * (1.0 - moved), 2)
-    if not _stop_improves(position["side"], position["stop"], proposed):
+    proposed = propose_dynamic_stop(
+        side,
+        entry,
+        float(position["extreme"]),
+        int(position["steps_armed"]),
+        snap,
+    )
+    if proposed is None:
+        return
+    if not stop_improves(side, position["stop"], proposed):
+        return
+    if abs(proposed - position["stop"]) < 0.005:
         return
     position["pending_stop"] = proposed
     if position["pending_stop_time"] is None:
-        delay = int(position["trade"].params_snapshot["stop_update_delay_sec"])
+        delay = int(snap["stop_update_delay_sec"])
         position["pending_stop_time"] = now + timedelta(seconds=delay) + latency
 
 
