@@ -476,6 +476,73 @@ class SymbolTrader:
         if release_risk and was_open:
             self.risk.note_close()
 
+    def sync_trail_state_from_quotes(self, bid: float, ask: float) -> None:
+        """Re-seed extreme and steps_armed when adopting a broker position mid-trade."""
+        if self.side is None or self.entry_price <= 0:
+            return
+        step = self.params.trailing_step_pct / 100.0
+        if step <= 0:
+            return
+        if self.side == "long":
+            seed = bid if bid > 0 else self.extreme
+            if self.extreme <= 0:
+                self.extreme = max(seed, self.entry_price)
+            else:
+                self.extreme = max(self.extreme, bid) if bid > 0 else self.extreme
+            gain = self.extreme / self.entry_price - 1.0
+        else:
+            seed = ask if ask > 0 else self.extreme
+            if self.extreme <= 0:
+                self.extreme = min(seed, self.entry_price) if seed > 0 else self.entry_price
+            else:
+                self.extreme = min(self.extreme, ask) if ask > 0 else self.extreme
+            gain = (self.entry_price / self.extreme - 1.0) if self.extreme > 0 else 0.0
+        steps = int(gain / step)
+        if steps > self.steps_armed:
+            self.steps_armed = steps
+
+    def _proposed_trailing_stop(self) -> float | None:
+        step = self.params.trailing_step_pct / 100.0
+        if step <= 0 or self.entry_price <= 0 or self.side is None:
+            return None
+        if self.side == "long":
+            gain = self.extreme / self.entry_price - 1.0 if self.extreme > 0 else 0.0
+        else:
+            gain = (self.entry_price / self.extreme - 1.0) if self.extreme > 0 else 0.0
+        steps = int(gain / step)
+        if steps <= 0:
+            return None
+        moved = (steps - 1) * step
+        if self.side == "long":
+            return round(self.entry_price * (1.0 + moved), 2)
+        return round(self.entry_price * (1.0 - moved), 2)
+
+    def _try_arm_trailing_stop(self, now: datetime) -> None:
+        if self.state != TraderState.IN_POSITION or self.entry_price <= 0:
+            return
+        step = self.params.trailing_step_pct / 100.0
+        if step <= 0:
+            return
+        if self.side == "long":
+            gain = self.extreme / self.entry_price - 1.0
+        else:
+            gain = (self.entry_price / self.extreme - 1.0) if self.extreme > 0 else 0.0
+        steps = int(gain / step)
+        if steps <= self.steps_armed:
+            return
+        self.steps_armed = steps
+        proposed = self._proposed_trailing_stop()
+        if proposed is None:
+            return
+        if self.side == "long":
+            improves = proposed > (self.stop_price or 0.0)
+        else:
+            improves = proposed < (self.stop_price or float("inf"))
+        if not improves:
+            return
+        self.pending_stop = proposed
+        self._schedule_stop()
+
     def apply_broker_position(self, position) -> None:
         """Mirror an open Alpaca position for monitor cards and in-flight stop management."""
         qty = float(getattr(position, "qty", 0) or 0.0)
@@ -497,6 +564,7 @@ class SymbolTrader:
         if upl_pct is not None:
             self._monitor_unrealized_plpc = float(upl_pct)
         self.state = TraderState.IN_POSITION
+        self.sync_trail_state_from_quotes(float(self.bid or 0.0), float(self.ask or 0.0))
 
     def note_bar(self, when: datetime, high: float, low: float, volume: float, open_price: float) -> None:
         """Store one completed minute bar and refresh the levels quotes are judged against.
@@ -561,30 +629,11 @@ class SymbolTrader:
         self.ask = ask
         if self.state != TraderState.IN_POSITION or self.entry_price <= 0:
             return
-        step = self.params.trailing_step_pct / 100.0
-        if step <= 0:
-            return
         if self.side == "long":
-            self.extreme = max(self.extreme, bid)
-            gain = self.extreme / self.entry_price - 1.0
+            self.extreme = max(self.extreme, bid) if self.extreme > 0 else bid
         else:
-            self.extreme = min(self.extreme, ask)
-            gain = (self.entry_price / self.extreme - 1.0) if self.extreme > 0 else 0.0
-        steps = int(gain / step)
-        if steps <= self.steps_armed:
-            return
-        self.steps_armed = steps
-        moved = (steps - 1) * step
-        if self.side == "long":
-            proposed = round(self.entry_price * (1.0 + moved), 2)
-            improves = proposed > self.stop_price
-        else:
-            proposed = round(self.entry_price * (1.0 - moved), 2)
-            improves = proposed < self.stop_price
-        if not improves:
-            return
-        self.pending_stop = proposed
-        self._schedule_stop()
+            self.extreme = min(self.extreme, ask) if self.extreme > 0 else ask
+        self._try_arm_trailing_stop(now)
 
     def _schedule_stop(self) -> None:
         self._stop_generation += 1

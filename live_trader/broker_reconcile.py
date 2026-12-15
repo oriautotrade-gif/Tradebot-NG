@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -403,7 +403,7 @@ def _latest_filled_exit_order(client, symbol: str, side: str, after: datetime | 
         if kind not in ("stop", "market") and "stop" not in kind:
             continue
         when = _order_time(order)
-        if after is not None and when is not None and when < after:
+        if after is not None and when is not None and when <= after:
             continue
         return order
     return None
@@ -453,14 +453,22 @@ def reconcile_missed_exits(client, engine, now: datetime) -> None:
         filled_at = getattr(order, "filled_at", None) or now
         if isinstance(filled_at, str):
             filled_at = datetime.fromisoformat(filled_at.replace("Z", "+00:00"))
+        if entry_when is not None and filled_at is not None:
+            entry_cmp = entry_when if entry_when.tzinfo else entry_when.replace(tzinfo=timezone.utc)
+            fill_cmp = filled_at if filled_at.tzinfo else filled_at.replace(tzinfo=timezone.utc)
+            if fill_cmp <= entry_cmp:
+                continue
         kind = str(getattr(order.type, "value", order.type)).lower()
         reason = "stop" if "stop" in kind else "market"
         trader = engine.by_symbol.get(sym)
-        if trader is not None and trader.trade_id == row["trade_id"]:
-            trader.entry_price = float(row["entry_price"])
-            trader.qty = float(row["qty"])
-            trader.side = str(row["side"])
-            trader.state = TraderState.IN_POSITION
+        live_positions = _broker_positions_map(client)
+        touch_trader = (
+            trader is not None
+            and trader.trade_id == row["trade_id"]
+            and trader.state in {TraderState.IN_POSITION, TraderState.EXITING}
+            and sym not in live_positions
+        )
+        if touch_trader:
             trader.on_exit_fill(price, price, price, filled_at, reason)
         else:
             entry = float(row["entry_price"])
@@ -693,12 +701,34 @@ def ensure_protective_stops_for_broker(client, engine, now: datetime) -> None:
         if qty_raw == 0.0:
             continue
         side = "long" if qty_raw > 0 else "short"
-        if live_stops_for_symbol(client, sym, side):
-            continue
+        open_stops = live_stops_for_symbol(client, sym, side)
         by_symbol = getattr(engine, "by_symbol", None) or {}
         trader = by_symbol.get(sym)
-        if trader is not None and trader.state == TraderState.IN_POSITION:
-            ensure_initial_stop(trader, now, log_dir)
+        if trader is not None and trader.state in {
+            TraderState.IN_POSITION,
+            TraderState.ENTERING,
+            TraderState.COOLDOWN,
+        }:
+            trader.side = side
+            trader.qty = abs(qty_raw)
+            if float(getattr(pos, "avg_entry_price", 0) or 0.0) > 0:
+                trader.entry_price = float(getattr(pos, "avg_entry_price", 0) or 0.0)
+            trader.state = TraderState.IN_POSITION
+            mark = float(getattr(pos, "current_price", 0.0) or 0.0)
+            if mark > 0:
+                trader.bid = mark
+                trader.ask = mark
+            trader.sync_trail_state_from_quotes(float(trader.bid or 0.0), float(trader.ask or 0.0))
+            if open_stops:
+                _sync_stop_from_orders(trader, open_stops)
+                bid = float(trader.bid or mark or 0.0)
+                ask = float(trader.ask or mark or 0.0)
+                trader._try_arm_trailing_stop(now)
+            else:
+                ensure_initial_stop(trader, now, log_dir)
+                trader._try_arm_trailing_stop(now)
+            continue
+        if open_stops:
             continue
         qty = abs(qty_raw)
         entry = float(getattr(pos, "avg_entry_price", 0.0) or 0.0)
@@ -740,7 +770,12 @@ def reconcile_traders_with_broker(client, engine, now: datetime) -> None:
         if sym in broker_syms:
             trader.apply_broker_position(positions[sym])
             side = "long" if float(getattr(positions[sym], "qty", 0) or 0) > 0 else "short"
-            _sync_stop_from_orders(trader, live_stops_for_symbol(client, sym, side))
+            stops = live_stops_for_symbol(client, sym, side)
+            _sync_stop_from_orders(trader, stops)
+            bid = float(trader.bid or 0.0)
+            ask = float(trader.ask or 0.0)
+            if bid > 0 and ask > 0:
+                trader._try_arm_trailing_stop(now)
         elif trader.state in {TraderState.ENTERING, TraderState.IN_POSITION, TraderState.EXITING}:
             trader.clear_local_position()
     engine.risk.open_positions = len(broker_syms)
