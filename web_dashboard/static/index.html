@@ -1034,10 +1034,14 @@
         const u = Number(unrealized || 0);
         pnlLine = money(status.daily_pnl_usd) + " (realized " + money(r) + " + open " + money(u) + ")";
         const pct = percentText(status.daily_pnl_pct);
-        if (pct) pnlLine += " · " + pct + " on today's exits";
+        if (pct) {
+          pnlLine += " · " + pct + " of start-of-day equity";
+          const alt = percentText(status.daily_pnl_pct_entry_notional);
+          if (alt) pnlLine += " (" + alt + " on closed entry notional)";
+        }
       }
       document.getElementById("pnl").textContent = pnlLine;
-      document.getElementById("pnl").title = "Today's total: realized on trades closed today (New York date) plus unrealized on open positions at Alpaca.";
+      document.getElementById("pnl").title = "Today's total PnL in dollars. Percent is total PnL divided by start-of-day equity (current Alpaca equity minus today's total PnL). The parenthetical is the same day on sum of entry price times quantity for closed trades only.";
       document.getElementById("equity").textContent = status.equity_usd == null ? "unavailable" : money(status.equity_usd);
       document.getElementById("equity").title = "Net portfolio value. New entries size from equity, not cash.";
       document.getElementById("cash").textContent = status.cash_usd == null ? "unavailable" : money(status.cash_usd);

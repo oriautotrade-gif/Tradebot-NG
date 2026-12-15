@@ -140,6 +140,8 @@ def create_app(
             "trading_environment": settings.trading_environment,
             "daily_pnl_usd": pnl,
             "daily_pnl_pct": percent,
+            "daily_start_equity_usd": pnl_parts.get("start_equity_usd"),
+            "daily_pnl_pct_entry_notional": pnl_parts.get("realized_pct_entry_notional"),
             "daily_realized_usd": pnl_parts.get("realized_usd"),
             "daily_unrealized_usd": pnl_parts.get("unrealized_usd"),
             "cash_usd": snapshot["cash_usd"],
@@ -1642,15 +1644,30 @@ def pnl_percent(pnl, entry, qty) -> float | None:
 
 def _daily_pnl(db_path: Path, day: date, app: FastAPI | None = None) -> tuple[float, float | None, dict]:
     """Realized on NY exit date plus open unrealized from Alpaca."""
-    realized_usd, realized_pct = _realized_pnl_exit_day(db_path, day)
+    realized_usd, entry_notional_pct = _realized_pnl_exit_day(db_path, day)
     unrealized_usd = _unrealized_pnl_alpaca(app) if app is not None else 0.0
     total = realized_usd + unrealized_usd
-    parts = {"realized_usd": realized_usd, "unrealized_usd": unrealized_usd}
-    if realized_pct is None and total == unrealized_usd:
-        return total, None, parts
-    if realized_pct is not None and unrealized_usd == 0:
-        return total, realized_pct, parts
-    return total, realized_pct, parts
+    parts: dict = {
+        "realized_usd": realized_usd,
+        "unrealized_usd": unrealized_usd,
+        "realized_pct_entry_notional": entry_notional_pct,
+        "start_equity_usd": None,
+    }
+    equity_now: float | None = None
+    if app is not None:
+        snap = _paper_snapshot(app)
+        raw = snap.get("equity_usd")
+        if raw is not None:
+            try:
+                equity_now = float(raw)
+            except (TypeError, ValueError):
+                equity_now = None
+    if equity_now is not None and equity_now > 0:
+        start_equity = equity_now - total
+        parts["start_equity_usd"] = start_equity if start_equity > 0 else None
+        if start_equity and start_equity > 0:
+            return total, total / start_equity * 100.0, parts
+    return total, None, parts
 
 
 def _realized_pnl_exit_day(db_path: Path, day: date) -> tuple[float, float | None]:
