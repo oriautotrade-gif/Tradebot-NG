@@ -994,11 +994,16 @@ def _run_manual_replay_job(
             overrides = {str(k).upper(): dict(v) for k, v in sym_params.items() if isinstance(v, dict)}
     days = replay_days if replay_days is not None else int(settings.manual_profile.simulation_days_per_stock or 10)
     cache = _first_cache(app.state.cache_dirs)
+    day_count = int(replay_days if replay_days is not None else settings.manual_profile.simulation_days_per_stock or 10)
     symbol_count = len(symbols)
 
     def on_replay(**fields) -> None:
-        if "total" not in fields and symbol_count:
-            fields = {**fields, "total": symbol_count}
+        phase = fields.get("phase") or "manual_replay"
+        if "total" not in fields:
+            if phase == "download" and symbol_count:
+                fields = {**fields, "total": symbol_count * max(1, day_count)}
+            elif symbol_count:
+                fields = {**fields, "total": symbol_count}
         fields.setdefault("phase", "manual_replay")
         _note_progress(app, **fields)
 

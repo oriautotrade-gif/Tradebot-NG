@@ -35,3 +35,9 @@ def test_manual_replay_runs_four_symbols_four_days():
     assert len(result["symbols"]) == 4
     assert len(result["replay_days"]) == 4
     assert len(result["rows"]) == 16
+    for row in result["rows"]:
+        assert row.get("tape_status") in {"cached", "downloaded", "failed", "ready"}
+        if row["tape_status"] == "failed":
+            assert row.get("tape_detail")
+    failed = [r for r in result["rows"] if r["tape_status"] == "failed"]
+    assert not failed, failed

@@ -2073,11 +2073,16 @@
       const progress = job.progress || {};
       if (job.state === "running" || job.state === "stalled") {
         const parts = ["Manual replay " + job.state];
+        const phase = progress.phase || "manual_replay";
+        if (phase === "download") parts.push("downloading tape");
         const done = Number(progress.finished) || 0;
         const total = Number(progress.total) || 0;
-        if (total > 0) parts.push("stock " + Math.min(done + 1, total) + " of " + total);
+        if (total > 0) {
+          parts.push(phase === "download" ? "session " + Math.min(done + 1, total) + " of " + total : "stock " + Math.min(done + 1, total) + " of " + total);
+        }
         if (progress.symbol) parts.push(progress.symbol);
         if (progress.day) parts.push(progress.day);
+        if (progress.quote_chunks) parts.push("quotes " + progress.quote_chunk + "/" + progress.quote_chunks);
         if (job.elapsed_sec != null) parts.push(formatElapsed(job.elapsed_sec));
         return parts.join(" · ");
       }
@@ -2093,11 +2098,13 @@
       const columns = [
         ["Date", "Replay session (New York calendar day)."],
         ["Symbol", "Ticker."],
+        ["Tape", "cached, downloaded from Alpaca, or failed."],
         ["Trades", "Closed trades that day."],
         ["PnL $", "Closed profit or loss in US dollars."],
         ["PnL %", "Versus entry notional when quantity is known."],
         ["Best day", "Highest PnL % day for this symbol in this run."],
-        ["Why", "No-trade reason, missing tape, or blank when trades closed."]
+        ["Why", "Simulator outcome or skip reason."],
+        ["Tape detail", "Alpaca/cache note when tape failed or was fetched."]
       ];
       const table = document.createElement("table");
       table.className = "w-full text-left";
@@ -2119,11 +2126,13 @@
         [
           row.date,
           row.symbol,
+          row.tape_status || "",
           String(row.trade_count != null ? row.trade_count : ""),
           row.pnl_usd == null ? "" : money(row.pnl_usd),
           percentText(row.pnl_pct),
           row.is_best_day ? "Yes" : "",
-          why
+          why,
+          row.tape_detail || ""
         ].forEach((text, i) => {
           const cell = document.createElement("td");
           cell.className = "pr-3 whitespace-nowrap align-top";
