@@ -158,20 +158,12 @@
           <ul id="manual-symbol-list" class="text-sm space-y-1"></ul>
         </div>
       </div>
+      <div id="dna-automatic-only">
       <div id="dna-conclusion" class="mb-4 bg-slate-900 rounded p-3" title="What the last DNA calibration wrote: the targets and the floors every later pick uses.">
         <h2 class="font-semibold mb-2" title="Targets and floors produced by calibrating the template stocks.">DNA run</h2>
         <p id="dna-conclusion-note" class="text-sm text-slate-300 mb-2" title="Which symbols were measured, and when.">Loading the saved DNA profile.</p>
         <div id="dna-conclusion-table" class="text-sm text-slate-300 overflow-x-auto" title="Each target or floor, the saved number, and what that limit does."></div>
       </div>
-      <form id="settings-form" class="space-y-4 max-w-3xl" title="Every settings group. Hover a field for its unit."></form>
-      <div class="mt-4 flex gap-2">
-        <button id="save" type="button" class="bg-sky-700 px-3 py-2 rounded" title="Save these settings. Switching to live asks twice, then restarts the trading engine. Live is refused when the live keys are empty.">Save settings</button>
-        <button id="calibrate" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Recompute DNA targets from the reference symbols. This downloads market data and rewrites the DNA profile. It does not place an order.">Calibrate DNA</button>
-        <button id="pick" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Score every screener candidate, including DNA template stocks, with the same calculation. Failures stay visible. Does not run the optimizer or place an order.">Pick stocks</button>
-        <button id="optimize" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Replay the last simulation_days_per_stock sessions, one scored name at a time, and keep a name only when its best day is at least 0.5% of entry notional. It does not place an order.">Run optimizer</button>
-      </div>
-      <p id="settings-save-status" class="text-sm mt-2" role="status" title="Whether the last settings save succeeded and why it failed when it did not."></p>
-      <p id="job" class="text-sm text-slate-300 mt-2" title="Whether the last save, DNA job, or optimizer job is running, done, or failed."></p>
       <div class="mt-4 bg-slate-900 rounded p-3 overflow-x-auto" title="Every screener candidate after Pick stocks, including names that failed the DNA floors.">
         <h2 class="font-semibold mb-2" title="Every name, including a DNA template stock, is ranked by the same similarity calculation.">Stock pick</h2>
         <p id="pick-status" class="text-sm text-slate-300 mb-2" title="Running, done, or failed for the stock-pick job in this dashboard process."></p>
@@ -196,6 +188,26 @@
         <p data-optimizer-days class="text-sm text-slate-300 mb-2" title="The session dates this optimizer job replayed.">Days checked: waiting for the last optimizer job.</p>
         <div data-optimizer-table class="text-sm text-slate-300 overflow-x-auto" title="Date, symbol, dollar profit, percent of entry notional, the parameters for that stock, and whether the walk kept or dropped it and why."></div>
       </div>
+      </div>
+      <div id="manual-live-params" class="hidden mb-4 bg-slate-900 rounded p-3 border border-violet-900" title="Parameters the live engine uses in manual mode. No DNA or optimizer fields.">
+        <h2 class="font-semibold mb-2 text-violet-100">Manual live trading parameters</h2>
+        <p class="text-sm text-slate-400 mb-3">These values are sent to the engine exactly as saved. Defaults apply to every watchlist symbol unless you set a per-symbol override.</p>
+        <div id="manual-risk-fields" class="space-y-4 mb-4"></div>
+        <fieldset class="border border-slate-700 rounded p-3 mb-4">
+          <legend class="px-1 text-sm text-slate-300">Default trade parameters (all symbols)</legend>
+          <div id="manual-trade-defaults" class="grid md:grid-cols-2 gap-2"></div>
+        </fieldset>
+        <div id="manual-symbol-overrides" class="text-sm text-slate-400">Per-symbol overrides appear under each ticker in the manual watchlist.</div>
+      </div>
+      <form id="settings-form" class="space-y-4 max-w-3xl" title="Every settings group. Hover a field for its unit."></form>
+      <div class="mt-4 flex flex-wrap gap-2">
+        <button id="save" type="button" class="bg-sky-700 px-3 py-2 rounded" title="Save these settings. Switching to live asks twice, then restarts the trading engine. Live is refused when the live keys are empty.">Save settings</button>
+        <button id="calibrate" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Recompute DNA targets from the reference symbols. This downloads market data and rewrites the DNA profile. It does not place an order.">Calibrate DNA</button>
+        <button id="pick" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Score every screener candidate, including DNA template stocks, with the same calculation. Failures stay visible. Does not run the optimizer or place an order.">Pick stocks</button>
+        <button id="optimize" type="button" class="bg-slate-700 px-3 py-2 rounded" title="Replay the last simulation_days_per_stock sessions, one scored name at a time, and keep a name only when its best day is at least 0.5% of entry notional. It does not place an order.">Run optimizer</button>
+      </div>
+      <p id="settings-save-status" class="text-sm mt-2" role="status" title="Whether the last settings save succeeded and why it failed when it did not."></p>
+      <p id="job" class="text-sm text-slate-300 mt-2" title="Whether the last save, DNA job, or optimizer job is running, done, or failed."></p>
     </section>
     <section id="strategy" class="hidden max-w-xl">
       <label class="block text-sm mb-2" for="sim-days" title="How many cached sessions the premarket simulator replays for each stock. A count of trading days. The default is 10, which is what the trainer uses today.">Simulation days per stock</label>
@@ -1574,8 +1586,38 @@
       simulation_days_per_stock: "How many past NY sessions the screener, nightly walk, and Optuna replay per stock. Unit: trading days (cached bars). Also on the Strategy tab as Save replay days. The optimizer takes the last N sessions from cache—N is this saved value only, not a hardcoded count. Default 10.",
       "learning_settings.auto_tighten_bounds": "When on, a losing pattern tightens an optimizer bound immediately. DNA targets stay put.",
       "learning_settings.blacklist_poor_fill_symbols": "When on, a name with bad live fills is benched for several sessions.",
-      "learning_settings.max_allowed_sim_vs_live_drift_pct": "Largest simulator-versus-live gap before a name is treated as unreliable, in percent."
+      "learning_settings.max_allowed_sim_vs_live_drift_pct": "Largest simulator-versus-live gap before a name is treated as unreliable, in percent.",
+      "trade_params.timeframe": "Candle width for prior high/low breakout levels (3m, 4m, 5m, 10m, or rolling_5m).",
+      "trade_params.open_buffer_mins": "Minutes after the NY open (09:30) before the engine may enter. Unit: minutes.",
+      "trade_params.overextension_pct": "Anti-chase cap: mid must stay within this % of the session open and prior extreme. Unit: percent.",
+      "trade_params.min_rvol": "Minimum relative volume on the signal bar (bar volume ÷ median prior bars). Unit: ratio.",
+      "trade_params.initial_stop_offset_pct": "First stop-market offset from entry bid/ask. Unit: percent of that quote.",
+      "trade_params.trailing_step_pct": "Each favorable step ratchets the stop by this % of entry. Unit: percent.",
+      "trade_params.stop_update_delay_sec": "Seconds the previous stop stays live before a trailing replace is sent. Unit: seconds."
     };
+    const AUTOMATIC_ONLY_PROFILE_KEYS = new Set([
+      "reference_symbols", "target_dna_profile", "optimizer_bounds", "open_buffer_mins",
+      "simulation_days_per_stock", "optimizer_trials", "min_traded_pnl_pct", "fallback_fill_watchlist"
+    ]);
+    const MANUAL_PROFILE_FIELD_KEYS = [
+      "daily_profit_target_pct", "max_daily_loss_pct", "max_trade_loss_pct", "max_trades_per_day",
+      "min_position_value_usd", "max_daily_stocks", "max_concurrent_positions", "capital_allocation_mode",
+      "trade_params", "symbol_trade_params"
+    ];
+    const MANUAL_TRADE_PARAM_KEYS = [
+      "timeframe", "open_buffer_mins", "overextension_pct", "min_rvol",
+      "initial_stop_offset_pct", "trailing_step_pct", "stop_update_delay_sec"
+    ];
+    const MANUAL_TRADE_LABELS = {
+      timeframe: "Breakout candle width",
+      open_buffer_mins: "Minutes after open",
+      overextension_pct: "Anti-chase limit (%)",
+      min_rvol: "Min relative volume",
+      initial_stop_offset_pct: "Initial stop offset (%)",
+      trailing_step_pct: "Trailing step (%)",
+      stop_update_delay_sec: "Stop replace delay (sec)"
+    };
+    const MANUAL_TIMEFRAME_OPTIONS = ["3m", "4m", "5m", "10m", "rolling_5m"];
     function describe(path) {
       return HINTS[path] || ("Setting " + path + ".");
     }
@@ -1610,17 +1652,132 @@
       "min_position_value_usd", "max_daily_stocks", "max_concurrent_positions", "capital_allocation_mode",
       "reference_symbols", "target_dna_profile", "optimizer_bounds", "open_buffer_mins",
       "simulation_days_per_stock", "optimizer_trials", "min_traded_pnl_pct", "fallback_fill_watchlist",
-      "watchlist_symbols", "trade_params"
+      "watchlist_symbols", "trade_params", "symbol_trade_params"
     ];
+    function profileFieldKeys(which) {
+      return which === "manual" ? MANUAL_PROFILE_FIELD_KEYS : PROFILE_FIELD_KEYS;
+    }
     const SKIP_FORM_KEYS = new Set(["automatic_profile", "manual_profile"]);
     function profileView(full, which) {
       const bucket = (full && full[which + "_profile"]) || {};
       const view = {};
       SHARED_SETTINGS_KEYS.forEach((key) => { if (full && key in full) view[key] = full[key]; });
-      PROFILE_FIELD_KEYS.forEach((key) => {
+      profileFieldKeys(which).forEach((key) => {
         if (key in bucket) view[key] = bucket[key];
       });
       return view;
+    }
+    function syncDnaAutomaticPanels() {
+      const auto = document.getElementById("dna-automatic-only");
+      const manualPanel = document.getElementById("manual-live-params");
+      const editing = editingProfile === "manual";
+      if (auto) auto.classList.toggle("hidden", editing);
+      if (manualPanel) manualPanel.classList.toggle("hidden", !editing);
+    }
+    function manualParamInput(path, value, labelText) {
+      const label = document.createElement("label");
+      label.className = "block text-sm mb-2";
+      const title = describe(path);
+      label.title = title;
+      const cap = document.createElement("span");
+      cap.className = "block text-slate-200";
+      cap.textContent = labelText;
+      cap.title = title;
+      label.appendChild(cap);
+      if (path === "trade_params.timeframe" || path.endsWith(".timeframe")) {
+        const select = document.createElement("select");
+        select.dataset.path = path;
+        select.className = "mt-1 w-full bg-slate-950 border border-slate-700 rounded px-2 py-1";
+        MANUAL_TIMEFRAME_OPTIONS.forEach((tf) => {
+          const opt = document.createElement("option");
+          opt.value = tf;
+          opt.textContent = tf;
+          opt.selected = value === tf;
+          select.appendChild(opt);
+        });
+        label.appendChild(select);
+        return label;
+      }
+      const input = document.createElement("input");
+      input.dataset.path = path;
+      input.type = Number.isInteger(value) ? "number" : "number";
+      input.step = Number.isInteger(value) ? "1" : "any";
+      input.value = value == null ? "" : value;
+      input.className = "mt-1 w-full bg-slate-950 border border-slate-700 rounded px-2 py-1";
+      input.title = title;
+      label.appendChild(input);
+      return label;
+    }
+    function renderManualLiveParams(mp) {
+      const riskBox = document.getElementById("manual-risk-fields");
+      const tradeBox = document.getElementById("manual-trade-defaults");
+      if (!riskBox || !tradeBox || !mp) return;
+      riskBox.innerHTML = "";
+      tradeBox.innerHTML = "";
+      const riskKeys = [
+        "daily_profit_target_pct", "max_daily_loss_pct", "max_trade_loss_pct", "max_trades_per_day",
+        "min_position_value_usd", "max_daily_stocks", "max_concurrent_positions", "capital_allocation_mode"
+      ];
+      const riskFs = document.createElement("fieldset");
+      riskFs.className = "border border-slate-700 rounded p-3";
+      const lg = document.createElement("legend");
+      lg.className = "px-1 text-sm text-slate-300";
+      lg.textContent = "Risk and sizing";
+      riskFs.appendChild(lg);
+      const grid = document.createElement("div");
+      grid.className = "grid md:grid-cols-2 gap-2";
+      riskKeys.forEach((key) => {
+        if (key in mp) grid.appendChild(control(key, mp[key]));
+      });
+      riskFs.appendChild(grid);
+      riskBox.appendChild(riskFs);
+      const tp = mp.trade_params || {};
+      MANUAL_TRADE_PARAM_KEYS.forEach((key) => {
+        const path = "trade_params." + key;
+        tradeBox.appendChild(manualParamInput(path, tp[key], MANUAL_TRADE_LABELS[key] || key));
+      });
+    }
+    function renderSymbolOverrideEditor(sym, mp) {
+      const overrides = mp.symbol_trade_params || {};
+      const has = Object.prototype.hasOwnProperty.call(overrides, sym);
+      const box = document.createElement("div");
+      box.className = "mt-2 pl-2 border-l border-slate-700 space-y-1 hidden";
+      box.dataset.overridePanel = sym;
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "text-xs text-violet-300";
+      toggle.textContent = has ? "Edit custom parameters" : "Use custom parameters for this symbol";
+      toggle.addEventListener("click", () => {
+        box.classList.toggle("hidden");
+        if (!has && box.classList.contains("hidden")) {
+          delete (mp.symbol_trade_params || {})[sym];
+        } else if (!has) {
+          mp.symbol_trade_params = mp.symbol_trade_params || {};
+          mp.symbol_trade_params[sym] = { ...(mp.trade_params || {}) };
+          rebuildOverrideFields(box, sym, mp.symbol_trade_params[sym]);
+        }
+      });
+      if (has) {
+        rebuildOverrideFields(box, sym, overrides[sym]);
+      }
+      const clear = document.createElement("button");
+      clear.type = "button";
+      clear.className = "text-xs text-slate-500 ml-2";
+      clear.textContent = "Use defaults";
+      clear.addEventListener("click", () => {
+        if (mp.symbol_trade_params) delete mp.symbol_trade_params[sym];
+        box.classList.add("hidden");
+        box.innerHTML = "";
+        toggle.textContent = "Use custom parameters for this symbol";
+      });
+      return { toggle, clear, box };
+    }
+    function rebuildOverrideFields(box, sym, values) {
+      box.innerHTML = "";
+      MANUAL_TRADE_PARAM_KEYS.forEach((key) => {
+        const path = "symbol_trade_params." + sym + "." + key;
+        box.appendChild(manualParamInput(path, values[key], MANUAL_TRADE_LABELS[key] || key));
+      });
     }
     function paintTradingModeBadge(mode) {
       const node = document.getElementById("trading-mode-badge");
@@ -1648,10 +1805,24 @@
       if (!list) return;
       list.innerHTML = "";
       const cap = maxStocks != null ? Number(maxStocks) : 4;
+      const mp = settingsFullPayload && settingsFullPayload.manual_profile;
       (symbols || []).forEach((sym) => {
         const row = document.createElement("li");
-        row.className = "flex items-center gap-2";
-        row.textContent = sym;
+        row.className = "flex flex-col gap-1";
+        const top = document.createElement("div");
+        top.className = "flex items-center gap-2 flex-wrap";
+        const name = document.createElement("span");
+        name.className = "font-medium";
+        name.textContent = sym;
+        if (mp && mp.symbol_trade_params && mp.symbol_trade_params[sym]) {
+          const badge = document.createElement("span");
+          badge.className = "text-xs text-violet-300";
+          badge.textContent = "custom params";
+          top.appendChild(name);
+          top.appendChild(badge);
+        } else {
+          top.appendChild(name);
+        }
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "text-red-400 text-xs";
@@ -1659,10 +1830,22 @@
         btn.title = "Remove " + sym + " from the manual watchlist.";
         btn.addEventListener("click", () => {
           if (!settingsFullPayload || !settingsFullPayload.manual_profile) return;
-          settingsFullPayload.manual_profile.watchlist_symbols = (settingsFullPayload.manual_profile.watchlist_symbols || []).filter((s) => s !== sym);
-          renderManualStockList(settingsFullPayload.manual_profile.watchlist_symbols, cap);
+          const profile = settingsFullPayload.manual_profile;
+          profile.watchlist_symbols = (profile.watchlist_symbols || []).filter((s) => s !== sym);
+          if (profile.symbol_trade_params) delete profile.symbol_trade_params[sym];
+          renderManualStockList(profile.watchlist_symbols, cap);
         });
-        row.appendChild(btn);
+        top.appendChild(btn);
+        row.appendChild(top);
+        if (mp) {
+          const editors = renderSymbolOverrideEditor(sym, mp);
+          top.appendChild(editors.toggle);
+          top.appendChild(editors.clear);
+          row.appendChild(editors.box);
+          if (mp.symbol_trade_params && mp.symbol_trade_params[sym]) {
+            editors.box.classList.remove("hidden");
+          }
+        }
         list.appendChild(row);
       });
       if (!(symbols || []).length) {
@@ -1673,7 +1856,7 @@
       }
     }
     function updateAutoJobButtons(activeMode) {
-      const disabled = activeMode === "manual";
+      const disabled = editingProfile === "manual" || activeMode === "manual";
       ["calibrate", "pick", "optimize"].forEach((id) => {
         const btn = document.getElementById(id);
         if (btn) {
@@ -1766,8 +1949,14 @@
       form.innerHTML = "";
       Object.keys(settingsPayload).forEach((key) => {
         if (SKIP_FORM_KEYS.has(key) || key === "trading_mode" || key === "watchlist_symbols") return;
+        if (editingProfile === "manual" && (key === "trade_params" || key === "symbol_trade_params" || AUTOMATIC_ONLY_PROFILE_KEYS.has(key))) return;
+        if (editingProfile === "manual" && MANUAL_PROFILE_FIELD_KEYS.includes(key) && key !== "trade_params" && key !== "symbol_trade_params") return;
         form.appendChild(field(key, settingsPayload[key], settingsPayload));
       });
+      if (editingProfile === "manual" && settingsFullPayload.manual_profile) {
+        renderManualLiveParams(settingsFullPayload.manual_profile);
+      }
+      syncDnaAutomaticPanels();
       renderDnaConclusion(settingsPayload);
       renderPickRules(settingsPayload);
       renderManualStockList(
@@ -1901,7 +2090,7 @@
     }
     function collect(source) {
       const next = JSON.parse(JSON.stringify(source));
-      document.querySelectorAll("#settings-form input, #settings-form select").forEach((input) => {
+      document.querySelectorAll("#settings-form input, #settings-form select, #manual-live-params input, #manual-live-params select, #manual-symbol-list input, #manual-symbol-list select").forEach((input) => {
         const path = input.dataset.path;
         if (!path) return;
         const parts = path.split(".");
@@ -1943,12 +2132,15 @@
       const full = JSON.parse(JSON.stringify(settingsFullPayload || {}));
       SHARED_SETTINGS_KEYS.forEach((key) => { if (key in next) full[key] = next[key]; });
       const profilePatch = {};
-      PROFILE_FIELD_KEYS.forEach((key) => { if (key in next) profilePatch[key] = next[key]; });
+      profileFieldKeys(editingProfile).forEach((key) => { if (key in next) profilePatch[key] = next[key]; });
       if (full.manual_profile && full.manual_profile.watchlist_symbols) {
         profilePatch.watchlist_symbols = full.manual_profile.watchlist_symbols;
       }
       if (editingProfile === "manual" && full.manual_profile) {
         profilePatch.watchlist_symbols = full.manual_profile.watchlist_symbols || profilePatch.watchlist_symbols;
+        if (full.manual_profile.symbol_trade_params) {
+          profilePatch.symbol_trade_params = full.manual_profile.symbol_trade_params;
+        }
       }
       full[editingProfile + "_profile"] = { ...(full[editingProfile + "_profile"] || {}), ...profilePatch };
       const modeChanged = (settingsFullPayload && settingsFullPayload.trading_mode) !== activeMode;

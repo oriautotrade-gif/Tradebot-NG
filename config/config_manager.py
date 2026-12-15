@@ -187,7 +187,7 @@ class LearningSettings(BaseModel):
 
 
 class TradeParamValues(BaseModel):
-    """Fixed trade parameters used in manual mode."""
+    """Live trade parameters (SimParams) — manual defaults or per-symbol overrides."""
 
     model_config = ConfigDict(extra="forbid")
     timeframe: str = "5m"
@@ -232,6 +232,12 @@ class ModeProfile(BaseModel):
     fallback_fill_watchlist: bool = False
     watchlist_symbols: list[str] = Field(default_factory=list)
     trade_params: TradeParamValues = Field(default_factory=TradeParamValues)
+    symbol_trade_params: dict[str, TradeParamValues] = Field(default_factory=dict)
+
+    @field_validator("symbol_trade_params")
+    @classmethod
+    def _symbol_param_keys(cls, value: dict[str, TradeParamValues]) -> dict[str, TradeParamValues]:
+        return {str(key).strip().upper(): item for key, item in value.items() if str(key).strip()}
 
     @field_validator("reference_symbols", "watchlist_symbols")
     @classmethod
@@ -254,7 +260,41 @@ def _snapshot_profile_from_flat(data: dict) -> dict:
         out["watchlist_symbols"] = []
     if "trade_params" not in out:
         out["trade_params"] = TradeParamValues().model_dump()
+    if "symbol_trade_params" not in out:
+        out["symbol_trade_params"] = {}
     return out
+
+
+# ModeProfile fields used only by picker / optimizer / DNA (automatic tab).
+AUTOMATIC_ONLY_PROFILE_FIELDS = frozenset(
+    {
+        "reference_symbols",
+        "target_dna_profile",
+        "optimizer_bounds",
+        "open_buffer_mins",
+        "simulation_days_per_stock",
+        "optimizer_trials",
+        "min_traded_pnl_pct",
+        "fallback_fill_watchlist",
+    }
+)
+
+# Fields the live engine reads in manual mode (plus watchlist).
+MANUAL_LIVE_PROFILE_FIELDS = frozenset(
+    {
+        "daily_profit_target_pct",
+        "max_daily_loss_pct",
+        "max_trade_loss_pct",
+        "max_trades_per_day",
+        "min_position_value_usd",
+        "max_daily_stocks",
+        "max_concurrent_positions",
+        "capital_allocation_mode",
+        "watchlist_symbols",
+        "trade_params",
+        "symbol_trade_params",
+    }
+)
 
 
 class Settings(BaseModel):

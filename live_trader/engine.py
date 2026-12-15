@@ -136,11 +136,13 @@ def load_watchlist(conn, day, settings: Settings) -> list[dict]:
         symbols = list(settings.manual_profile.watchlist_symbols[: settings.max_daily_stocks])
         if not symbols:
             return []
-        params_json = manual_trade_params_json(settings)
         return [
             {
                 "symbol": symbol.upper(),
-                "params": trade_params_for_engine(params_json, settings),
+                "params": trade_params_for_engine(
+                    manual_trade_params_json(settings, symbol.upper()),
+                    settings,
+                ),
                 "similarity_score": None,
                 "allocated_capital": None,
                 "entries_allowed": True,

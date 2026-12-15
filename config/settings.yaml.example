@@ -2,6 +2,7 @@
 "automatic_profile": {}
 "manual_profile":
   "watchlist_symbols": []
+  "symbol_trade_params": {}
   "trade_params":
     "timeframe": "5m"
     "open_buffer_mins": 5

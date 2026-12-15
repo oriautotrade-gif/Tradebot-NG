@@ -132,7 +132,20 @@ def params_from_json(payload: str | None) -> TradeParams:
 
 def trade_params_for_engine(payload: str | dict | TradeParams, settings) -> TradeParams:
     """Optimizer params plus DNA+risk fields that are not part of the search."""
+    from config.mode_profiles import manual_mode
     from live_trader.param_policy import normalize_params_dict
+
+    if manual_mode(settings):
+        if isinstance(payload, TradeParams):
+            raw = {key: getattr(payload, key) for key in TradeParams.__dataclass_fields__}
+        elif isinstance(payload, dict):
+            raw = dict(payload)
+        else:
+            raw = json.loads(payload or "{}")
+            if not isinstance(raw, dict):
+                raw = {}
+        fields = TradeParams.__dataclass_fields__
+        return TradeParams(**{key: raw[key] for key in fields if key in raw})
 
     meta_holder: dict = {}
     if isinstance(payload, TradeParams):

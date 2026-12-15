@@ -698,10 +698,12 @@ def _mirror_profile_edits(proposed: Settings, body: dict) -> Settings:
     if editing not in {"automatic", "manual"}:
         return proposed
     profile_key = f"{editing}_profile"
-    data = proposed.model_dump()
-    profile_patch = {key: data[key] for key in MODE_PROFILE_FIELDS if key in data}
-    data[profile_key] = {**data[profile_key], **profile_patch}
-    return Settings.model_validate(data)
+    incoming = body.get(profile_key)
+    if isinstance(incoming, dict):
+        data = proposed.model_dump()
+        data[profile_key] = incoming
+        return Settings.model_validate(data)
+    return proposed
 
 
 def _merge_settings(current: Settings, patch: dict) -> Settings:

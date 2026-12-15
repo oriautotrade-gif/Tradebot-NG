@@ -17,15 +17,19 @@ def manual_mode(settings: Settings) -> bool:
     return settings.trading_mode == "manual"
 
 
-def manual_trade_params_payload(settings: Settings) -> dict:
+def manual_trade_params_payload(settings: Settings, symbol: str | None = None) -> dict:
     profile = settings.manual_profile
-    payload = profile.trade_params.model_dump()
-    payload["open_buffer_mins"] = int(profile.trade_params.open_buffer_mins)
+    sym = str(symbol or "").strip().upper()
+    if sym and sym in profile.symbol_trade_params:
+        payload = profile.symbol_trade_params[sym].model_dump()
+    else:
+        payload = profile.trade_params.model_dump()
+    payload["open_buffer_mins"] = int(payload.get("open_buffer_mins", profile.trade_params.open_buffer_mins))
     return payload
 
 
-def manual_trade_params_json(settings: Settings) -> str:
-    return json.dumps(manual_trade_params_payload(settings), separators=(",", ":"))
+def manual_trade_params_json(settings: Settings, symbol: str | None = None) -> str:
+    return json.dumps(manual_trade_params_payload(settings, symbol), separators=(",", ":"))
 
 
 def resolve_watchlist_symbols(settings: Settings) -> list[str]:

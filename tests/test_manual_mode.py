@@ -68,6 +68,27 @@ def test_load_watchlist_manual_uses_settings_symbols(tmp_path: Path):
     assert resolve_watchlist_symbols(settings) == ["AAPL", "MSFT"]
 
 
+def test_manual_per_symbol_params_verbatim(tmp_path: Path):
+    from config.config_manager import TradeParamValues
+    from config.mode_profiles import manual_trade_params_payload
+    from live_trader.symbol_trader import trade_params_for_engine
+
+    settings = Settings(
+        trading_mode="manual",
+        manual_profile=ModeProfile(
+            watchlist_symbols=["AAA", "BBB"],
+            trade_params=TradeParamValues(timeframe="10m", trailing_step_pct=0.11),
+            symbol_trade_params={"BBB": TradeParamValues(timeframe="3m", trailing_step_pct=0.33)},
+        ),
+    )
+    default = trade_params_for_engine(manual_trade_params_payload(settings, "AAA"), settings)
+    assert default.timeframe == "10m"
+    assert default.trailing_step_pct == 0.11
+    custom = trade_params_for_engine(manual_trade_params_payload(settings, "BBB"), settings)
+    assert custom.timeframe == "3m"
+    assert custom.trailing_step_pct == 0.33
+
+
 def test_optimizer_endpoints_blocked_in_manual_mode(tmp_path: Path):
     from web_dashboard.app import create_app
 
