@@ -539,6 +539,11 @@ def pick_stocks(
     the optimizer. Rows are ranked by similarity. The optimizer walks that
     order and keeps a name only when its best day clears 0.5%.
     """
+    from config.mode_profiles import log_manual_skip, manual_mode
+
+    if manual_mode(settings):
+        log_manual_skip("optimizer", entry="pick_stocks")
+        return []
     profile = settings.target_dna_profile
     day_count = max(1, int(settings.simulation_days_per_stock))
     catalog = _paired_days(Path(cache_dir))

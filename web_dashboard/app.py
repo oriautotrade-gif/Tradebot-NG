@@ -79,6 +79,7 @@ def create_app(
     app.state.jobs = {}
     app.state.job_lock = threading.Lock()
     app.state.pick_rows = []
+    app.state.manual_replay = {"rows": [], "meta": {}}
     app.state.sessions = set()
 
     @app.middleware("http")
@@ -218,6 +219,32 @@ def create_app(
         job_id = _start_job(app, "optimizer", lambda: _run_optimizer(app))
         return {"job_id": job_id, "state": "running"}
 
+    @app.post("/api/manual/replay")
+    def manual_replay_start(body: dict):
+        settings = load_settings(app.state.settings_path)
+        if not manual_mode(settings):
+            raise HTTPException(status_code=400, detail="Manual replay is only available in manual mode")
+        replay_days = body.get("replay_days")
+        if replay_days is not None:
+            try:
+                replay_days = int(replay_days)
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=422, detail="replay_days must be an integer") from exc
+        use_draft = bool(body.get("use_draft"))
+        draft_profile = body.get("manual_profile") if use_draft else None
+        job_id = _start_job(
+            app,
+            "manual_replay",
+            lambda: _run_manual_replay_job(app, replay_days=replay_days, draft_profile=draft_profile),
+        )
+        return {"job_id": job_id, "state": "running"}
+
+    @app.get("/api/manual/replay/results")
+    def manual_replay_results():
+        payload = dict(app.state.manual_replay or {"rows": [], "meta": {}})
+        payload["job"] = _latest_job(app, "manual_replay")
+        return payload
+
     @app.get("/api/optimizer/status")
     def optimizer_run_banner():
         return _optimizer_banner(app)
@@ -236,6 +263,7 @@ def create_app(
 
     @app.post("/api/learning/{day}")
     def learning_for_date(day: str):
+        _require_automatic_trading(app, "Learning pass")
         try:
             parsed = date.fromisoformat(day)
         except ValueError as exc:
@@ -247,6 +275,7 @@ def create_app(
 
     @app.post("/api/apply-lesson")
     def apply_lesson(body: dict):
+        _require_automatic_trading(app, "Apply lesson to optimizer bounds")
         journal_id = body.get("journal_id")
         if not isinstance(journal_id, int):
             raise HTTPException(status_code=422, detail="journal_id must be an integer")
@@ -842,6 +871,12 @@ def _job(app: FastAPI, job_id: str) -> dict:
 def _run_dna(settings_path: Path) -> dict:
     from data_engine.dna_calibrator import calibrate
 
+    settings = load_settings(settings_path)
+    if manual_mode(settings):
+        from config.mode_profiles import log_manual_skip
+
+        log_manual_skip("optimizer", log_dir=None, entry="dna_calibrate_job")
+        raise RuntimeError("skipped: manual mode")
     result = calibrate(settings_path)
     return {"symbols": list(result.profile.calibrated_from_symbols)}
 
@@ -860,6 +895,11 @@ def _run_pick(app: FastAPI) -> dict:
     from data_engine.screener import load_liquid_universe, make_screener_client, pick_stocks
 
     settings = load_settings(app.state.settings_path)
+    if manual_mode(settings):
+        from config.mode_profiles import log_manual_skip
+
+        log_manual_skip("optimizer", log_dir=app.state.log_dir, entry="dna_pick_job")
+        return {"rows": [], "selected": []}
     cache = _first_cache(app.state.cache_dirs)
     engine = _market_engine(app, cache)
     rows = pick_stocks(
@@ -913,6 +953,44 @@ def _run_optimizer(app: FastAPI) -> dict:
     )
     app.state.pick_rows = rows
     return {"symbols": list(result.symbols), "watchlist_date": result.watchlist_date, "walk": result.walk}
+
+
+def _run_manual_replay_job(
+    app: FastAPI,
+    *,
+    replay_days: int | None,
+    draft_profile: dict | None,
+) -> dict:
+    from config.config_manager import finalize_settings
+    from optimizer.manual_replay import run_manual_replay, symbols_and_params_from_settings
+
+    settings = load_settings(app.state.settings_path)
+    if not manual_mode(settings):
+        raise RuntimeError("manual replay requires manual mode")
+    source = "saved"
+    if draft_profile and isinstance(draft_profile, dict):
+        merged = settings.model_dump()
+        merged["manual_profile"] = {**merged.get("manual_profile", {}), **draft_profile}
+        settings = finalize_settings(Settings.model_validate(merged))
+        source = "unsaved_form"
+    symbols, overrides = symbols_and_params_from_settings(settings)
+    if draft_profile:
+        sym_params = draft_profile.get("symbol_trade_params") or {}
+        if isinstance(sym_params, dict):
+            overrides = {str(k).upper(): dict(v) for k, v in sym_params.items() if isinstance(v, dict)}
+    days = replay_days if replay_days is not None else int(settings.manual_profile.simulation_days_per_stock or 10)
+    cache = _first_cache(app.state.cache_dirs)
+    result = run_manual_replay(
+        settings,
+        symbols=symbols,
+        replay_days=days,
+        cache_dir=cache,
+        log_dir=app.state.log_dir,
+        params_overrides=overrides,
+        source_label=source,
+    )
+    app.state.manual_replay = {"rows": result["rows"], "meta": result}
+    return result
 
 
 def _run_learning(app: FastAPI, day: date) -> dict:

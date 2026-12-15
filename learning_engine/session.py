@@ -41,6 +41,11 @@ def main() -> int:
 
 def _learn() -> None:
     settings = load_settings()
+    from config.mode_profiles import log_manual_skip, manual_mode
+
+    if manual_mode(settings):
+        log_manual_skip("learning", log_dir=ROOT / "logs", entry="session_learn")
+        return
     now = datetime.now(ET)
     conn = connect()
     try:

@@ -61,6 +61,11 @@ def run_calibration(
     force: bool = False,
 ) -> dict | None:
     """Recompute fill stats. Returns None when the clock has not reached 16:05."""
+    from config.mode_profiles import log_manual_skip, manual_mode
+
+    if manual_mode(settings):
+        log_manual_skip("learning", entry="run_calibration")
+        return None
     if not force and not learning_due(now, settings.trading_hours.timezone):
         return None
     comparisons = [_compare_trade(conn, trade, cache_dir, settings) for trade in _closed_trades(conn)]

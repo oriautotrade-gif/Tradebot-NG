@@ -59,6 +59,11 @@ def calibrate(
         raise ValueError("days must be positive")
     engine = downloader or DataDownloader(settings_path=settings_path)
     settings = load_settings(settings_path)
+    from config.mode_profiles import log_manual_skip, manual_mode
+
+    if manual_mode(settings):
+        log_manual_skip("optimizer", entry="calibrate")
+        raise RuntimeError("skipped: manual mode")
     chosen = [symbol.upper() for symbol in (symbols or settings.reference_symbols)]
     window = sessions if sessions is not None else engine.recent_sessions(days)
     if len(window) < 1:

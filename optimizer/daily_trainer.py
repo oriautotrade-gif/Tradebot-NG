@@ -320,6 +320,9 @@ def run_trainer(
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     settings = load_settings(settings_path or DEFAULT_SETTINGS_PATH)
     if settings.trading_mode == "manual":
+        from config.mode_profiles import log_manual_skip
+
+        log_manual_skip("optimizer", log_dir=log_dir, entry="run_trainer")
         day = datetime.now(ZoneInfo(settings.trading_hours.timezone)).date().isoformat()
         return TrainResult(
             symbols=[],

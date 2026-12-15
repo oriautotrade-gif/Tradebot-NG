@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from config.config_manager import ModeProfile, Settings
+from utils.logger import emit_log
+
+MANUAL_SKIP_MESSAGE = "skipped: manual mode"
 
 
 def active_profile(settings: Settings) -> ModeProfile:
@@ -15,6 +19,21 @@ def active_profile(settings: Settings) -> ModeProfile:
 
 def manual_mode(settings: Settings) -> bool:
     return settings.trading_mode == "manual"
+
+
+def log_manual_skip(component: str, *, log_dir: Path | None = None, **context: object) -> None:
+    emit_log(
+        component,
+        "INFO",
+        MANUAL_SKIP_MESSAGE,
+        context={"pipeline": component, **context},
+        log_dir=log_dir,
+    )
+
+
+def manual_params_for_symbol(settings: Settings, symbol: str) -> dict:
+    """Per-symbol or profile-default trade params as a plain dict (simulator/engine)."""
+    return manual_trade_params_payload(settings, symbol)
 
 
 def manual_trade_params_payload(settings: Settings, symbol: str | None = None) -> dict:

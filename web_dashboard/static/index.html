@@ -198,6 +198,22 @@
           <div id="manual-trade-defaults" class="grid md:grid-cols-2 gap-2"></div>
         </fieldset>
         <div id="manual-symbol-overrides" class="text-sm text-slate-400">Per-symbol overrides appear under each ticker in the manual watchlist.</div>
+        <fieldset class="border border-violet-800 rounded p-3 mt-4">
+          <legend class="px-1 text-sm text-violet-200">Manual replay (simulator)</legend>
+          <p class="text-xs text-slate-400 mb-2">Replays cached sessions for your manual watchlist. No picker, no Optuna, no watchlist or parameter writes.</p>
+          <div class="flex flex-wrap items-end gap-3 mb-2">
+            <label class="text-sm">Replay days
+              <input id="manual-replay-days" type="number" min="1" step="1" class="mt-1 block w-24 bg-slate-950 border border-slate-700 rounded px-2 py-1" title="How many recent cached NY session days to replay per symbol.">
+            </label>
+            <label class="text-sm flex items-center gap-2">
+              <input id="manual-replay-use-draft" type="checkbox" title="Run with the values on this form even if you have not clicked Save settings yet.">
+              Use unsaved form values
+            </label>
+            <button id="manual-replay-run" type="button" class="bg-violet-700 hover:bg-violet-600 px-3 py-2 rounded font-semibold">Run manual replay</button>
+          </div>
+          <p id="manual-replay-status" class="text-sm text-slate-400"></p>
+          <div id="manual-replay-table" class="text-sm text-slate-300 overflow-x-auto mt-2" title="One row per symbol per replay day."></div>
+        </fieldset>
       </div>
       <form id="settings-form" class="space-y-4 max-w-3xl" title="Every settings group. Hover a field for its unit."></form>
       <div class="mt-4 flex flex-wrap gap-2">
@@ -1976,6 +1992,11 @@
       });
       if (editingProfile === "manual" && settingsFullPayload.manual_profile) {
         renderManualLiveParams(settingsFullPayload.manual_profile);
+        const replayDays = document.getElementById("manual-replay-days");
+        if (replayDays && !replayDays.dataset.touched) {
+          replayDays.value = String(settingsFullPayload.manual_profile.simulation_days_per_stock || 10);
+        }
+        loadManualReplayResults();
       }
       syncDnaAutomaticPanels();
       renderDnaConclusion(settingsPayload);
@@ -1991,6 +2012,83 @@
     }
     document.getElementById("manual-live-params")?.addEventListener("input", () => markSettingsDirty());
     document.getElementById("settings-form")?.addEventListener("input", () => markSettingsDirty());
+    function collectScoped(seed, selector) {
+      const next = JSON.parse(JSON.stringify(seed));
+      document.querySelectorAll(selector).forEach((input) => {
+        const path = input.dataset.path;
+        if (!path) return;
+        const parts = path.split(".");
+        let cursor = next;
+        for (let i = 0; i < parts.length - 1; i += 1) {
+          const part = parts[i];
+          if (cursor[part] == null || typeof cursor[part] !== "object") cursor[part] = {};
+          cursor = cursor[part];
+        }
+        const leaf = parts[parts.length - 1];
+        const original = cursor[leaf];
+        if (input.tagName === "SELECT" && input.multiple) cursor[leaf] = Array.from(input.selectedOptions).map((o) => o.value);
+        else if (typeof original === "boolean") cursor[leaf] = input.checked;
+        else if (typeof original === "number") cursor[leaf] = Number(input.value);
+        else cursor[leaf] = input.value;
+      });
+      return next;
+    }
+    function manualProfileDraftFromForm() {
+      const seed = profileView(settingsFullPayload || {}, "manual");
+      const merged = collectScoped(seed, "#manual-live-params [data-path], #manual-symbol-list [data-path]");
+      merged.watchlist_symbols = (settingsFullPayload && settingsFullPayload.manual_profile && settingsFullPayload.manual_profile.watchlist_symbols) || [];
+      merged.symbol_trade_params = (settingsFullPayload && settingsFullPayload.manual_profile && settingsFullPayload.manual_profile.symbol_trade_params) || {};
+      return merged;
+    }
+    async function loadManualReplayResults() {
+      const box = document.getElementById("manual-replay-table");
+      const status = document.getElementById("manual-replay-status");
+      if (!box) return;
+      try {
+        const payload = await get("/api/manual/replay/results");
+        const meta = payload.meta || {};
+        if (status) {
+          if (payload.job && payload.job.state === "running") status.textContent = "Manual replay running…";
+          else if (meta.source) {
+            const label = meta.source === "unsaved_form" ? "unsaved form values" : "saved settings";
+            status.textContent = "Last replay used " + label + " on " + (meta.symbols || []).join(", ") + " (" + (meta.replay_days || []).length + " days).";
+          } else status.textContent = "No manual replay yet.";
+        }
+        renderOptimizer(box, payload.rows || []);
+      } catch (_err) {
+        if (status) status.textContent = "Could not load manual replay results.";
+      }
+    }
+    document.getElementById("manual-replay-days")?.addEventListener("input", (e) => { e.target.dataset.touched = "1"; });
+    document.getElementById("manual-replay-run")?.addEventListener("click", async () => {
+      const status = document.getElementById("manual-replay-status");
+      const btn = document.getElementById("manual-replay-run");
+      const daysEl = document.getElementById("manual-replay-days");
+      const useDraft = document.getElementById("manual-replay-use-draft");
+      const replayDays = Number(daysEl && daysEl.value);
+      if (!replayDays || replayDays < 1) {
+        alert("Enter at least one replay day.");
+        return;
+      }
+      const body = { replay_days: replayDays, use_draft: !!(useDraft && useDraft.checked) };
+      if (body.use_draft) body.manual_profile = manualProfileDraftFromForm();
+      if (btn) { btn.disabled = true; btn.textContent = "Running…"; }
+      if (status) status.textContent = "Starting manual replay…";
+      const result = await postJson("/api/manual/replay", body);
+      if (btn) { btn.disabled = false; btn.textContent = "Run manual replay"; }
+      if (!result.ok) {
+        if (status) status.textContent = "Replay failed: " + formatSaveError(result.body);
+        return;
+      }
+      const jobId = result.body.job_id;
+      for (let i = 0; i < 120; i += 1) {
+        const job = await get("/api/jobs/" + jobId);
+        if (status) status.textContent = "Manual replay: " + job.state + (job.error ? " — " + job.error : "");
+        if (job.state !== "running") break;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      await loadManualReplayResults();
+    });
     document.getElementById("profile-editor-mode")?.addEventListener("change", async () => {
       if (settingsDirty && !confirm("Discard unsaved changes and switch parameter set?")) {
         document.getElementById("profile-editor-mode").value = editingProfile;
