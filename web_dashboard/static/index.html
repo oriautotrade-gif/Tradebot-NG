@@ -38,14 +38,6 @@
       <div id="win-rate" class="text-lg font-semibold" title="Today's win rate from the trades database.">—</div>
       <div id="win-rate-5d" class="text-xs text-slate-500" title="Win rate over the last five NY calendar days (exit date)."></div>
     </div>
-    <div class="min-w-32" title="Cash in the Alpaca paper account, in US dollars. Can look high when shorts are open.">
-      <div class="text-xs text-slate-400" title="Paper account cash in US dollars.">Cash</div>
-      <div id="cash" class="text-lg font-semibold" title="Paper account cash in US dollars. Shows unavailable when the paper keys are missing or Alpaca did not answer.">…</div>
-    </div>
-    <div class="min-w-28" title="Alpaca buying power for new orders (margin rules apply).">
-      <div class="text-xs text-slate-400" title="Buying power in US dollars.">Buying power</div>
-      <div id="buying-power" class="text-lg font-semibold" title="Alpaca-reported buying power.">…</div>
-    </div>
     <div class="min-w-28" title="Whether the Alpaca paper account answered the last check. Refreshed about every 15 seconds.">
       <div class="text-xs text-slate-400" title="Alpaca paper account connection.">Alpaca</div>
       <div id="alpaca-state" class="text-lg font-semibold" title="connected means the paper account answered. unavailable means it did not, or the paper keys are missing.">…</div>
@@ -1090,9 +1082,6 @@
           winRate5d.textContent = "";
         }
       }
-      document.getElementById("cash").textContent = status.cash_usd == null ? "unavailable" : money(status.cash_usd);
-      const bp = document.getElementById("buying-power");
-      if (bp) bp.textContent = status.buying_power_usd == null ? "unavailable" : money(status.buying_power_usd);
       renderStatusLights(status);
       window._tradingMode = status.trading_mode || "automatic";
       paintTradingModeBadge(status.trading_mode || "automatic");
