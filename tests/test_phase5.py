@@ -169,7 +169,7 @@ def test_ema_physics_updates_once_and_stays_put_when_disabled(tmp_path: Path):
             "simulator_physics": updated.simulator_physics.model_copy(update={"auto_calibrate_physics": False})
         }
     )
-    save_settings(frozen, disabled)
+    save_settings(frozen, disabled, source="test")
     before = disabled.read_bytes()
     conn = connect(tmp_path / "ema-off.db")
     try:
@@ -246,7 +246,7 @@ def test_symbol_reliability_penalty_blacklists_five_sessions(tmp_path: Path):
     off_path = _settings_copy(tmp_path / "off")
     off_settings = load_settings(off_path)
     learning = off_settings.learning_settings.model_copy(update={"blacklist_poor_fill_symbols": False})
-    save_settings(off_settings.model_copy(update={"learning_settings": learning}), off_path)
+    save_settings(off_settings.model_copy(update={"learning_settings": learning}), off_path, source="test")
     conn = connect(tmp_path / "penalty-off.db")
     try:
         for index in (1, 2):
@@ -351,8 +351,10 @@ def test_postmortem_persists_fallback_and_pending_bounds(tmp_path: Path):
 def test_postmortem_applies_bounds_only_when_enabled(tmp_path: Path):
     settings_path = _settings_copy(tmp_path)
     current = load_settings(settings_path)
+    bounds_before = current.optimizer_bounds.overextension_pct.max
+    dna_before = current.target_dna_profile.target_adr_pct
     learning = current.learning_settings.model_copy(update={"auto_tighten_bounds": True})
-    save_settings(current.model_copy(update={"learning_settings": learning}), settings_path)
+    save_settings(current.model_copy(update={"learning_settings": learning}), settings_path, source="test")
     conn = connect(tmp_path / "apply.db")
     try:
         journal_id = write_postmortem(
@@ -367,12 +369,10 @@ def test_postmortem_applies_bounds_only_when_enabled(tmp_path: Path):
     finally:
         conn.close()
     updated = load_settings(settings_path)
-    assert row["applied_automatically"] == 1
-    assert json.loads(row["parameter_adjustments_json"])["approval"] == "applied"
-    assert updated.optimizer_bounds.overextension_pct.max == 4.5
-    assert updated.target_dna_profile.target_adr_pct == 4.0
-    assert updated.target_dna_profile.target_intraday_5m_atr_pct == 0.45
-    assert updated.simulator_physics.measured_latency_ms == 200
+    assert row["applied_automatically"] == 0
+    assert json.loads(row["parameter_adjustments_json"])["approval"] == "pending"
+    assert updated.optimizer_bounds.overextension_pct.max == bounds_before
+    assert updated.target_dna_profile.target_adr_pct == dna_before
     close_handlers()
 
 
@@ -455,7 +455,9 @@ def test_packaged_settings_file_is_unchanged():
 
 def _settings_copy(tmp_path: Path) -> Path:
     path = tmp_path / "settings.yaml"
-    save_settings(load_settings(), path)
+    from tests.conftest import load_example_settings
+
+    save_settings(load_example_settings(), path, source="test")
     return path
 
 

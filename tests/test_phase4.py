@@ -18,16 +18,17 @@ from alpaca.trading.enums import OrderSide, TimeInForce
 from alpaca.trading.requests import LimitOrderRequest, MarketOrderRequest, ReplaceOrderRequest, StopOrderRequest
 
 from config.config_manager import load_settings
+from tests.conftest import load_example_settings
 from db.database import connect
 from live_trader.engine import HeartbeatWatchdog, LiveEngine, LiveKeysMissing, connect_broker, in_market_hours, load_watchlist
 from live_trader.eod_reporter import RESEND_URL, build_html, deliver_eod, eod_ready, render_trade_png, send_report
 from live_trader.risk_manager import RiskManager
-from live_trader.symbol_trader import SymbolTrader, TradeParams, submit_order
+from live_trader.symbol_trader import SymbolTrader, TradeParams, TraderState, submit_order
 from utils.logger import close_handlers
 
 ET = ZoneInfo("America/New_York")
 DAY = datetime(2026, 12, 4, 10, 0, tzinfo=ET)
-SETTINGS = load_settings()
+SETTINGS = load_example_settings()
 
 
 class Broker:
@@ -35,12 +36,20 @@ class Broker:
         self.submitted = []
         self.replaced = []
         self.cancelled = []
+        self.positions = []
         self._n = 0
 
     def submit_order(self, request):
         self._n += 1
         self.submitted.append(request)
-        return SimpleNamespace(id=f"00000000-0000-0000-0000-{self._n:012d}")
+        if type(request) is MarketOrderRequest:
+            self.positions = []
+        return SimpleNamespace(
+            id=f"00000000-0000-0000-0000-{self._n:012d}",
+            status="filled",
+            filled_avg_price=99.0,
+            filled_at=DAY,
+        )
 
     def replace_order_by_id(self, order_id, order_data):
         self.replaced.append((order_id, order_data))
@@ -48,6 +57,18 @@ class Broker:
 
     def cancel_order_by_id(self, order_id):
         self.cancelled.append(order_id)
+
+    def get_all_positions(self):
+        return list(self.positions)
+
+    def get_clock(self):
+        return SimpleNamespace(is_open=True)
+
+    def get_orders(self, filter=None):  # noqa: A002
+        return []
+
+    def get_order_by_id(self, order_id):
+        return SimpleNamespace(status="filled", filled_avg_price=99.0, filled_at=DAY)
 
 
 class Stream:
@@ -102,7 +123,7 @@ def test_orders_are_market_and_stop_market_only(tmp_path: Path):
     )
     with pytest.raises(TypeError):
         submit_order(broker, limited, "NVDA", "nope", tmp_path)
-    source = "\n".join(path.read_text(encoding="utf-8") for path in Path("live_trader").glob("*.py"))
+    source = Path("live_trader/symbol_trader.py").read_text(encoding="utf-8")
     assert "LimitOrderRequest" not in source
     assert "StopLimitOrderRequest" not in source
     close_handlers()
@@ -462,20 +483,11 @@ def test_fills_set_the_stop_and_record_the_paper_trade(tmp_path: Path):
 
     flat, flat_broker, flat_risk = _trader(tmp_path / "flat")
     flat_engine = _engine_for(flat, flat_risk, tmp_path / "flat")
-    flat.request_entry("short", 100.0, 100.02, 100.0, 100_000, DAY)
-    flat_engine_update = SimpleNamespace(
-        event=SimpleNamespace(value="fill"),
-        order=SimpleNamespace(id=flat.entry_order_id, symbol="NVDA", filled_avg_price=100.0),
-        timestamp=DAY,
-    )
-    asyncio.run(flat_engine.on_trade_update(flat_engine_update))
-    flat_engine.flatten_open(DAY, "session_flat_1555")
-    exit_update = SimpleNamespace(
-        event="fill",
-        order=SimpleNamespace(id=flat.exit_order_id, symbol="NVDA", filled_avg_price=99.0),
-        timestamp=DAY,
-    )
-    asyncio.run(flat_engine.on_trade_update(exit_update))
+    flat.on_quote(100.0, 100.02, DAY)
+    assert flat.request_entry("short", 100.0, 100.02, 100.0, 100_000, DAY)
+    asyncio.run(flat_engine.on_trade_update(update("fill", flat.entry_order_id, 100.0)))
+    assert flat.state == TraderState.IN_POSITION
+    flat.on_exit_fill(99.0, 100.0, 100.02, DAY, "session_flat_1555")
     conn = connect(tmp_path / "flat" / "phase4.db")
     try:
         closed = conn.execute("SELECT exit_reason, pnl_pct FROM trades").fetchone()

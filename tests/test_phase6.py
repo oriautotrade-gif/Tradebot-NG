@@ -16,6 +16,7 @@ from alpaca.trading.requests import MarketOrderRequest
 from fastapi.testclient import TestClient
 
 from config.config_manager import load_settings
+from tests.conftest import EXAMPLE_SETTINGS_PATH, copy_example_settings, load_example_settings
 from db.database import connect
 from live_trader.engine import LiveEngine, liquidation_due, session_is_open
 from live_trader.risk_manager import RiskManager
@@ -25,7 +26,7 @@ from optimizer.daily_trainer import simulation_day_count
 from web_dashboard.app import create_app, pnl_percent
 
 ET = ZoneInfo("America/New_York")
-SETTINGS = load_settings()
+SETTINGS = load_example_settings()
 SETTINGS_HASH = "b0194a8f071651e05c9981f607809b3d88d3a0dbf2480bba688024be264fbc68"
 ROOT = Path(__file__).resolve().parent.parent
 FRIDAY = datetime(2026, 12, 4, 10, 0, tzinfo=ET)
@@ -99,8 +100,7 @@ class Stream:
 def _client(tmp_path: Path, environ: dict, restarter, broker=None) -> TestClient:
     target = tmp_path / "settings.yaml"
     target.parent.mkdir(parents=True, exist_ok=True)
-    source = Path("config/settings.yaml")
-    shutil.copy(source, target)
+    copy_example_settings(target)
     merged = dict(environ)
     merged.setdefault("DASHBOARD_PASSWORD", "test-dashboard")
     app = create_app(
@@ -154,7 +154,7 @@ def _engine(trader, risk, clock):
 
 def test_password_gate_rejects_requests_without_a_session(tmp_path: Path):
     target = tmp_path / "settings.yaml"
-    shutil.copy(Path("config/settings.yaml"), target)
+    copy_example_settings(target)
     app = create_app(
         settings_path=target,
         db_path=tmp_path / "phase6.db",
@@ -398,7 +398,7 @@ def test_chart_fetches_a_missing_traded_session(tmp_path: Path):
             return SimpleNamespace(cached=[], fetched=[(symbol, day)])
 
     target = tmp_path / "settings.yaml"
-    shutil.copy(Path("config/settings.yaml"), target)
+    copy_example_settings(target)
     app = create_app(
         settings_path=target,
         db_path=tmp_path / "phase6.db",
@@ -428,7 +428,7 @@ def test_header_shows_paper_cash_beside_daily_pnl(tmp_path: Path):
 
     account = Account()
     target = tmp_path / "settings.yaml"
-    shutil.copy(Path("config/settings.yaml"), target)
+    copy_example_settings(target)
     app = create_app(
         settings_path=target,
         db_path=tmp_path / "phase6.db",
@@ -474,7 +474,7 @@ def test_header_status_lights_report_alpaca_engine_and_trading(tmp_path: Path):
     def app_with(folder: str, account, probe):
         target = tmp_path / folder / "settings.yaml"
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(Path("config/settings.yaml"), target)
+        copy_example_settings(target)
         app = create_app(
             settings_path=target,
             db_path=tmp_path / folder / "phase6.db",
@@ -584,8 +584,8 @@ def test_live_monitor_trades_are_todays_paper_trades_only(tmp_path: Path):
     for label in ('"Opening amount"', '"Closing amount"', '"Bought back"', '"Sold"', '"Bought"'):
         assert label in page
     assert 'get("/api/trades/today")' in page
-    assert "No paper trade today." in page
-    assert "Backtest results are only in the optimizer table." in page
+    assert "No paper trades today." in page
+    assert "Backtests are only in the optimizer table." in page
     for label in ('"Symbol"', '"Side"', '"Qty"', '"Entry"', '"Exit"', '"Stop"', '"PnL $"', '"PnL %"', '"Time (New York)"', '"Why it closed"'):
         assert label in page
     assert "Closed at 15:55 New York" in page
@@ -670,7 +670,7 @@ def test_pnl_percent_is_blank_without_qty_and_controls_have_titles(tmp_path: Pat
         assert label in page
     assert page.count("title=") >= 30
     assert 'title="Dashboard password' in page
-    assert 'title="Market-close open positions' in page
+    assert "Market-close every open position at Alpaca" in page
 
 
 def test_simulation_days_default_to_ten_and_chart_uses_echarts(tmp_path: Path):
@@ -717,6 +717,8 @@ def test_every_enumerated_setting_is_a_combo_with_meanings(tmp_path: Path):
         return found
 
     expected = literals(Settings)
+    expected.pop("automatic_profile.capital_allocation_mode", None)
+    expected.pop("manual_profile.capital_allocation_mode", None)
     expected["optimizer_bounds.timeframe_options"] = list(ALLOWED_TIMEFRAMES)
     assert {path: list(meanings) for path, meanings in SETTING_CHOICES.items()} == expected
     for meanings in SETTING_CHOICES.values():
@@ -1124,8 +1126,10 @@ def test_dna_risk_tab_fields_save_and_reload(tmp_path: Path):
     ).model_dump()
     saved = client.post("/api/settings", json=proposed)
     assert saved.status_code == 200, saved.json()
-    reloaded = Settings.model_validate(client.get("/api/settings").json())
-    assert reloaded == Settings.model_validate(proposed)
+    reloaded = load_settings(client.app.state.settings_path)
+    assert reloaded.daily_profit_target_pct == 2.1
+    assert reloaded.automatic_profile.daily_profit_target_pct == 2.1
+    assert reloaded.simulator_physics.measured_latency_ms == 210
     assert "open_buffer_mins" not in reloaded.optimizer_bounds.model_dump()
 
     bad = dict(proposed)

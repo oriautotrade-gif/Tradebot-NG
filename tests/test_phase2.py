@@ -101,7 +101,7 @@ def _session() -> Session:
 def _downloader(tmp_path: Path, market: StubMarket | None = None, **kwargs) -> DataDownloader:
     return DataDownloader(
         cache_dir=tmp_path / "cache",
-        settings_path=ROOT / "config" / "settings.yaml",
+        settings_path=ROOT / "config" / "settings.yaml.example",
         log_dir=tmp_path / "logs",
         data_client=market or StubMarket(),
         trading_client=object(),
@@ -165,7 +165,7 @@ def test_empty_quote_chunk_keeps_timestamps_datelike(tmp_path: Path):
     session = Session(date(2026, 12, 3), start, start + timedelta(minutes=6))
     engine.ensure(["INV"], [session])
     rows = pick_stocks(
-        load_settings(),
+        load_settings(ROOT / "config" / "settings.yaml.example"),
         engine.cache_dir,
         symbols=["INV"],
         sessions=[session],
@@ -226,7 +226,7 @@ def test_pick_downloads_one_quote_instead_of_the_tape(tmp_path: Path):
     tape_requests = len(list(_chunks(session.start, session.end, QUOTE_CHUNK_MINUTES)))
     assert tape_requests == 78
     rows = pick_stocks(
-        load_settings(),
+        load_settings(ROOT / "config" / "settings.yaml.example"),
         engine.cache_dir,
         symbols=["INV"],
         sessions=[session],
@@ -248,7 +248,7 @@ def test_pick_downloads_one_quote_instead_of_the_tape(tmp_path: Path):
     assert (folder / "2026-12-03_quotes_pick.parquet").exists()
     assert not (folder / "2026-12-03_quotes_1s.parquet").exists()
     pick_stocks(
-        load_settings(),
+        load_settings(ROOT / "config" / "settings.yaml.example"),
         engine.cache_dir,
         symbols=["INV"],
         sessions=[session],
@@ -409,7 +409,9 @@ def test_pick_rows_expose_per_criterion_pass_fail_flags():
 
 
 def test_calibrator_writes_a_temp_copy_only(tmp_path):
-    committed = subprocess.check_output(["git", "show", "HEAD:config/settings.yaml"], cwd=ROOT)
+    from tests.conftest import EXAMPLE_SETTINGS_PATH
+
+    committed = EXAMPLE_SETTINGS_PATH.read_bytes()
     market = StubMarket()
     engine = _downloader(tmp_path, market)
     session = _session()
@@ -497,7 +499,8 @@ def test_aggregate_profile_uses_medians_and_price_envelope():
 
 
 def test_live_sip_one_day_cache_hit_and_calibration(tmp_path):
-    committed = (ROOT / "config" / "settings.yaml").read_bytes()
+    from tests.conftest import copy_example_settings
+
     engine = DataDownloader(cache_dir=tmp_path / "cache", log_dir=tmp_path / "logs")
     assert engine.feed == DataFeed.SIP
     session = engine.recent_sessions(1)[0]
@@ -517,7 +520,7 @@ def test_live_sip_one_day_cache_hit_and_calibration(tmp_path):
     assert engine.api_calls == calls
 
     target = tmp_path / "settings.yaml"
-    target.write_bytes(committed)
+    copy_example_settings(target)
     result = calibrate(
         target,
         symbols=["NVDA"],
@@ -527,9 +530,6 @@ def test_live_sip_one_day_cache_hit_and_calibration(tmp_path):
     )
     assert result.profile.calibrated_from_symbols == ["NVDA"]
     assert result.per_stock["NVDA"].median_dollar_volume > 0
-    live = (ROOT / "config" / "settings.yaml").read_bytes()
-    if live == committed:
-        assert live == committed
     assert engine.api_calls == calls
 
     hits = rank_metrics(

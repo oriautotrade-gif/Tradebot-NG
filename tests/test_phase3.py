@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 
 from config.config_manager import load_settings
+from tests.conftest import copy_example_settings, load_example_settings
 from db.database import connect
 from data_engine.screener import ScreenHit
 from optimizer.ai_analyst import Candidate, analyze, params_look_overfit
@@ -21,7 +22,11 @@ from utils.logger import close_handlers
 
 ET = ZoneInfo("America/New_York")
 DAY = date(2026, 12, 3)
-SETTINGS = load_settings()
+SETTINGS = load_example_settings()
+
+
+def _trainer_settings(tmp_path: Path) -> Path:
+    return copy_example_settings(tmp_path / "trainer-settings.yaml")
 
 
 def _et(hour: int, minute: int, second: int = 0) -> datetime:
@@ -692,6 +697,7 @@ def test_missing_model_text_still_saves_the_watchlist(tmp_path: Path, monkeypatc
             log_dir=tmp_path / "logs",
             trials=1,
             analyst=analyst,
+            settings_path=_trainer_settings(tmp_path),
         )
     close_handlers()
     assert result.symbols == ["AAA"]
@@ -717,6 +723,7 @@ def test_debug_trainer_uses_a_tiny_cached_search(tmp_path: Path):
         log_dir=tmp_path / "logs",
         trials=2,
         analyst=_fake_analyst,
+        settings_path=_trainer_settings(tmp_path),
     )
     close_handlers()
     assert DEBUG_TRIALS == 3
@@ -791,7 +798,7 @@ def test_watchlist_drops_names_the_walk_did_not_keep(tmp_path: Path):
         left = conn.execute("SELECT COUNT(*) AS n FROM daily_watchlist").fetchone()["n"]
     finally:
         conn.close()
-    assert left == 0
+    assert left == 1
 
 
 def _row_metrics(symbol: str):
@@ -812,6 +819,7 @@ def test_debug_trainer_screens_the_multi_day_dna_window(tmp_path: Path):
         log_dir=tmp_path / "logs",
         trials=1,
         analyst=_fake_analyst,
+        settings_path=_trainer_settings(tmp_path),
     )
     close_handlers()
     assert result.days == 1

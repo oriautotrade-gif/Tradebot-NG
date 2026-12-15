@@ -81,11 +81,24 @@ def test_run_trainer_prefetches_before_walk(tmp_path: Path, monkeypatch):
             type("Hit", (), {"symbol": "ANT", "similarity_score": 1.0, "breakdown": {}})()
         ],
     )
-    monkeypatch.setattr("optimizer.daily_trainer._optimize", lambda *_a, **_k: ({}, 0.0))
+    _walk_params = {
+        "timeframe": "5m",
+        "open_buffer_mins": 5,
+        "overextension_pct": 5.0,
+        "min_rvol": 0.8,
+        "initial_stop_offset_pct": 0.5,
+        "trailing_step_pct": 0.10,
+        "stop_update_delay_sec": 2,
+    }
+    monkeypatch.setattr("optimizer.daily_trainer._optimize", lambda *_a, **_k: (_walk_params, 0.0))
     monkeypatch.setattr("optimizer.daily_trainer._closed_trades", lambda *_a, **_k: [])
+    monkeypatch.setattr("optimizer.daily_trainer._replay_symbol_days", lambda *_a, **_k: ([], []))
     monkeypatch.setattr("optimizer.daily_trainer._persist_walk", lambda *_a, **_k: None)
     monkeypatch.setattr("optimizer.daily_trainer._save_watchlist", lambda *_a, **_k: None)
 
+    from tests.conftest import copy_example_settings
+
+    settings_path = copy_example_settings(tmp_path / "settings.yaml")
     run_trainer(
         debug=False,
         symbols=["ANT"],
@@ -93,5 +106,6 @@ def test_run_trainer_prefetches_before_walk(tmp_path: Path, monkeypatch):
         db_path=db,
         log_dir=log,
         trials=1,
+        settings_path=settings_path,
     )
     engine.ensure_symbol_day.assert_called_once()

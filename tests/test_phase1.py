@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -54,6 +55,7 @@ EXPECTED_COLUMNS = {
         "pnl_pct",
         "slippage_est",
         "params_snapshot_json",
+        "entry_sizing_equity",
     ],
     "trade_events": [
         "id",
@@ -100,6 +102,30 @@ EXPECTED_COLUMNS = {
         "execution_reliability_score",
         "blacklisted_until",
     ],
+    "optimizer_walk_run": [
+        "walk_id",
+        "finished_at",
+        "replay_days_json",
+        "symbols_ranked",
+        "symbols_walked",
+        "trials",
+        "settings_snapshot_json",
+    ],
+    "optimizer_walk_day": [
+        "walk_id",
+        "walk_rank",
+        "symbol",
+        "session_date",
+        "pnl_pct",
+        "pnl_usd",
+        "trade_count",
+        "is_best_day",
+        "kept",
+        "reason",
+        "session_status",
+        "session_detail",
+        "params_json",
+    ],
 }
 
 
@@ -111,9 +137,10 @@ def _close_log_handlers():
 
 
 def test_repo_settings_match_defaults(tmp_path: Path):
-    committed = subprocess.check_output(["git", "show", "HEAD:config/settings.yaml"], cwd=ROOT)
+    from tests.conftest import EXAMPLE_SETTINGS_PATH
+
     path = tmp_path / "settings.yaml"
-    path.write_bytes(committed)
+    shutil.copy(EXAMPLE_SETTINGS_PATH, path)
     loaded = load_settings(path)
     assert loaded == Settings()
     assert loaded.trading_environment == "paper"
@@ -201,9 +228,9 @@ def test_atomic_write_roundtrip_and_failed_replace_keeps_original(tmp_path, monk
     assert raw["trading_hours"]["end"] == "16:00"
 
     original = path.read_bytes()
-    update_settings(path, {"trading_environment": "live"})
+    update_settings(path, {"trading_environment": "live"}, source="test")
     assert load_settings(path).trading_environment == "live"
-    update_settings(path, {"trading_environment": "paper"})
+    update_settings(path, {"trading_environment": "paper"}, source="test")
 
     def boom(src, dst):
         raise OSError("replace failed")
@@ -215,7 +242,7 @@ def test_atomic_write_roundtrip_and_failed_replace_keeps_original(tmp_path, monk
     assert list(tmp_path.glob("*.tmp")) == []
 
     with pytest.raises(ValidationError):
-        update_settings(path, {"trading_environment": "demo"})
+        update_settings(path, {"trading_environment": "demo"}, source="test")
     assert path.read_bytes() == original
 
 

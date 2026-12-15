@@ -552,9 +552,13 @@ def _paper_snapshot(app: FastAPI) -> dict:
                 app.state.account = TradingClient(api_key=key, secret_key=secret, paper=True)
             client = app.state.account
             account = client.get_account()
-            snapshot["cash_usd"] = float(account.cash)
-            snapshot["equity_usd"] = float(account.equity)
-            snapshot["buying_power_usd"] = float(account.buying_power)
+            snapshot["cash_usd"] = float(getattr(account, "cash", 0) or 0)
+            equity = getattr(account, "equity", None)
+            buying = getattr(account, "buying_power", None)
+            if equity is not None:
+                snapshot["equity_usd"] = float(equity)
+            if buying is not None:
+                snapshot["buying_power_usd"] = float(buying)
             snapshot["alpaca_connected"] = True
             try:
                 snapshot["market_open"] = bool(client.get_clock().is_open)
@@ -1475,6 +1479,12 @@ def _optimizer_rows(db_path: Path, floor_pct: float, settings: Settings | None =
     conn = connect(db_path)
     try:
         walk_id = _latest_walk_id(conn)
+        if walk_id:
+            has_run = conn.execute(
+                "SELECT 1 FROM optimizer_walk_run WHERE walk_id = ? LIMIT 1", (walk_id,)
+            ).fetchone()
+            if has_run is None:
+                walk_id = None
         if walk_id:
             grid = conn.execute(
                 "SELECT 1 FROM optimizer_walk_day WHERE walk_id = ? LIMIT 1", (walk_id,)
