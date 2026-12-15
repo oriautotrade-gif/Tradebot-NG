@@ -414,9 +414,6 @@ class SymbolTrader:
             time_in_force=TimeInForce.DAY,
             stop_price=stop,
         )
-        order = submit_order(self.client, request, self.symbol, "stop submitted", self.log_dir)
-        self.stop_order_id = str(order.id)
-        self.stop_price = stop
         self.entry_price = price
         self.entry_bid = bid
         self.entry_ask = ask
@@ -425,10 +422,59 @@ class SymbolTrader:
         self.steps_armed = 0
         self.trade_id = f"{self.symbol}-{now.date().isoformat()}-{uuid.uuid4().hex[:8]}"
         self.state = TraderState.IN_POSITION
-        self._insert_trade(now)
-        self._event(now, "entry", price, bid, ask, None, self.side)
-        self._event(now, "stop_set", stop, bid, ask, stop, "initial stop")
+        try:
+            self._insert_trade(now)
+            self._event(now, "entry", price, bid, ask, None, self.side)
+        except Exception as exc:
+            emit_log(
+                "live_trader",
+                "ERROR",
+                "entry fill db write failed",
+                symbol=self.symbol,
+                event_type="entry_db_failed",
+                context={"error": type(exc).__name__},
+                log_dir=self.log_dir,
+            )
+        try:
+            order = submit_order(self.client, request, self.symbol, "stop submitted", self.log_dir)
+            self.stop_order_id = str(order.id)
+            self.stop_price = stop
+            self._event(now, "stop_set", stop, bid, ask, stop, "initial stop")
+        except Exception as exc:
+            emit_log(
+                "live_trader",
+                "ERROR",
+                "initial stop submit failed after entry",
+                symbol=self.symbol,
+                event_type="stop_submit_failed",
+                context={"error": type(exc).__name__, "intended_stop": stop},
+                log_dir=self.log_dir,
+            )
+            from live_trader.broker_reconcile import ensure_initial_stop
+
+            ensure_initial_stop(self, now, self.log_dir)
         emit_log("orders", "INFO", "entry fill", symbol=self.symbol, log_dir=self.log_dir)
+
+    def clear_local_position(self, *, release_risk: bool = True) -> None:
+        """Drop in-memory position state when Alpaca is flat."""
+        was_open = self.state in {TraderState.ENTERING, TraderState.IN_POSITION, TraderState.EXITING}
+        self.state = TraderState.COOLDOWN if not self.risk.entries_halted else TraderState.HALTED
+        self.side = None
+        self.qty = 0.0
+        self.entry_price = 0.0
+        self.entry_bid = 0.0
+        self.entry_ask = 0.0
+        self.entry_time = None
+        self.stop_price = 0.0
+        self.stop_order_id = None
+        self.entry_order_id = None
+        self.exit_order_id = None
+        self.trade_id = None
+        self.pending_stop = None
+        self.steps_armed = 0
+        self.extreme = 0.0
+        if release_risk and was_open:
+            self.risk.note_close()
 
     def apply_broker_position(self, position) -> None:
         """Mirror an open Alpaca position for monitor cards and in-flight stop management."""

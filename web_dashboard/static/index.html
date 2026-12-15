@@ -62,6 +62,7 @@
     </div>
   </header>
   <div id="alert-banner" class="hidden px-4 py-2 text-sm font-medium border-b" role="alert" title="Watchlist or engine alerts."></div>
+  <div id="engine-ops-banner" class="hidden px-4 py-2 text-sm font-semibold border-b bg-sky-900 text-sky-100 border-sky-800" role="status" title="Session flatten and day-open broker cleanup from the engine."></div>
   <div id="optimizer-run-banner" class="hidden px-4 py-2 text-sm font-medium bg-amber-900 text-amber-100 border-b border-amber-800" role="status" title="Premarket optimizer or dashboard optimizer job progress."></div>
   <nav class="flex flex-wrap gap-2 px-4 py-3 border-b border-slate-800">
     <button class="tab bg-slate-800 px-3 py-1 rounded" data-tab="monitor" title="Today's watchlist, trades, profit, and risk limits.">Live monitor</button>
@@ -886,6 +887,7 @@
         paintTradingModeBadge(data.trading_mode || "automatic");
         syncMonitorAutomaticPanels();
         renderOpenPositionsTable(data.open_positions || []);
+        if (data.engine_ops) paintEngineOpsBanner(data.engine_ops);
         try {
           const trades = await get("/api/trades/today");
           renderTrades(trades.rows, trades.open_rows);
@@ -953,6 +955,17 @@
       } else {
         node.className = "px-4 py-2 text-sm font-medium border-b bg-amber-900 text-amber-100 border-amber-800";
       }
+    }
+    function paintEngineOpsBanner(ops) {
+      const node = document.getElementById("engine-ops-banner");
+      if (!node) return;
+      const flat = ops && ops.last_flatten;
+      if (!flat || !flat.message) {
+        node.classList.add("hidden");
+        return;
+      }
+      node.textContent = flat.message;
+      node.classList.remove("hidden");
     }
     function paintOptimizerBanner(payload) {
       if (tradingModeIsManual()) {
@@ -1024,6 +1037,7 @@
       paintTradingModeBadge(status.trading_mode || "automatic");
       syncMonitorAutomaticPanels();
       paintAlertBanner(status.alert_banner);
+      paintEngineOpsBanner(status.engine_ops);
       const width = Math.min(100, Math.abs(Number(status.daily_pnl_pct || 0)) / Math.max(status.daily_profit_target_pct, 0.1) * 100);
       const bar = document.getElementById("pnl-bar");
       bar.style.width = width + "%";

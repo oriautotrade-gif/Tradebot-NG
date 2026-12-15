@@ -211,6 +211,11 @@ class LiveEngine:
         self._monitor_next: datetime | None = None
         self._stop_audit_next: datetime | None = None
         self._halt_flatten_next: datetime | None = None
+        self._flatten_retry_next: datetime | None = None
+        self._reconcile_next: datetime | None = None
+        self._premarket_cleanup_day = None
+        self._open_cleanup_day = None
+        self._status_path: Path | None = None
         self._watchlist_day = None
         self._broker_client = None
         self._db_path: Path | None = None
@@ -221,6 +226,7 @@ class LiveEngine:
         self._broker_client = client
         self._db_path = Path(db_path)
         self._environ = environ
+        self._status_path = Path(db_path).parent / "engine_status.json"
 
     def subscribe(self) -> None:
         if not self.symbols:
@@ -351,9 +357,50 @@ class LiveEngine:
                 self.flatten_open(now, "emergency_stop")
         else:
             self._halt_flatten_next = None
-        if market and liquidation_due(now, self.settings) and self._liquidated_on != _local(now, self.settings).date():
-            self._liquidated_on = _local(now, self.settings).date()
-            self.flatten_open(now, "session_flat_1555")
+        local_day = _local(now, self.settings).date()
+        local_time = _local(now, self.settings).time()
+        if self._broker_client is not None and local_day.weekday() < 5:
+            if local_time < datetime.strptime("09:30", "%H:%M").time() and self._premarket_cleanup_day != local_day:
+                from live_trader.broker_reconcile import day_opening_broker_cleanup
+
+                day_opening_broker_cleanup(self._broker_client, self, now, "pre_open")
+                self._premarket_cleanup_day = local_day
+            elif (
+                datetime.strptime("09:31", "%H:%M").time()
+                <= local_time
+                < datetime.strptime("09:36", "%H:%M").time()
+                and self._open_cleanup_day != local_day
+            ):
+                from live_trader.broker_reconcile import day_opening_broker_cleanup
+
+                day_opening_broker_cleanup(self._broker_client, self, now, "09:31")
+                self._open_cleanup_day = local_day
+        if market and liquidation_due(now, self.settings):
+            self.risk.entries_halted = True
+            self.risk.trading_halted = True
+            if self._broker_client is not None and (
+                self._flatten_retry_next is None or now >= self._flatten_retry_next
+            ):
+                from live_trader.broker_reconcile import _broker_positions_map, flatten_until_flat
+
+                self._flatten_retry_next = now + timedelta(seconds=4)
+                if _broker_positions_map(self._broker_client) or self._liquidated_on != local_day:
+                    flatten_until_flat(
+                        self._broker_client,
+                        self,
+                        now,
+                        "session_flat_1555",
+                        interval_sec=3.0,
+                        max_rounds=8,
+                    )
+                    self._liquidated_on = local_day
+        if self._broker_client is not None and (
+            self._reconcile_next is None or now >= self._reconcile_next
+        ):
+            from live_trader.broker_reconcile import reconcile_traders_with_broker
+
+            self._reconcile_next = now + timedelta(seconds=30)
+            reconcile_traders_with_broker(self._broker_client, self, now)
         if market and self._broker_client is not None:
             if self._stop_audit_next is None or now >= self._stop_audit_next:
                 from live_trader.broker_reconcile import audit_positions_and_stops
@@ -547,19 +594,23 @@ class LiveEngine:
 
     def flatten_open(self, now: datetime, reason: str) -> int:
         """Market-close every open position and halt new entries. No limit orders."""
-        from live_trader.broker_reconcile import emergency_flatten_all_positions
+        from live_trader.broker_reconcile import flatten_until_flat
 
         self.risk.entries_halted = True
         self.risk.trading_halted = True
-        closed = 0
         for trader in self.traders:
-            if trader.flatten(trader.bid, trader.ask, now, reason):
-                closed += 1
             trader.halt()
+        closed = 0
         if self._broker_client is not None:
             try:
-                outcomes = emergency_flatten_all_positions(self._broker_client, self.log_dir, reason)
-                closed += sum(1 for row in outcomes if row.get("ok"))
+                closed, _message = flatten_until_flat(
+                    self._broker_client,
+                    self,
+                    now,
+                    reason,
+                    interval_sec=2.0,
+                    max_rounds=15,
+                )
             except Exception:
                 pass
         emit_log(

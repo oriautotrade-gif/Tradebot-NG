@@ -159,6 +159,7 @@ def create_app(
             "alert_banner": alert,
             "open_positions": list(snapshot.get("positions") or []),
             "trading_mode": settings.trading_mode,
+            "engine_ops": _engine_ops_status(app),
         }
 
     @app.get("/api/settings")
@@ -340,7 +341,9 @@ def create_app(
         settings = load_settings(app.state.settings_path)
         day = datetime.now(ZoneInfo(settings.trading_hours.timezone)).date().isoformat()
         _dashboard_reconcile_open_trades(app)
-        open_rows = _enrich_open_trades(app, _open_trades(app.state.db_path))
+        open_rows = _broker_open_trade_rows(app, settings, day)
+        db_open = _enrich_open_trades(app, _open_trades(app.state.db_path))
+        open_rows = _merge_open_trade_rows(open_rows, db_open)
         return {
             "day": day,
             "rows": _session_trades(app.state.db_path, day),
@@ -436,6 +439,7 @@ def create_app(
         except Exception:
             payload["open_positions"] = []
         _dashboard_reconcile_open_trades(app)
+        payload["engine_ops"] = _engine_ops_status(app)
         return payload
 
     @app.get("/api/live/positions")
@@ -1814,6 +1818,71 @@ def _enrich_open_trades(app: FastAPI, rows: list[dict]) -> list[dict]:
         item["entry_pct_of_equity"] = _entry_pct_of_equity(item)
         enriched.append(item)
     return enriched
+
+
+def _engine_ops_status(app: FastAPI) -> dict:
+    from live_trader.engine_status import read_engine_status
+
+    path = Path(app.state.db_path).parent / "engine_status.json"
+    raw = read_engine_status(path)
+    return {"last_flatten": raw.get("last_flatten"), "updated_at": raw.get("updated_at")}
+
+
+def _broker_open_trade_rows(app: FastAPI, settings, day: str) -> list[dict]:
+    """Open positions from Alpaca (source of truth for the Trades panel)."""
+    try:
+        from live_trader.live_positions import fetch_open_positions
+
+        broker = app.state.broker
+        if broker is None:
+            from live_trader.engine import connect_broker
+
+            broker, _, _ = connect_broker(settings, _env(app))
+        positions = fetch_open_positions(broker, app.state.db_path, settings)
+    except Exception:
+        return []
+    rows: list[dict] = []
+    for pos in positions:
+        sym = str(pos.get("symbol", "")).upper()
+        if not sym:
+            continue
+        rows.append(
+            {
+                "trade_id": pos.get("trade_id") or f"broker-{sym}",
+                "mode": settings.trading_environment,
+                "date": pos.get("trade_date") or day,
+                "symbol": sym,
+                "side": pos.get("side"),
+                "entry_time": pos.get("opened_at"),
+                "entry_price": pos.get("entry_price"),
+                "qty": pos.get("qty"),
+                "stop_price": pos.get("stop_price"),
+                "last_price": pos.get("last_price"),
+                "unrealized_pl_usd": pos.get("unrealized_pl_usd"),
+                "unrealized_pl_pct": pos.get("unrealized_pl_pct"),
+                "stop_order_active": pos.get("stop_order_active"),
+                "stop_order_id": pos.get("stop_order_id"),
+                "stop_order_status": pos.get("stop_order_status"),
+                "broker_sourced": True,
+            }
+        )
+    return rows
+
+
+def _merge_open_trade_rows(broker_rows: list[dict], db_rows: list[dict]) -> list[dict]:
+    by_sym = {str(r.get("symbol", "")).upper(): dict(r) for r in broker_rows}
+    for row in db_rows:
+        sym = str(row.get("symbol", "")).upper()
+        if sym in by_sym:
+            broker_row = by_sym[sym]
+            merged = {**row, **broker_row}
+            if broker_row.get("broker_sourced"):
+                merged["trade_id"] = broker_row.get("trade_id") or merged.get("trade_id")
+            merged["broker_sourced"] = True
+            by_sym[sym] = merged
+        else:
+            by_sym[sym] = row
+    return list(by_sym.values())
 
 
 def _open_trades(db_path: Path) -> list[dict]:

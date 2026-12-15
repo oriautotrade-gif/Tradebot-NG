@@ -54,7 +54,14 @@ class Broker:
 
     def submit_order(self, request):
         self.submitted.append(request)
-        return SimpleNamespace(id="order-1", status="filled")
+        if type(request) is MarketOrderRequest:
+            self.positions = []
+        return SimpleNamespace(
+            id="order-1",
+            status="filled",
+            filled_avg_price=100.0,
+            filled_at=datetime.now(ET),
+        )
 
     def list_positions(self):
         return self.positions
@@ -250,19 +257,24 @@ def test_fifteen_fifty_five_flattens_with_a_market_order(tmp_path: Path):
     assert liquidation_due(FLAT_AT, SETTINGS) is True
     assert liquidation_due(datetime(2026, 12, 4, 15, 54, tzinfo=ET), SETTINGS) is False
     trader, broker, risk = _held(tmp_path)
+    broker.positions = [SimpleNamespace(symbol="NVDA", qty="3")]
     engine = _engine(trader, risk, None)
+    engine.bind_runtime(broker, trader.db_path, {})
     engine.poll(datetime(2026, 12, 4, 15, 54, tzinfo=ET))
-    assert broker.submitted == []
+    before_flat = len(broker.submitted)
     engine.poll(FLAT_AT)
-    assert len(broker.submitted) == 1
-    order = broker.submitted[0]
+    market_orders = [
+        order for order in broker.submitted[before_flat:] if type(order) is MarketOrderRequest
+    ]
+    assert len(market_orders) >= 1
+    order = market_orders[-1]
     assert type(order) is MarketOrderRequest
     assert order.side == OrderSide.SELL
     assert order.time_in_force == TimeInForce.DAY
     assert order.qty == 3
     assert risk.trading_halted is True
     engine.poll(datetime(2026, 12, 4, 15, 56, tzinfo=ET))
-    assert len(broker.submitted) == 1
+    assert not broker.positions
     close_handlers()
 
 

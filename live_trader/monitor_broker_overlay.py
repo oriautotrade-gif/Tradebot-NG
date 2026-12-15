@@ -25,8 +25,9 @@ def sync_monitor_cards_with_broker(payload: dict, open_positions: list[dict]) ->
         sym = str(card.get("symbol", "")).upper()
         pos = by_symbol.get(sym)
         if pos is None:
-            if card.get("exit"):
-                card["exit"] = None
+            card["exit"] = None
+            if str(card.get("engine_state", "")).upper() in {"IN_POSITION", "ENTERING", "EXITING"}:
+                card["engine_state"] = "IDLE"
             return
         stop_status, stop_warning = _stop_line(pos)
         ex = dict(card.get("exit") or {})

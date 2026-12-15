@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from alpaca.trading.enums import OrderSide, QueryOrderStatus, TimeInForce
 from alpaca.trading.requests import GetOrdersRequest, LimitOrderRequest, MarketOrderRequest, StopOrderRequest
@@ -493,19 +494,264 @@ def reconcile_missed_exits(client, engine, now: datetime) -> None:
         )
 
 
-def audit_positions_and_stops(client, engine, now: datetime) -> None:
-    """Log and alert on orphan positions or missing protective stops."""
-    log_dir = engine.log_dir
+def cancel_all_open_orders(client) -> int:
+    """Cancel every open order at the broker (stale stops/entries)."""
+    try:
+        orders = list(client.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=200)) or [])
+    except Exception:
+        return 0
+    cancelled = 0
+    for order in orders or []:
+        try:
+            client.cancel_order_by_id(order.id)
+            cancelled += 1
+        except Exception:
+            pass
+    return cancelled
+
+
+def _broker_positions_map(client) -> dict[str, object]:
     try:
         positions = list(client.get_all_positions())
     except Exception:
-        return
-    watchlist = {str(s).upper() for s in engine.symbols}
+        return {}
+    out: dict[str, object] = {}
     for pos in positions:
         sym = str(getattr(pos, "symbol", "")).upper()
         qty_raw = float(getattr(pos, "qty", 0) or 0.0)
-        if qty_raw == 0.0:
+        if sym and qty_raw != 0.0:
+            out[sym] = pos
+    return out
+
+
+def _engine_manages_symbol(engine, symbol: str) -> bool:
+    trader = engine.by_symbol.get(str(symbol).upper())
+    if trader is None:
+        return False
+    return trader.state in {TraderState.ENTERING, TraderState.IN_POSITION, TraderState.EXITING}
+
+
+def reconcile_missed_entries(client, engine, now: datetime) -> None:
+    """Create DB rows when Alpaca has a fill the trade stream did not persist."""
+    db_path = _engine_db_path(engine)
+    if db_path is None or not db_path.exists():
+        return
+    log_dir = getattr(engine, "log_dir", None)
+    tz = ZoneInfo(getattr(engine.settings, "trading_hours").timezone)
+    local = now.astimezone(tz) if now.tzinfo else now.replace(tzinfo=tz)
+    for sym, pos in _broker_positions_map(client).items():
+        trader = engine.by_symbol.get(sym)
+        conn = connect(db_path)
+        try:
+            row = conn.execute(
+                """
+                SELECT trade_id FROM trades
+                WHERE symbol = ? AND exit_time IS NULL AND mode IN ('paper', 'live')
+                LIMIT 1
+                """,
+                (sym,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is not None:
             continue
+        qty_raw = float(getattr(pos, "qty", 0) or 0.0)
+        side = "long" if qty_raw > 0 else "short"
+        qty = abs(qty_raw)
+        entry = float(getattr(pos, "avg_entry_price", 0.0) or 0.0)
+        trade_id = (
+            f"{sym}-{local.date().isoformat()}-reconcile-{int(time.time())}"
+            if trader is None or not trader.trade_id
+            else trader.trade_id
+        )
+        if trader is not None:
+            trader.trade_id = trade_id
+            trader.side = side
+            trader.qty = qty
+            if entry > 0:
+                trader.entry_price = entry
+            trader.entry_time = trader.entry_time or local
+            trader.state = TraderState.IN_POSITION
+        mode = getattr(trader, "mode", "paper") if trader is not None else "paper"
+        params_json = "{}"
+        if trader is not None:
+            try:
+                import json as _json
+
+                params_json = _json.dumps(trader.params.__dict__, sort_keys=True)
+            except Exception:
+                params_json = "{}"
+        conn = connect(db_path)
+        try:
+            conn.execute(
+                """
+                INSERT INTO trades (
+                    trade_id, mode, date, symbol, side, entry_time, entry_price,
+                    qty, slippage_est, params_snapshot_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    trade_id,
+                    mode,
+                    local.date().isoformat(),
+                    sym,
+                    side,
+                    local.isoformat(),
+                    entry,
+                    qty,
+                    0.0,
+                    params_json,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        emit_log(
+            "live_trader",
+            "INFO",
+            "reconciled missed entry from broker",
+            symbol=sym,
+            event_type="missed_entry_reconciled",
+            context={"trade_id": trade_id, "qty": qty, "side": side},
+            log_dir=log_dir,
+        )
+
+
+def close_unmanaged_broker_positions(client, engine, now: datetime, reason: str = "orphan_close") -> list[dict]:
+    """Market-close any Alpaca position the engine is not actively managing."""
+    log_dir = getattr(engine, "log_dir", None)
+    outcomes: list[dict] = []
+    for sym in sorted(_broker_positions_map(client).keys()):
+        if _engine_manages_symbol(engine, sym):
+            continue
+        emit_log(
+            "live_trader",
+            "ERROR",
+            "closing unmanaged broker position",
+            symbol=sym,
+            event_type="orphan_position_closed",
+            log_dir=log_dir,
+        )
+        outcomes.append(emergency_flatten_position(client, sym, log_dir, reason))
+    return outcomes
+
+
+def reconcile_traders_with_broker(client, engine, now: datetime) -> None:
+    """Alpaca is source of truth for open positions; sync traders and risk."""
+    positions = _broker_positions_map(client)
+    broker_syms = set(positions.keys())
+    for trader in engine.traders:
+        sym = trader.symbol
+        if sym in broker_syms:
+            trader.apply_broker_position(positions[sym])
+            side = "long" if float(getattr(positions[sym], "qty", 0) or 0) > 0 else "short"
+            _sync_stop_from_orders(trader, live_stops_for_symbol(client, sym, side))
+        elif trader.state in {TraderState.ENTERING, TraderState.IN_POSITION, TraderState.EXITING}:
+            trader.clear_local_position()
+    engine.risk.open_positions = len(broker_syms)
+    reconcile_missed_entries(client, engine, now)
+    reconcile_missed_exits(client, engine, now)
+    close_unmanaged_broker_positions(client, engine, now)
+
+
+def flatten_until_flat(
+    client,
+    engine,
+    now: datetime,
+    reason: str,
+    *,
+    interval_sec: float = 4.0,
+    max_rounds: int = 25,
+) -> tuple[int, str]:
+    """Flatten every position; retry until Alpaca is flat. Cancel leftover orders last."""
+    from live_trader.engine_status import write_engine_status
+
+    log_dir = getattr(engine, "log_dir", None)
+    closed = 0
+    engine.risk.entries_halted = True
+    engine.risk.trading_halted = True
+    for trader in engine.traders:
+        trader.halt()
+    for _round in range(max_rounds):
+        positions = _broker_positions_map(client)
+        if not positions:
+            cancel_all_open_orders(client)
+            reconcile_traders_with_broker(client, engine, now)
+            break
+        for sym in sorted(positions.keys()):
+            outcomes = [emergency_flatten_position(client, sym, log_dir, reason)]
+            closed += sum(1 for item in outcomes if item.get("ok"))
+        reconcile_traders_with_broker(client, engine, now)
+        if not _broker_positions_map(client):
+            cancel_all_open_orders(client)
+            break
+        if interval_sec > 0:
+            time.sleep(interval_sec)
+    remaining = len(_broker_positions_map(client))
+    label = reason.replace("_", " ")
+    if reason == "session_flat_1555":
+        message = f"flattened at 15:55: {closed} closed"
+        if remaining:
+            message += f" ({remaining} still open — retrying)"
+    elif reason == "day_open_cleanup":
+        message = f"day-open cleanup: {closed} closed, {cancel_all_open_orders(client)} orders cancelled"
+    else:
+        message = f"{label}: {closed} closed"
+    write_engine_status(
+        getattr(engine, "_status_path", None),
+        {
+            "last_flatten": {
+                "reason": reason,
+                "message": message,
+                "closed_count": closed,
+                "remaining_positions": remaining,
+                "at": now.isoformat(),
+            }
+        },
+    )
+    emit_log(
+        "live_trader",
+        "INFO",
+        message,
+        event_type="flatten_status",
+        context={"reason": reason, "closed": closed, "remaining": remaining},
+        log_dir=log_dir,
+    )
+    return closed, message
+
+
+def day_opening_broker_cleanup(client, engine, now: datetime, label: str) -> str | None:
+    """Before/at the open: no positions or stale orders should remain."""
+    positions = _broker_positions_map(client)
+    try:
+        open_orders = list(
+            client.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=200)) or []
+        )
+    except Exception:
+        open_orders = []
+    if not positions and not open_orders:
+        return None
+    emit_log(
+        "live_trader",
+        "WARNING",
+        "day-open broker cleanup starting",
+        event_type="day_open_cleanup",
+        context={"positions": list(positions.keys()), "open_orders": len(open_orders), "label": label},
+        log_dir=getattr(engine, "log_dir", None),
+    )
+    closed, message = flatten_until_flat(client, engine, now, "day_open_cleanup", interval_sec=3.0, max_rounds=15)
+    cancel_all_open_orders(client)
+    return message or f"day-open cleanup ({label}): {closed} closed"
+
+
+def audit_positions_and_stops(client, engine, now: datetime) -> None:
+    """Log and alert on orphan positions or missing protective stops."""
+    log_dir = engine.log_dir
+    reconcile_traders_with_broker(client, engine, now)
+    close_unmanaged_broker_positions(client, engine, now)
+    for sym, pos in _broker_positions_map(client).items():
+        qty_raw = float(getattr(pos, "qty", 0) or 0.0)
+        watchlist = {str(s).upper() for s in engine.symbols}
         if sym not in watchlist:
             emit_log(
                 "live_trader",
@@ -558,8 +804,7 @@ def reconcile_on_startup(client, engine, now: datetime) -> None:
         side = "long" if float(getattr(pos, "qty", 0) or 0) > 0 else "short"
         sym_stops = live_stops_for_symbol(client, sym, side)
         _sync_stop_from_orders(trader, sym_stops)
-    reconcile_missed_exits(client, engine, now)
-    audit_positions_and_stops(client, engine, now)
+    reconcile_traders_with_broker(client, engine, now)
     emit_log(
         "live_trader",
         "INFO",
