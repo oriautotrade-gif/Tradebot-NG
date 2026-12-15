@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from datetime import datetime
 from pathlib import Path
@@ -572,15 +573,36 @@ def reconcile_missed_entries(client, engine, now: datetime) -> None:
                 trader.entry_price = entry
             trader.entry_time = trader.entry_time or local
             trader.state = TraderState.IN_POSITION
-        mode = getattr(trader, "mode", "paper") if trader is not None else "paper"
+        mode = (
+            getattr(trader, "mode", None)
+            if trader is not None
+            else getattr(getattr(engine, "settings", None), "trading_environment", "paper")
+        )
+        mode = mode or "paper"
         params_json = "{}"
         if trader is not None:
             try:
-                import json as _json
-
-                params_json = _json.dumps(trader.params.__dict__, sort_keys=True)
+                params_json = json.dumps(trader.params.__dict__, sort_keys=True)
             except Exception:
                 params_json = "{}"
+        else:
+            settings = getattr(engine, "settings", None)
+            db_path = _engine_db_path(engine)
+            if settings is not None and db_path is not None:
+                try:
+                    params = _trade_params_for_symbol(settings, db_path, sym)
+                    params_json = json.dumps(params.__dict__, sort_keys=True)
+                except Exception:
+                    params_json = "{}"
+        try:
+            payload = json.loads(params_json or "{}")
+            if not isinstance(payload, dict):
+                payload = {}
+        except json.JSONDecodeError:
+            payload = {}
+        payload["reconciled_entry"] = True
+        payload["reconciled_at"] = local.isoformat()
+        params_json = json.dumps(payload, sort_keys=True)
         conn = connect(db_path)
         try:
             conn.execute(
@@ -636,6 +658,79 @@ def close_unmanaged_broker_positions(client, engine, now: datetime, reason: str 
     return outcomes
 
 
+def _trade_params_for_symbol(settings, db_path: Path, symbol: str):
+    from config.mode_profiles import manual_mode, manual_trade_params_json
+    from live_trader.symbol_trader import trade_params_for_engine
+
+    sym = str(symbol).upper()
+    if manual_mode(settings):
+        return trade_params_for_engine(manual_trade_params_json(settings, sym), settings)
+    conn = connect(db_path)
+    try:
+        row = conn.execute(
+            """
+            SELECT optimized_params_json FROM daily_watchlist
+            WHERE symbol = ? ORDER BY date DESC LIMIT 1
+            """,
+            (sym,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is not None:
+        return trade_params_for_engine(row["optimized_params_json"], settings)
+    return trade_params_for_engine({}, settings)
+
+
+def ensure_protective_stops_for_broker(client, engine, now: datetime) -> None:
+    """Place DAY stop-market orders when Alpaca has a position but no open stop."""
+    log_dir = getattr(engine, "log_dir", None)
+    settings = getattr(engine, "settings", None)
+    db_path = _engine_db_path(engine)
+    if settings is None or db_path is None:
+        return
+    for sym, pos in _broker_positions_map(client).items():
+        qty_raw = float(getattr(pos, "qty", 0) or 0.0)
+        if qty_raw == 0.0:
+            continue
+        side = "long" if qty_raw > 0 else "short"
+        if live_stops_for_symbol(client, sym, side):
+            continue
+        by_symbol = getattr(engine, "by_symbol", None) or {}
+        trader = by_symbol.get(sym)
+        if trader is not None and trader.state == TraderState.IN_POSITION:
+            ensure_initial_stop(trader, now, log_dir)
+            continue
+        qty = abs(qty_raw)
+        entry = float(getattr(pos, "avg_entry_price", 0.0) or 0.0)
+        if entry <= 0:
+            continue
+        params = _trade_params_for_symbol(settings, db_path, sym)
+        offset = float(params.initial_stop_offset_pct) / 100.0
+        if side == "long":
+            stop = round(entry * (1.0 - offset), 2)
+            exit_side = OrderSide.SELL
+        else:
+            stop = round(entry * (1.0 + offset), 2)
+            exit_side = OrderSide.BUY
+        request = StopOrderRequest(
+            symbol=sym,
+            qty=qty,
+            side=exit_side,
+            time_in_force=TimeInForce.DAY,
+            stop_price=stop,
+        )
+        submit_order(client, request, sym, "protective stop on reconcile", log_dir)
+        emit_log(
+            "live_trader",
+            "WARNING",
+            "protective stop submitted from reconcile",
+            symbol=sym,
+            event_type="reconcile_stop_placed",
+            context={"stop_price": stop, "qty": qty, "side": side},
+            log_dir=log_dir,
+        )
+
+
 def reconcile_traders_with_broker(client, engine, now: datetime) -> None:
     """Alpaca is source of truth for open positions; sync traders and risk."""
     positions = _broker_positions_map(client)
@@ -651,6 +746,7 @@ def reconcile_traders_with_broker(client, engine, now: datetime) -> None:
     engine.risk.open_positions = len(broker_syms)
     reconcile_missed_entries(client, engine, now)
     reconcile_missed_exits(client, engine, now)
+    ensure_protective_stops_for_broker(client, engine, now)
     close_unmanaged_broker_positions(client, engine, now)
 
 

@@ -1783,12 +1783,16 @@ def _trades(db_path: Path, mode: str | None, day: str | None) -> list[dict]:
 
 
 def _dashboard_reconcile_open_trades(app: FastAPI) -> None:
-    """Close DB rows when Alpaca is flat; safe to run on every dashboard poll."""
+    """Alpaca truth: backfill open DB rows, close stale rows, place missing stops."""
     try:
         from datetime import timezone
         from types import SimpleNamespace
 
-        from live_trader.broker_reconcile import reconcile_missed_exits
+        from live_trader.broker_reconcile import (
+            ensure_protective_stops_for_broker,
+            reconcile_missed_entries,
+            reconcile_missed_exits,
+        )
         from live_trader.engine import connect_broker
 
         settings = load_settings(app.state.settings_path)
@@ -1798,9 +1802,13 @@ def _dashboard_reconcile_open_trades(app: FastAPI) -> None:
         engine = SimpleNamespace(
             db_path=app.state.db_path,
             log_dir=app.state.log_dir,
+            settings=settings,
             by_symbol={},
         )
-        reconcile_missed_exits(broker, engine, datetime.now(timezone.utc))
+        now = datetime.now(timezone.utc)
+        reconcile_missed_entries(broker, engine, now)
+        reconcile_missed_exits(broker, engine, now)
+        ensure_protective_stops_for_broker(broker, engine, now)
     except Exception:
         pass
 
