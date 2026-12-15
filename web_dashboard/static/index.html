@@ -1373,8 +1373,10 @@
       }
       return confirm(msg);
     }
-    async function pollEngineAfterRestart() {
+    async function pollEngineAfterRestart(restartBody) {
       const deadline = Date.now() + 90000;
+      const expectPid = restartBody && restartBody.new_pid ? Number(restartBody.new_pid) : null;
+      const bootBefore = (restartBody && restartBody.engine_ops && restartBody.engine_ops.updated_at) || "";
       engineRestarting = true;
       setLight("engine-state", "Restarting…", "idle", "Sent systemctl restart trading-engine. Waiting for the process to report up.");
       const btn = document.getElementById("restart-engine");
@@ -1384,7 +1386,12 @@
         try {
           const status = await get("/api/status");
           renderStatusLights(status);
-          if (status.engine === "up") {
+          const boot = (status.engine_ops && status.engine_ops.engine_boot) || {};
+          const bootPid = boot.pid != null ? Number(boot.pid) : null;
+          const bootAt = (status.engine_ops && status.engine_ops.updated_at) || "";
+          const pidOk = expectPid ? (bootPid === expectPid || bootPid !== Number(restartBody.previous_pid)) : true;
+          const bootFresh = bootAt && bootAt !== bootBefore;
+          if (status.engine === "up" && pidOk && (bootFresh || expectPid == null)) {
             clearInterval(engineRestartPoll);
             engineRestartPoll = null;
             engineRestarting = false;
@@ -1431,7 +1438,7 @@
         refreshHeader();
         return;
       }
-      await pollEngineAfterRestart();
+      await pollEngineAfterRestart({ ...result.body, engine_ops: status.engine_ops });
     });
     let priceChart = null;
     let frameChosen = false;

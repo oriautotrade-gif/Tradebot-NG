@@ -896,6 +896,7 @@ def ensure_protective_stops_for_broker(client, engine, now: datetime) -> None:
 
 def reconcile_traders_with_broker(client, engine, now: datetime) -> None:
     """Alpaca is source of truth for open positions; sync traders and risk."""
+    log_dir = getattr(engine, "log_dir", None)
     positions = _broker_positions_map(client)
     broker_syms = set(positions.keys())
     for trader in engine.traders:
@@ -1074,6 +1075,32 @@ def reconcile_on_startup(client, engine, now: datetime) -> None:
         sym_stops = live_stops_for_symbol(client, sym, side)
         _sync_stop_from_orders(trader, sym_stops)
     reconcile_traders_with_broker(client, engine, now)
+    from live_trader.engine_status import write_engine_status
+    import os
+
+    status_path = getattr(engine, "_status_path", None)
+    if status_path is not None:
+        tiered = None
+        try:
+            tiered = str(getattr(engine.settings.manual_profile.trade_params, "dynamic_stop_mode", "off"))
+        except Exception:
+            tiered = None
+        write_engine_status(
+            status_path,
+            {
+                "engine_boot": {
+                    "pid": os.getpid(),
+                    "started_at": now.isoformat(),
+                },
+                "settings_reload": {
+                    "applied_at": now.isoformat(),
+                    "pending_restart": False,
+                    "symbols": list(engine.symbols),
+                    "trading_mode": engine.settings.trading_mode,
+                    "dynamic_stop_mode": tiered,
+                },
+            },
+        )
     emit_log(
         "live_trader",
         "INFO",

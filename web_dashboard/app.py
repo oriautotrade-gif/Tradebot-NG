@@ -370,13 +370,20 @@ def create_app(
     def restart_engine():
         snapshot = _paper_snapshot(app)
         positions = list(snapshot.get("positions") or [])
+        previous_pid = _systemd_main_pid(ENGINE_UNIT)
         outcome = _invoke_engine_restart(app)
+        new_pid = _systemd_main_pid(ENGINE_UNIT)
         return {
             "ok": bool(outcome.get("ok")),
             "error": outcome.get("error"),
             "open_position_count": len(positions),
             "open_positions": positions,
             "engine": _engine_state(app),
+            "previous_pid": previous_pid,
+            "new_pid": new_pid,
+            "pid_changed": bool(
+                outcome.get("ok") and previous_pid and new_pid and previous_pid != new_pid
+            ),
         }
 
     @app.get("/api/watchlist")
@@ -624,6 +631,22 @@ def _paper_snapshot(app: FastAPI) -> dict:
             snapshot = dict(_EMPTY_SNAPSHOT)
         app.state.cash = (snapshot, time.monotonic())
         return snapshot
+
+
+def _systemd_main_pid(unit: str = ENGINE_UNIT) -> int | None:
+    try:
+        result = subprocess.run(
+            ["systemctl", "show", unit, "-p", "MainPID", "--value"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        raw = (result.stdout or "").strip()
+        pid = int(raw) if raw.isdigit() else 0
+        return pid if pid > 0 else None
+    except Exception:
+        return None
 
 
 def _systemd_state(unit: str = ENGINE_UNIT) -> str:
