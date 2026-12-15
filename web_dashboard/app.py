@@ -1930,34 +1930,14 @@ def _dashboard_reconcile_open_trades(app: FastAPI, *, force: bool = False) -> No
 
 
 def _dashboard_reconcile_open_trades_impl(app: FastAPI) -> None:
+    """Drop superseded reconcile rows only — entry/exit adopt runs in the live engine."""
     try:
-        from datetime import timezone
-        from types import SimpleNamespace
-
-        from live_trader.broker_reconcile import (
-            ensure_protective_stops_for_broker,
-            reconcile_missed_entries,
-            reconcile_missed_exits,
-        )
-        from live_trader.engine import connect_broker
-
-        settings = load_settings(app.state.settings_path)
-        broker = app.state.broker
-        if broker is None:
-            broker, _, _ = connect_broker(settings, _env(app))
-        engine = SimpleNamespace(
-            db_path=app.state.db_path,
-            log_dir=app.state.log_dir,
-            settings=settings,
-            by_symbol={},
-        )
-        now = datetime.now(timezone.utc)
         from live_trader.trade_phantoms import collapse_phantom_reconcile_trades
 
-        reconcile_missed_entries(broker, engine, now)
-        reconcile_missed_exits(broker, engine, now)
-        collapse_phantom_reconcile_trades(app.state.db_path)
-        ensure_protective_stops_for_broker(broker, engine, now)
+        collapse_phantom_reconcile_trades(
+            app.state.db_path,
+            log_dir=getattr(app.state, "log_dir", None),
+        )
     except Exception:
         pass
 

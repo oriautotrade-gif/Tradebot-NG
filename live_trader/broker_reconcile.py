@@ -625,6 +625,12 @@ def sync_open_trade_with_broker(
             adopt_eq = _entry_sizing_equity_for_adopt(engine, trader)
             if sizing is None and adopt_eq is not None:
                 sizing = adopt_eq
+        if qty < old_qty - 0.01:
+            # Broker position can shrink mid-exit; never downsize the open trade row.
+            qty = old_qty
+        planned = float(getattr(trader, "qty", 0.0) or 0.0) if trader is not None else 0.0
+        if planned > 0 and qty < planned * 0.95:
+            return False
         qty_changed = abs(old_qty - qty) > 0.01
         entry_changed = entry > 0 and abs(old_entry - entry) > 0.0001
         sizing_changed = row["entry_sizing_equity"] is None and sizing is not None
@@ -657,6 +663,26 @@ def sync_open_trade_with_broker(
     return True
 
 
+def _monitor_engine_state(db_path: Path, symbol: str) -> str | None:
+    """Engine-published trader state from live_monitor_state (for reconcile guards)."""
+    conn = connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT payload_json FROM live_monitor_state WHERE symbol = ?",
+            (str(symbol).upper(),),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    try:
+        payload = json.loads(row["payload_json"])
+    except json.JSONDecodeError:
+        return None
+    state = payload.get("engine_state")
+    return str(state) if state else None
+
+
 def reconcile_missed_entries(client, engine, now: datetime) -> None:
     """Create DB rows when Alpaca has a fill the trade stream did not persist."""
     db_path = _engine_db_path(engine)
@@ -668,6 +694,9 @@ def reconcile_missed_entries(client, engine, now: datetime) -> None:
     by_symbol = getattr(engine, "by_symbol", None) or {}
     for sym, pos in _broker_positions_map(client).items():
         trader = by_symbol.get(sym)
+        monitor_state = _monitor_engine_state(db_path, sym)
+        if monitor_state in {"ENTERING", "EXITING"}:
+            continue
         conn = connect(db_path)
         try:
             row = conn.execute(

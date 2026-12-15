@@ -446,10 +446,11 @@ class SymbolTrader:
         self.entry_time = now
         self.extreme = bid if self.side == "long" else ask
         self.steps_armed = 0
-        self.trade_id = f"{self.symbol}-{now.date().isoformat()}-{uuid.uuid4().hex[:8]}"
+        self.trade_id = self._trade_id_for_entry_fill(now)
         self.state = TraderState.IN_POSITION
         try:
-            self._insert_trade(now)
+            self._upsert_trade_on_entry(now)
+            self._remove_superseded_reconcile_rows(keep_trade_id=self.trade_id)
             self._event(now, "entry", price, bid, ask, None, self.side)
         except Exception as exc:
             emit_log(
@@ -939,32 +940,99 @@ class SymbolTrader:
     def _connect(self):
         return connect(self.db_path) if self.db_path is not None else connect()
 
-    def _insert_trade(self, now: datetime) -> None:
+    def _trade_id_for_entry_fill(self, now: datetime) -> str:
         conn = self._connect()
         try:
-            conn.execute(
+            row = conn.execute(
                 """
-                INSERT INTO trades (
-                    trade_id, mode, date, symbol, side, entry_time, entry_price, entry_bid, entry_ask,
-                    qty, slippage_est, params_snapshot_json, entry_sizing_equity
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                SELECT trade_id FROM trades
+                WHERE symbol = ? AND exit_time IS NULL AND mode IN ('paper', 'live')
+                ORDER BY entry_time DESC LIMIT 1
                 """,
-                (
-                    self.trade_id,
-                    self.mode,
-                    now.date().isoformat(),
-                    self.symbol,
-                    self.side,
-                    now.isoformat(),
-                    self.entry_price,
-                    self.entry_bid,
-                    self.entry_ask,
-                    self.qty,
-                    abs(self.entry_price - (self.entry_ask if self.side == "long" else self.entry_bid)),
-                    json.dumps(self.params.__dict__, sort_keys=True),
-                    self._entry_sizing_equity,
-                ),
-            )
+                (self.symbol,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is not None and "-reconcile-" in str(row["trade_id"]):
+            return str(row["trade_id"])
+        return f"{self.symbol}-{now.date().isoformat()}-{uuid.uuid4().hex[:8]}"
+
+    def _upsert_trade_on_entry(self, now: datetime) -> None:
+        slippage = abs(self.entry_price - (self.entry_ask if self.side == "long" else self.entry_bid))
+        params_json = json.dumps(self.params.__dict__, sort_keys=True)
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT trade_id FROM trades WHERE trade_id = ?",
+                (self.trade_id,),
+            ).fetchone()
+            if row is not None:
+                conn.execute(
+                    """
+                    UPDATE trades
+                    SET side = ?, entry_time = ?, entry_price = ?, entry_bid = ?, entry_ask = ?,
+                        qty = ?, slippage_est = ?, params_snapshot_json = ?,
+                        entry_sizing_equity = COALESCE(entry_sizing_equity, ?)
+                    WHERE trade_id = ?
+                    """,
+                    (
+                        self.side,
+                        now.isoformat(),
+                        self.entry_price,
+                        self.entry_bid,
+                        self.entry_ask,
+                        self.qty,
+                        slippage,
+                        params_json,
+                        self._entry_sizing_equity,
+                        self.trade_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO trades (
+                        trade_id, mode, date, symbol, side, entry_time, entry_price, entry_bid, entry_ask,
+                        qty, slippage_est, params_snapshot_json, entry_sizing_equity
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        self.trade_id,
+                        self.mode,
+                        now.date().isoformat(),
+                        self.symbol,
+                        self.side,
+                        now.isoformat(),
+                        self.entry_price,
+                        self.entry_bid,
+                        self.entry_ask,
+                        self.qty,
+                        slippage,
+                        params_json,
+                        self._entry_sizing_equity,
+                    ),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _remove_superseded_reconcile_rows(self, *, keep_trade_id: str) -> None:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT trade_id FROM trades
+                WHERE symbol = ? AND exit_time IS NULL AND mode IN ('paper', 'live')
+                  AND trade_id != ? AND trade_id LIKE '%-reconcile-%'
+                """,
+                (self.symbol, keep_trade_id),
+            ).fetchall()
+            for row in rows:
+                tid = row["trade_id"]
+                conn.execute("DELETE FROM trade_events WHERE trade_id = ?", (tid,))
+                conn.execute("DELETE FROM trades WHERE trade_id = ?", (tid,))
+            if rows:
+                conn.commit()
         finally:
             conn.close()
 

@@ -20,18 +20,20 @@ def _params_dict(payload) -> dict:
     return raw if isinstance(raw, dict) else {}
 
 
+def is_reconcile_trade_id(trade_id: str | None) -> bool:
+    return "-reconcile-" in str(trade_id or "")
+
+
 def is_phantom_partial_reconcile_row(
     *,
     trade_id: str | None,
     params_snapshot_json: str | None = None,
-    entry_sizing_equity,
+    entry_sizing_equity=None,
     reconciled_entry: bool | None = None,
 ) -> bool:
-    """True for dashboard reconcile adopts of a partial broker snapshot (not engine-sized)."""
-    if entry_sizing_equity is not None and float(entry_sizing_equity) > 0:
-        return False
+    """True for broker adopt rows (-reconcile- id) that duplicate an engine trade."""
     tid = str(trade_id or "")
-    if "-reconcile-" not in tid:
+    if not is_reconcile_trade_id(tid):
         return False
     if reconciled_entry is None:
         meta = _params_dict(params_snapshot_json)
@@ -69,14 +71,7 @@ def _find_engine_sibling(
             continue
         if row.get("trade_id") == phantom.get("trade_id"):
             continue
-        if is_phantom_partial_reconcile_row(
-            trade_id=row.get("trade_id"),
-            params_snapshot_json=row.get("params_snapshot_json"),
-            entry_sizing_equity=row.get("entry_sizing_equity"),
-        ):
-            continue
-        eq = row.get("entry_sizing_equity")
-        if eq is None or float(eq) <= 0:
+        if is_reconcile_trade_id(row.get("trade_id")):
             continue
         qty = float(row.get("qty") or 0.0)
         if qty < p_qty * min_qty_ratio:

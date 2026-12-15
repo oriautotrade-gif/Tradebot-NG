@@ -16,6 +16,11 @@ def test_phantom_detection():
         params_snapshot_json=json.dumps({"reconciled_entry": True}),
         entry_sizing_equity=None,
     )
+    assert is_phantom_partial_reconcile_row(
+        trade_id="AAOI-2026-12-15-reconcile-1797353653",
+        params_snapshot_json=json.dumps({"reconciled_entry": True}),
+        entry_sizing_equity=43_091.57,
+    )
     assert not is_phantom_partial_reconcile_row(
         trade_id="BE-2026-12-15-abc",
         params_snapshot_json="{}",
@@ -30,7 +35,7 @@ def test_filter_session_drops_phantom_when_engine_sibling_exists():
             "symbol": "BE",
             "qty": 5.0,
             "entry_time": "2026-12-15T15:58:51+00:00",
-            "entry_sizing_equity": None,
+            "entry_sizing_equity": 42_900.0,
         },
         {
             "trade_id": "BE-2026-12-15-3db137c4",
