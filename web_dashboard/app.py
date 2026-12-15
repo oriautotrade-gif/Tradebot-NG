@@ -999,7 +999,8 @@ def _run_manual_replay_job(
     def on_replay(**fields) -> None:
         if "total" not in fields and symbol_count:
             fields = {**fields, "total": symbol_count}
-        _note_progress(app, phase="manual_replay", **fields)
+        fields.setdefault("phase", "manual_replay")
+        _note_progress(app, **fields)
 
     result = run_manual_replay(
         settings,
