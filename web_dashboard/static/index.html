@@ -266,8 +266,9 @@
       const error = document.getElementById("login-error");
       if (error && message) error.textContent = message;
     }
+    const apiFetch = (url, init = {}) => fetch(url, { credentials: "same-origin", ...init });
     async function get(url) {
-      const response = await fetch(url);
+      const response = await apiFetch(url);
       if (response.status === 401) {
         showLogin("Session expired after a dashboard restart. Log in again, then click Save settings.");
         throw new Error("login required");
@@ -276,7 +277,7 @@
       return response.json();
     }
     async function postJson(url, body) {
-      const response = await fetch(url, {
+      const response = await apiFetch(url, {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify(body)
@@ -1234,7 +1235,7 @@
     }
     document.getElementById("stop").addEventListener("click", async () => {
       if (!confirm("Flatten ALL open positions at the broker (market or after-hours limit) and halt new entries?")) return;
-      const response = await fetch("/api/emergency-stop", {method: "POST"});
+      const response = await apiFetch("/api/emergency-stop", {method: "POST"});
       const body = await response.json().catch(() => ({}));
       if (!response.ok || !body.halted) {
         alert("Emergency stop failed.\n" + formatEmergencyResult(body));
@@ -1245,7 +1246,7 @@
     });
     document.getElementById("resume-trading").addEventListener("click", async () => {
       if (!confirm("Clear the emergency halt and allow the engine to trade again?\n\nOnly do this when you are flat and want new entries.")) return;
-      const response = await fetch("/api/emergency-resume", {method: "POST"});
+      const response = await apiFetch("/api/emergency-resume", {method: "POST"});
       const body = await response.json().catch(() => ({}));
       if (!response.ok) {
         alert("Resume failed.");
@@ -1300,30 +1301,28 @@
       }, 2000);
     }
     document.getElementById("restart-engine").addEventListener("click", async () => {
+      const btn = document.getElementById("restart-engine");
       let status;
       try {
         status = await get("/api/status");
       } catch (_err) {
-        alert("Could not load status. Try again after refreshing the page.");
+        alert("Could not load status. If you just refreshed, log in again, then try Restart engine.");
         return;
       }
       if (!(await confirmEngineRestart(status.open_positions))) return;
-      const btn = document.getElementById("restart-engine");
       if (btn) btn.disabled = true;
       setLight("engine-state", "Restarting…", "idle", "Sending restart to trading-engine…");
-      let response;
-      try {
-        response = await fetch("/api/engine/restart", {method: "POST"});
-      } catch (_err) {
+      const result = await postJson("/api/engine/restart", {});
+      if (!result.ok) {
         if (btn) btn.disabled = false;
-        alert("Restart request failed (network).");
+        const detail = result.body.error || result.body.detail || ("HTTP " + result.status);
+        alert("Engine restart failed: " + detail);
         refreshHeader();
         return;
       }
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok || !body.ok) {
+      if (!result.body.ok) {
         if (btn) btn.disabled = false;
-        const detail = body.error || body.detail || ("HTTP " + response.status);
+        const detail = result.body.error || result.body.detail || "unknown error";
         alert("Engine restart failed: " + detail);
         refreshHeader();
         return;
@@ -2320,7 +2319,7 @@
       }
     });
     async function track(url) {
-      const response = await fetch(url, {method: "POST"});
+      const response = await apiFetch(url, {method: "POST"});
       const body = await response.json();
       if (!body.job_id) {
         document.getElementById("job").textContent = body.detail || "Job refused";
@@ -2506,7 +2505,7 @@
           button.title = "Write this lesson's optimizer bound change into settings. DNA targets stay as they are.";
           button.textContent = "Apply lesson";
           button.addEventListener("click", async () => {
-            const response = await fetch("/api/apply-lesson", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({journal_id: row.id})});
+            const response = await apiFetch("/api/apply-lesson", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({journal_id: row.id})});
             const body = await response.json();
             button.textContent = response.ok ? "Applied" : (body.detail || "Failed");
           });
@@ -2518,7 +2517,7 @@
     document.getElementById("learn").addEventListener("click", async () => {
       const day = document.getElementById("learn-date").value;
       if (!day) return;
-      const response = await fetch("/api/learning/" + day, {method: "POST"});
+      const response = await apiFetch("/api/learning/" + day, {method: "POST"});
       const body = await response.json();
       document.getElementById("job").textContent = response.ok ? "journal " + body.journal_id : (body.detail || "Learning failed");
       loadJournal();
@@ -2535,7 +2534,7 @@
     }
     document.getElementById("login-form").addEventListener("submit", async (event) => {
       event.preventDefault();
-      const response = await fetch("/api/login", {
+      const response = await apiFetch("/api/login", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({password: document.getElementById("login-password").value})
@@ -2547,7 +2546,7 @@
       startApp();
     });
     async function startApp() {
-      const probe = await fetch("/api/status");
+      const probe = await apiFetch("/api/status");
       if (!probe.ok) return;
       document.getElementById("login-screen").classList.add("hidden");
       document.getElementById("app").classList.remove("hidden");

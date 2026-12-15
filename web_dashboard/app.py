@@ -126,7 +126,7 @@ def create_app(
         except Exception:
             listed = 0
             today_rows = []
-        alert = _dashboard_alert(engine, session_is_open(now, settings, None), _watchlist_alert(today_rows))
+        alert = _dashboard_alert(engine, session_is_open(now, settings, None), _watchlist_alert(today_rows, settings))
         trading = trading_state(
             now,
             settings,
@@ -606,8 +606,22 @@ def _dashboard_alert(engine: str, schedule_open: bool, watchlist_alert: dict | N
     return watchlist_alert
 
 
-def _watchlist_alert(rows: list[dict]) -> dict | None:
+def _watchlist_alert(rows: list[dict], settings: Settings | None = None) -> dict | None:
     if not rows:
+        if settings is not None:
+            manual_syms = [str(s).upper() for s in (settings.manual_profile.watchlist_symbols or []) if str(s).strip()]
+            if manual_syms and not manual_mode(settings):
+                preview = ", ".join(manual_syms[:8])
+                extra = f" (+{len(manual_syms) - 8} more)" if len(manual_syms) > 8 else ""
+                return {
+                    "level": "error",
+                    "message": (
+                        "Active mode is Automatic and today's optimizer watchlist is empty. "
+                        f"Manual symbols are saved ({preview}{extra}) but the engine ignores them until "
+                        "you set Active mode to Manual on DNA and parameters, click Save settings, "
+                        "then Restart engine."
+                    ),
+                }
         return {
             "level": "error",
             "message": "No stocks on today's watchlist — the engine has nothing to trade.",
