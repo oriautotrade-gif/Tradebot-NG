@@ -75,6 +75,18 @@ def test_engine_db_path_accepts_live_engine_private_attr():
     assert _engine_db_path(FakeEngine()) == Path("/tmp/trading.db")
 
 
+def test_live_stops_for_symbol_does_not_fallback_to_wrong_side_for_long():
+    from live_trader.broker_reconcile import live_stops_for_symbol
+
+    class Client:
+        def get_orders(self, filter=None):
+            return [
+                _order(side="buy", stop_price=182.1, oid="buy-only"),
+            ]
+
+    assert live_stops_for_symbol(Client(), "BE", "long") == []
+
+
 def test_live_stops_for_symbol_prefers_buy_stop_for_short():
     from live_trader.broker_reconcile import live_stops_for_symbol
 

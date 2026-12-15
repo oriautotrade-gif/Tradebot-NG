@@ -426,20 +426,29 @@ class SymbolTrader:
     def on_entry_fill(self, price: float, bid: float, ask: float, now: datetime) -> None:
         if self.state != TraderState.ENTERING or self.side is None:
             return
+        from live_trader.broker_reconcile import cancel_misaligned_stop_orders
+        from live_trader.stop_guard import prepare_stop_order_request
+
+        if self.client is not None:
+            cancel_misaligned_stop_orders(self.client, self.symbol, self.side, log_dir=self.log_dir)
         offset = self.params.initial_stop_offset_pct / 100.0
         if self.side == "long":
             stop = round(bid * (1.0 - offset), 2)
-            exit_side = OrderSide.SELL
         else:
             stop = round(ask * (1.0 + offset), 2)
-            exit_side = OrderSide.BUY
-        request = StopOrderRequest(
-            symbol=self.symbol,
+        request = prepare_stop_order_request(
+            position_side=self.side,
             qty=self.qty,
-            side=exit_side,
-            time_in_force=TimeInForce.DAY,
             stop_price=stop,
+            bid=bid,
+            ask=ask,
+            symbol=self.symbol,
+            time_in_force=TimeInForce.DAY,
         )
+        if request is None:
+            self._reject("stop_quote_missing", now)
+            return
+        stop = float(request.stop_price)
         self.entry_price = price
         self.entry_bid = bid
         self.entry_ask = ask
@@ -754,8 +763,16 @@ class SymbolTrader:
         return True
 
     def _send_stop_replace(self, new_stop: float) -> bool:
-        if not self.stop_order_id:
+        if not self.stop_order_id or self.side is None:
             return False
+        from live_trader.stop_guard import correct_protective_stop_price, stop_triggers_in_wrong_direction
+
+        bid, ask = float(self.bid or 0.0), float(self.ask or 0.0)
+        if stop_triggers_in_wrong_direction(self.side, new_stop, bid=bid, ask=ask):
+            corrected = correct_protective_stop_price(self.side, new_stop, bid=bid, ask=ask)
+            if corrected is None:
+                return False
+            new_stop = corrected
         replacement = ReplaceOrderRequest(stop_price=new_stop, time_in_force=TimeInForce.DAY)
         started = time.perf_counter()
         replaced = None

@@ -54,12 +54,68 @@ def open_stop_orders(client) -> dict[str, list]:
     return by_symbol
 
 
+def _exit_order_side_for_position(side: str | None) -> str | None:
+    from live_trader.stop_guard import exit_order_side_for_position
+
+    return exit_order_side_for_position(side)
+
+
+def _broker_position_side(pos) -> str:
+    qty_raw = float(getattr(pos, "qty", 0) or 0.0)
+    ps = getattr(pos, "side", None)
+    if ps is not None:
+        label = str(getattr(ps, "value", ps)).lower()
+        if "short" in label and qty_raw != 0.0:
+            return "short"
+        if "long" in label and qty_raw != 0.0:
+            return "long"
+    return "long" if qty_raw > 0 else "short"
+
+
 def _pick_stop_orders(orders: list, side: str | None) -> list:
     if not orders or side not in ("long", "short"):
         return orders
-    want = "sell" if side == "long" else "buy"
-    matched = [o for o in orders if str(getattr(o.side, "value", o.side)).lower() == want]
-    return matched or orders
+    want = _exit_order_side_for_position(side)
+    return [o for o in orders if str(getattr(o.side, "value", o.side)).lower() == want]
+
+
+def cancel_misaligned_stop_orders(client, symbol: str, position_side: str | None, *, log_dir=None) -> int:
+    """Cancel open stop orders on the wrong exit side (e.g. BUY stop while long)."""
+    want = _exit_order_side_for_position(position_side)
+    if want is None:
+        return 0
+    sym = str(symbol).upper()
+    try:
+        orders = client.get_orders(
+            filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[sym], limit=50)
+        )
+    except Exception:
+        return 0
+    n = 0
+    for order in _filter_stop_orders(list(orders or [])):
+        got = str(getattr(order.side, "value", order.side)).lower()
+        if got == want:
+            continue
+        try:
+            client.cancel_order_by_id(order.id)
+            n += 1
+            emit_log(
+                "live_trader",
+                "WARNING",
+                "canceled misaligned stop order",
+                symbol=sym,
+                event_type="misaligned_stop_canceled",
+                context={
+                    "order_id": str(getattr(order, "id", "")),
+                    "order_side": got,
+                    "position_side": position_side,
+                    "stop_price": getattr(order, "stop_price", None),
+                },
+                log_dir=log_dir,
+            )
+        except Exception:
+            pass
+    return n
 
 
 def _filter_stop_orders(orders: list) -> list:
@@ -314,15 +370,25 @@ def ensure_initial_stop(trader, now: datetime, log_dir) -> bool:
         return False
     if trader.client is None:
         return False
+    cancel_misaligned_stop_orders(
+        trader.client, trader.symbol, trader.side, log_dir=log_dir
+    )
     if trader.stop_order_id:
         try:
             order = trader.client.get_order_by_id(trader.stop_order_id)
             status = str(getattr(getattr(order, "status", ""), "value", order.status)).lower()
             if status in {"new", "accepted", "pending_new", "held", "partially_filled"}:
-                price = getattr(order, "stop_price", None)
-                if price is not None:
-                    trader.stop_price = float(price)
-                return True
+                from live_trader.stop_guard import order_side_matches_position, stop_triggers_in_wrong_direction
+
+                if order_side_matches_position(trader.side, order.side):
+                    price = getattr(order, "stop_price", None)
+                    if price is not None:
+                        sp = float(price)
+                        bid, ask = float(trader.bid or 0.0), float(trader.ask or 0.0)
+                        if not stop_triggers_in_wrong_direction(trader.side, sp, bid=bid, ask=ask):
+                            trader.stop_price = sp
+                            return True
+                trader.stop_order_id = None
         except Exception:
             pass
     stops = live_stops_for_symbol(trader.client, trader.symbol, trader.side)
@@ -337,17 +403,22 @@ def ensure_initial_stop(trader, now: datetime, log_dir) -> bool:
     offset = trader.params.initial_stop_offset_pct / 100.0
     if trader.side == "long":
         stop = round(bid * (1.0 - offset), 2)
-        exit_side = OrderSide.SELL
     else:
         stop = round(ask * (1.0 + offset), 2)
-        exit_side = OrderSide.BUY
-    request = StopOrderRequest(
-        symbol=trader.symbol,
+    from live_trader.stop_guard import prepare_stop_order_request
+
+    request = prepare_stop_order_request(
+        position_side=trader.side,
         qty=trader.qty,
-        side=exit_side,
-        time_in_force=TimeInForce.DAY,
         stop_price=stop,
+        bid=bid,
+        ask=ask,
+        symbol=trader.symbol,
+        time_in_force=TimeInForce.DAY,
     )
+    if request is None:
+        return False
+    stop = float(request.stop_price)
     stops = live_stops_for_symbol(trader.client, trader.symbol, trader.side)
     if _sync_stop_from_orders(trader, stops):
         emit_log(
@@ -862,14 +933,14 @@ def ensure_protective_stops_for_broker(client, engine, now: datetime) -> None:
         qty_raw = float(getattr(pos, "qty", 0) or 0.0)
         if qty_raw == 0.0:
             continue
-        side = "long" if qty_raw > 0 else "short"
+        side = _broker_position_side(pos)
+        cancel_misaligned_stop_orders(client, sym, side, log_dir=log_dir)
         open_stops = live_stops_for_symbol(client, sym, side)
         by_symbol = getattr(engine, "by_symbol", None) or {}
         trader = by_symbol.get(sym)
         if trader is not None and trader.state in {
             TraderState.IN_POSITION,
             TraderState.ENTERING,
-            TraderState.COOLDOWN,
         }:
             trader.side = side
             trader.qty = abs(qty_raw)
@@ -897,20 +968,29 @@ def ensure_protective_stops_for_broker(client, engine, now: datetime) -> None:
         if entry <= 0:
             continue
         params = _trade_params_for_symbol(settings, db_path, sym)
+        mark = float(getattr(pos, "current_price", 0.0) or 0.0)
+        bid = ask = mark
         offset = float(params.initial_stop_offset_pct) / 100.0
         if side == "long":
-            stop = round(entry * (1.0 - offset), 2)
-            exit_side = OrderSide.SELL
+            seed = mark if mark > 0 else entry
+            stop = round(seed * (1.0 - offset), 2)
         else:
-            stop = round(entry * (1.0 + offset), 2)
-            exit_side = OrderSide.BUY
-        request = StopOrderRequest(
-            symbol=sym,
+            seed = mark if mark > 0 else entry
+            stop = round(seed * (1.0 + offset), 2)
+        from live_trader.stop_guard import prepare_stop_order_request
+
+        request = prepare_stop_order_request(
+            position_side=side,
             qty=qty,
-            side=exit_side,
-            time_in_force=TimeInForce.DAY,
             stop_price=stop,
+            bid=bid,
+            ask=ask,
+            symbol=sym,
+            time_in_force=TimeInForce.DAY,
         )
+        if request is None:
+            continue
+        stop = float(request.stop_price)
         submit_order(client, request, sym, "protective stop on reconcile", log_dir)
         emit_log(
             "live_trader",

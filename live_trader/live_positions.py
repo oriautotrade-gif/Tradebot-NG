@@ -133,10 +133,9 @@ def _pick_stop_orders(stop_orders: list, side: str | None) -> list:
     if not stop_orders or side not in ("long", "short"):
         return stop_orders
     want = "sell" if side == "long" else "buy"
-    matched = [
+    return [
         o for o in stop_orders if str(getattr(o.side, "value", o.side)).lower() == want
     ]
-    return matched or stop_orders
 
 
 def _db_context(db_path: Path, symbol: str, settings):
