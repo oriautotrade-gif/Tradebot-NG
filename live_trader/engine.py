@@ -314,17 +314,39 @@ class LiveEngine:
         event = getattr(update, "event", "")
         event = str(getattr(event, "value", event))
         price = getattr(order, "filled_avg_price", None) or getattr(update, "price", None)
+        filled_qty = getattr(order, "filled_qty", None)
+        if filled_qty is not None:
+            try:
+                filled_qty = float(filled_qty)
+            except (TypeError, ValueError):
+                filled_qty = None
         tz = ZoneInfo(self.settings.trading_hours.timezone)
         local = now.astimezone(tz) if now is not None else self._received_at()
+        order_id = str(getattr(order, "id", ""))
         try:
             replaces = getattr(order, "replaces", None)
             trader.on_order_update(
                 event,
-                str(getattr(order, "id", "")),
+                order_id,
                 float(price) if price is not None else None,
                 local,
                 replaces=str(replaces) if replaces else None,
+                filled_qty=filled_qty,
             )
+            if event == "fill" and price is not None and trader.state == TraderState.IN_POSITION:
+                kind = str(getattr(getattr(order, "type", ""), "value", order.type)).lower()
+                exit_side = "sell" if trader.side == "long" else "buy"
+                order_side = str(getattr(getattr(order, "side", ""), "value", order.side)).lower()
+                if "stop" in kind and order_side == exit_side and order_id != trader.stop_order_id:
+                    trader.stop_order_id = order_id
+                    trader.on_exit_fill(
+                        float(price),
+                        trader.bid,
+                        trader.ask,
+                        local,
+                        "stop",
+                        exit_qty=filled_qty,
+                    )
         except Exception as exc:
             emit_log(
                 "live_trader",

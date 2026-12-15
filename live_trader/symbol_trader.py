@@ -53,6 +53,19 @@ MARKET_ORDER_BUFFER = 1.03
 BROKER_RETRY_SEC = 60
 
 
+def realized_pnl(side: str, entry: float, exit_price: float, qty: float) -> tuple[float, float]:
+    """Dollar and percent PnL from entry/exit/qty (long/short)."""
+    if qty <= 0 or entry <= 0:
+        return 0.0, 0.0
+    if side == "long":
+        pnl_usd = (exit_price - entry) * qty
+        pnl_pct = (exit_price - entry) / entry * 100.0
+    else:
+        pnl_usd = (entry - exit_price) * qty
+        pnl_pct = (entry - exit_price) / entry * 100.0
+    return pnl_usd, pnl_pct
+
+
 def regular_minutes(
     bars: list[tuple[datetime, float, float, float, float]],
     tz: ZoneInfo,
@@ -368,6 +381,8 @@ class SymbolTrader:
         price: float | None,
         now: datetime,
         replaces: str | None = None,
+        *,
+        filled_qty: float | None = None,
     ) -> None:
         """Route a broker order event to the entry, stop, or exit it belongs to."""
         if replaces and self.stop_order_id and replaces == self.stop_order_id:
@@ -376,9 +391,9 @@ class SymbolTrader:
             if order_id == self.entry_order_id and self.state == TraderState.ENTERING:
                 self.on_entry_fill(price, self.bid, self.ask, now)
             elif order_id == self.stop_order_id and self.state == TraderState.IN_POSITION:
-                self.on_exit_fill(price, self.bid, self.ask, now, "stop")
+                self.on_exit_fill(price, self.bid, self.ask, now, "stop", exit_qty=filled_qty)
             elif order_id == self.exit_order_id and self.state == TraderState.EXITING:
-                self.on_exit_fill(price, self.bid, self.ask, now, self._exit_reason)
+                self.on_exit_fill(price, self.bid, self.ask, now, self._exit_reason, exit_qty=filled_qty)
             return
         if event in ("rejected", "canceled", "expired") and order_id == self.stop_order_id:
             if self.state == TraderState.IN_POSITION:
@@ -798,14 +813,38 @@ class SymbolTrader:
         self._exit_reason = reason
         return True
 
-    def on_exit_fill(self, price: float, bid: float, ask: float, now: datetime, reason: str) -> None:
+    def _load_trade_basis(self) -> tuple[float | None, float | None, str | None]:
+        if self.trade_id is None:
+            return None, None, None
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT entry_price, qty, side FROM trades WHERE trade_id = ?",
+                (self.trade_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None, None, None
+        return float(row["entry_price"]), float(row["qty"]), str(row["side"])
+
+    def on_exit_fill(
+        self,
+        price: float,
+        bid: float,
+        ask: float,
+        now: datetime,
+        reason: str,
+        *,
+        exit_qty: float | None = None,
+    ) -> None:
         if self.state not in (TraderState.IN_POSITION, TraderState.EXITING) or self.trade_id is None:
             return
-        if self.side == "long":
-            pnl_pct = (price - self.entry_price) / self.entry_price * 100.0
-        else:
-            pnl_pct = (self.entry_price - price) / self.entry_price * 100.0
-        pnl_usd = pnl_pct / 100.0 * self.entry_price * self.qty
+        db_entry, db_qty, db_side = self._load_trade_basis()
+        entry = db_entry if db_entry and db_entry > 0 else self.entry_price
+        qty = exit_qty if exit_qty and exit_qty > 0 else (db_qty if db_qty and db_qty > 0 else self.qty)
+        side = db_side or self.side or "long"
+        pnl_usd, pnl_pct = realized_pnl(side, entry, price, qty)
         self._update_exit(now, price, reason, pnl_usd, pnl_pct)
         self._event(now, "exit", price, bid, ask, self.stop_price, reason)
         emit_log("orders", "INFO", "exit fill", symbol=self.symbol, log_dir=self.log_dir, context={"reason": reason})

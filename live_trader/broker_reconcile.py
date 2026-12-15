@@ -468,17 +468,18 @@ def reconcile_missed_exits(client, engine, now: datetime) -> None:
             and trader.state in {TraderState.IN_POSITION, TraderState.EXITING}
             and sym not in live_positions
         )
+        entry = float(row["entry_price"])
+        qty = float(row["qty"])
+        side = str(row["side"])
+        from live_trader.symbol_trader import realized_pnl
+
+        pnl_usd, pnl_pct = realized_pnl(side, entry, price, qty)
         if touch_trader:
-            trader.on_exit_fill(price, price, price, filled_at, reason)
+            trader.entry_price = entry
+            trader.qty = qty
+            trader.side = side
+            trader.on_exit_fill(price, price, price, filled_at, reason, exit_qty=qty)
         else:
-            entry = float(row["entry_price"])
-            qty = float(row["qty"])
-            side = str(row["side"])
-            if side == "long":
-                pnl_pct = (price - entry) / entry * 100.0
-            else:
-                pnl_pct = (entry - price) / entry * 100.0
-            pnl_usd = pnl_pct / 100.0 * entry * qty
             conn = connect(db_path)
             try:
                 conn.execute(
