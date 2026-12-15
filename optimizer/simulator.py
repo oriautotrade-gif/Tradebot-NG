@@ -204,7 +204,7 @@ def simulate_session(
                 break
         reason = "session_flat_1555" if times[chosen] >= clock.flat_at else "session_close"
         _close_position(state["position"], times[chosen], float(state["bids"][chosen]), float(state["asks"][chosen]), clock.slip, reason)
-        _record_close(state, state["position"]["trade"], risk, session)
+        _record_close(state, state["position"]["trade"], risk, session, settings=settings)
     session.trades.sort(key=lambda trade: trade.entry_time)
     session.rejections = {
         state["symbol"]: {reason: len(minutes) for reason, minutes in state["rejected"].items()}
@@ -255,6 +255,8 @@ def _lane_state(lane: SessionLane, settings: Settings, tz: ZoneInfo, day: date) 
         "pending_exit": None,
         "count": 0,
         "rejected": {},
+        "sym_day_trades": 0,
+        "cooldown_until": None,
     }
 
 
@@ -264,6 +266,7 @@ def _step(state, now, bid, ask, index, clock: _Clock, risk: RiskManager, account
     if pending_entry is not None and state["position"] is None and now >= pending_entry["time"]:
         state["position"] = _open_position(state, pending_entry, now, bid, ask, clock.slip)
         state["pending_entry"] = None
+        state["sym_day_trades"] = int(state.get("sym_day_trades") or 0) + 1
         if risk.trading_halted:
             state["pending_exit"] = {"time": now + clock.latency, "reason": "session_flat_1555", "slip": clock.slip}
         return
@@ -272,12 +275,12 @@ def _step(state, now, bid, ask, index, clock: _Clock, risk: RiskManager, account
     if position is not None and not risk.trading_halted:
         _apply_stop_update(position, now, bid, ask)
     if _fill_exit(state, now, bid, ask, clock.stop_slip):
-        _record_close(state, position["trade"], risk, session)
+        _record_close(state, position["trade"], risk, session, settings=settings)
         return
     if position is not None and state["pending_exit"] is None and _stop_hit(position["side"], bid, ask, position["stop"]):
         state["pending_exit"] = {"time": now + clock.latency, "reason": "stop", "slip": clock.stop_slip}
         if _fill_exit(state, now, bid, ask, clock.stop_slip):
-            _record_close(state, position["trade"], risk, session)
+            _record_close(state, position["trade"], risk, session, settings=settings)
         return
     if position is not None:
         if state["pending_exit"] is None and not risk.trading_halted:
@@ -294,6 +297,34 @@ def _step(state, now, bid, ask, index, clock: _Clock, risk: RiskManager, account
     side = _signal(bid, ask, state["prev_high"][index], state["prev_low"][index], state["rvol"][index], state["day_open"], params)
     if side is None:
         return
+    from optimizer.replay_whatif import replay_whatif
+
+    whatif = replay_whatif(settings)
+    if whatif is not None:
+        cool = state.get("cooldown_until")
+        if cool is not None and now < cool:
+            _reject(state, "stop_cooldown", now)
+            return
+        if whatif.sides == "long" and side != "long":
+            _reject(state, "side_filter", now)
+            return
+        if whatif.sides == "short" and side != "short":
+            _reject(state, "side_filter", now)
+            return
+        start_m, end_m = whatif.entry_minute_bounds()
+        if start_m is not None or end_m is not None:
+            local = now.astimezone(ZoneInfo(settings.trading_hours.timezone))
+            mod = local.hour * 60 + local.minute
+            if start_m is not None and mod < start_m:
+                _reject(state, "entry_window", now)
+                return
+            if end_m is not None and mod >= end_m:
+                _reject(state, "entry_window", now)
+                return
+        cap = whatif.max_trades_per_symbol_per_day
+        if cap is not None and int(state.get("sym_day_trades") or 0) >= int(cap):
+            _reject(state, "max_trades_symbol_day", now)
+            return
     if spread_pct(bid, ask) > clock.max_spread_pct:
         _reject(state, "spread", now)
         return
@@ -319,9 +350,14 @@ def _reject(state, reason: str, now: datetime) -> None:
     state["rejected"].setdefault(reason, set()).add(now.replace(second=0, microsecond=0))
 
 
-def _record_close(state, trade: SimTrade, risk: RiskManager, session: SimSession) -> None:
+def _record_close(state, trade: SimTrade, risk: RiskManager, session: SimSession, *, settings: Settings | None = None) -> None:
     session.trades.append(trade)
     risk.note_close()
+    from optimizer.replay_whatif import replay_whatif
+
+    whatif = replay_whatif(settings) if settings is not None else None
+    if whatif is not None and trade.exit_reason == "stop" and whatif.stop_cooldown_min > 0 and trade.exit_time is not None:
+        state["cooldown_until"] = trade.exit_time + timedelta(minutes=int(whatif.stop_cooldown_min))
     state["position"] = None
     state["pending_exit"] = None
 
