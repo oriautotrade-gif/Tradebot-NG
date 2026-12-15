@@ -906,8 +906,18 @@ def serve() -> None:
 
     from config.config_manager import load_settings
     from db.database import DEFAULT_DB_PATH, connect
+    from live_trader.engine_lock import EngineLock
 
     settings = load_settings()
+    lock = EngineLock(DEFAULT_DB_PATH.parent / "engine.lock")
+    if not lock.acquire():
+        emit_log(
+            "live_trader",
+            "ERROR",
+            "another engine process holds the lock; exiting",
+            event_type="engine_lock_denied",
+        )
+        raise SystemExit(1)
     env_path = Path(__file__).resolve().parent.parent / ".env"
     environ = {key: value or "" for key, value in dotenv_values(env_path).items()}
     try:

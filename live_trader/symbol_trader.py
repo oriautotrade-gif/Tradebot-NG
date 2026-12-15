@@ -355,10 +355,29 @@ class SymbolTrader:
         if not plan.allowed:
             self._reject(plan.reason, now)
             return False
+        from live_trader.entry_guard import cap_planned_qty_for_equity, entry_blocked_reason
+
+        plan_qty = cap_planned_qty_for_equity(
+            ask if side == "long" else bid,
+            plan.qty,
+            float(available_capital),
+        )
+        if plan_qty < 1:
+            self._reject("equity_cap", now)
+            return False
+        block = entry_blocked_reason(
+            self.client,
+            self.symbol,
+            planned_qty=plan_qty,
+            sizing_equity=float(available_capital),
+        )
+        if block:
+            self._reject(block, now)
+            return False
         order_side = OrderSide.BUY if side == "long" else OrderSide.SELL
         request = MarketOrderRequest(
             symbol=self.symbol,
-            qty=plan.qty,
+            qty=plan_qty,
             side=order_side,
             time_in_force=TimeInForce.DAY,
         )
@@ -371,9 +390,9 @@ class SymbolTrader:
         self.risk.note_open()
         self.state = TraderState.ENTERING
         self.side = side
-        self.qty = plan.qty
+        self.qty = plan_qty
         self.entry_order_id = str(getattr(order, "id", "")) or None
-        self._signal("entry signal", {"side": side, "qty": plan.qty})
+        self._signal("entry signal", {"side": side, "qty": plan_qty})
         return True
 
     def available_cash(self) -> float:
@@ -970,7 +989,7 @@ class SymbolTrader:
             ).fetchone()
         finally:
             conn.close()
-        if row is not None and "-reconcile-" in str(row["trade_id"]):
+        if row is not None:
             return str(row["trade_id"])
         return f"{self.symbol}-{now.date().isoformat()}-{uuid.uuid4().hex[:8]}"
 

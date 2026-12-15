@@ -80,6 +80,8 @@ class RiskManager:
         if price <= 0:
             return EntryPlan(False, "price", 0.0, 0.0)
         notional = min(self.allocation(available_capital), max(float(ceiling), 0.0))
+        equity_cap = float(self.equity) * 1.005 if self.equity > 0 else notional
+        notional = min(notional, equity_cap)
         if notional < self.settings.min_position_value_usd:
             return EntryPlan(False, "min_position_value_usd", 0.0, notional)
         qty = math.floor(notional / price)
