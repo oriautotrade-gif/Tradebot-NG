@@ -34,6 +34,7 @@ def run_manual_replay(
     log_dir: Path | None = None,
     params_overrides: dict[str, dict] | None = None,
     source_label: str = "saved",
+    on_progress=None,
 ) -> dict[str, object]:
     """Run cached-session replay for manual symbols. Does not write watchlist or optimize."""
     settings = finalize_settings(settings)
@@ -53,8 +54,17 @@ def run_manual_replay(
     }
     kept_order = list(symbols)
     rows: list[dict] = []
-    for symbol in symbols:
-        others = [name for name in kept_order if name != symbol]
+    total_steps = len(symbols)
+    for index, symbol in enumerate(symbols):
+        if on_progress is not None:
+            on_progress(
+                phase="manual_replay",
+                symbol=symbol,
+                day="",
+                finished=index,
+                total=total_steps,
+            )
+        peers = [(name, params_by_symbol[name]) for name in kept_order if name != symbol]
         closed, outcomes = _replay_symbol_days(
             cache,
             catalog,
@@ -62,7 +72,7 @@ def run_manual_replay(
             days,
             params_by_symbol[symbol],
             settings,
-            kept=others,
+            kept=peers,
             account=account,
         )
         by_day: dict[str, list] = {}
@@ -90,6 +100,14 @@ def run_manual_replay(
             pnl_pct = _notional_pct(trades) if trades else None
             reason = str(outcome.get("detail") or outcome.get("status") or "")
             rows.append(_result_row(symbol, iso, params, pnl_usd, pnl_pct, len(trades), reason, iso == best_day, source_label))
+    if on_progress is not None:
+        on_progress(
+            phase="manual_replay",
+            symbol="",
+            day="",
+            finished=total_steps,
+            total=total_steps,
+        )
     emit_log(
         "optimizer",
         "INFO",

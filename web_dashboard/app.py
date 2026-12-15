@@ -994,6 +994,13 @@ def _run_manual_replay_job(
             overrides = {str(k).upper(): dict(v) for k, v in sym_params.items() if isinstance(v, dict)}
     days = replay_days if replay_days is not None else int(settings.manual_profile.simulation_days_per_stock or 10)
     cache = _first_cache(app.state.cache_dirs)
+    symbol_count = len(symbols)
+
+    def on_replay(**fields) -> None:
+        if "total" not in fields and symbol_count:
+            fields = {**fields, "total": symbol_count}
+        _note_progress(app, phase="manual_replay", **fields)
+
     result = run_manual_replay(
         settings,
         symbols=symbols,
@@ -1002,6 +1009,7 @@ def _run_manual_replay_job(
         log_dir=app.state.log_dir,
         params_overrides=overrides,
         source_label=source,
+        on_progress=on_replay,
     )
     app.state.manual_replay = {"rows": result["rows"], "meta": result}
     return result
