@@ -37,6 +37,7 @@ STATIC = Path(__file__).resolve().parent / "static"
 LOG_DIR = ROOT / "logs"
 OPTIMIZER_STALL_SEC = 120
 OPTIMIZER_QUOTES_STALL_SEC = 900
+DASHBOARD_RECONCILE_MIN_SEC = 12.0
 LOG_NAMES = (
     "live_trader.log",
     "errors_and_alerts.log",
@@ -81,6 +82,8 @@ def create_app(
     app.state.pick_rows = []
     app.state.manual_replay = {"rows": [], "meta": {}}
     app.state.sessions = set()
+    app.state.dashboard_reconcile_lock = threading.Lock()
+    app.state.dashboard_reconcile_last_at = 0.0
 
     @app.middleware("http")
     async def password_gate(request: Request, call_next):
@@ -173,25 +176,60 @@ def create_app(
         return setting_choices()
 
     @app.post("/api/settings")
-    def post_settings(body: dict):
+    async def post_settings(body: dict):
+        from starlette.concurrency import run_in_threadpool
+
+        from utils.logger import emit_log
+
+        wall = time.perf_counter()
+        timings: dict[str, float] = {}
         patch = dict(body) if isinstance(body, dict) else {}
         editing_profile = patch.pop("editing_profile", None)
         mirror_body = dict(patch)
         if editing_profile in {"automatic", "manual"}:
             mirror_body["editing_profile"] = editing_profile
+        t0 = time.perf_counter()
         current = load_settings(app.state.settings_path)
+        timings["load_current_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        t0 = time.perf_counter()
         proposed = _merge_settings(current, patch)
+        timings["merge_validate_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
         switching_live = proposed.trading_environment == "live" and current.trading_environment != "live"
         staying_live = proposed.trading_environment == "live"
         if staying_live and not _live_keys_present(_env(app)):
             raise HTTPException(status_code=400, detail="live keys are empty")
+        t0 = time.perf_counter()
         proposed = _mirror_profile_edits(proposed, mirror_body)
-        save_settings(proposed, app.state.settings_path, source="dashboard", actor="user")
+        timings["mirror_profile_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        save_timings = await run_in_threadpool(
+            save_settings,
+            proposed,
+            app.state.settings_path,
+            source="dashboard",
+            actor="user",
+            before=current,
+            defer_post_save=True,
+            collect_timings=True,
+        )
+        if save_timings:
+            timings.update(save_timings)
         restarted = False
         mode_changed = proposed.trading_mode != current.trading_mode
         if switching_live:
-            app.state.restarter()
+            await run_in_threadpool(app.state.restarter)
             restarted = True
+        timings["handler_total_ms"] = round((time.perf_counter() - wall) * 1000.0, 2)
+        try:
+            emit_log(
+                "dashboard",
+                "INFO",
+                "settings saved",
+                event_type="settings_save_timings",
+                context=timings,
+                log_dir=app.state.log_dir,
+            )
+        except Exception:
+            pass
         return {
             "ok": True,
             "trading_environment": proposed.trading_environment,
@@ -349,18 +387,10 @@ def create_app(
         return {"rows": _trades(app.state.db_path, mode, day)}
 
     @app.get("/api/trades/today")
-    def trades_today():
-        settings = load_settings(app.state.settings_path)
-        day = datetime.now(ZoneInfo(settings.trading_hours.timezone)).date().isoformat()
-        _dashboard_reconcile_open_trades(app)
-        open_rows = _broker_open_trade_rows(app, settings, day)
-        db_open = _enrich_open_trades(app, _open_trades(app.state.db_path))
-        open_rows = _merge_open_trade_rows(open_rows, db_open)
-        return {
-            "day": day,
-            "rows": _session_trades(app.state.db_path, day),
-            "open_rows": open_rows,
-        }
+    async def trades_today():
+        from starlette.concurrency import run_in_threadpool
+
+        return await run_in_threadpool(_trades_today_payload, app)
 
     @app.get("/api/trades/open")
     def trades_open():
@@ -756,6 +786,20 @@ def _manual_watchlist_rows(settings: Settings) -> list[dict]:
         {"symbol": symbol, "similarity_score": None, "manual": True}
         for symbol in resolve_watchlist_symbols(settings)
     ]
+
+
+def _trades_today_payload(app: FastAPI) -> dict:
+    settings = load_settings(app.state.settings_path)
+    day = datetime.now(ZoneInfo(settings.trading_hours.timezone)).date().isoformat()
+    _dashboard_reconcile_open_trades(app)
+    open_rows = _broker_open_trade_rows(app, settings, day)
+    db_open = _enrich_open_trades(app, _open_trades(app.state.db_path))
+    open_rows = _merge_open_trade_rows(open_rows, db_open)
+    return {
+        "day": day,
+        "rows": _session_trades(app.state.db_path, day),
+        "open_rows": open_rows,
+    }
 
 
 def _mirror_profile_edits(proposed: Settings, body: dict) -> Settings:
@@ -1804,8 +1848,25 @@ def _trades(db_path: Path, mode: str | None, day: str | None) -> list[dict]:
     return loaded
 
 
-def _dashboard_reconcile_open_trades(app: FastAPI) -> None:
+def _dashboard_reconcile_open_trades(app: FastAPI, *, force: bool = False) -> None:
     """Alpaca truth: backfill open DB rows, close stale rows, place missing stops."""
+    now = time.monotonic()
+    last = float(getattr(app.state, "dashboard_reconcile_last_at", 0.0) or 0.0)
+    lock = getattr(app.state, "dashboard_reconcile_lock", None)
+    if not force and (now - last) < DASHBOARD_RECONCILE_MIN_SEC:
+        return
+    if lock is not None and not lock.acquire(blocking=False):
+        return
+    try:
+        if lock is not None:
+            app.state.dashboard_reconcile_last_at = now
+        _dashboard_reconcile_open_trades_impl(app)
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+def _dashboard_reconcile_open_trades_impl(app: FastAPI) -> None:
     try:
         from datetime import timezone
         from types import SimpleNamespace
@@ -1828,8 +1889,11 @@ def _dashboard_reconcile_open_trades(app: FastAPI) -> None:
             by_symbol={},
         )
         now = datetime.now(timezone.utc)
+        from live_trader.trade_phantoms import collapse_phantom_reconcile_trades
+
         reconcile_missed_entries(broker, engine, now)
         reconcile_missed_exits(broker, engine, now)
+        collapse_phantom_reconcile_trades(app.state.db_path)
         ensure_protective_stops_for_broker(broker, engine, now)
     except Exception:
         pass
@@ -1856,8 +1920,12 @@ def _enrich_open_trades(app: FastAPI, rows: list[dict]) -> list[dict]:
         sym = str(item.get("symbol", "")).upper()
         if sym not in live:
             continue
-        item["entry_amount_usd"] = _fill_amount(item.get("qty"), item.get("entry_price"))
         pos = live[sym]
+        if pos.get("qty") is not None:
+            item["qty"] = pos.get("qty")
+        if pos.get("entry_price") is not None:
+            item["entry_price"] = pos.get("entry_price")
+        item["entry_amount_usd"] = _fill_amount(item.get("qty"), item.get("entry_price"))
         item["last_price"] = pos.get("last_price")
         item["unrealized_pl_usd"] = pos.get("unrealized_pl_usd")
         item["unrealized_pl_pct"] = pos.get("unrealized_pl_pct")
@@ -1943,7 +2011,11 @@ def _merge_open_trade_rows(broker_rows: list[dict], db_rows: list[dict]) -> list
             by_sym[sym] = merged
         else:
             by_sym[sym] = row
-    return list(by_sym.values())
+    merged = list(by_sym.values())
+    for item in merged:
+        item["entry_amount_usd"] = _fill_amount(item.get("qty"), item.get("entry_price"))
+        item["entry_pct_of_equity"] = _entry_pct_of_equity(item)
+    return merged
 
 
 def _open_trades(db_path: Path) -> list[dict]:
@@ -2008,7 +2080,9 @@ def _session_trades(db_path: Path, day: str) -> list[dict]:
             item["opened_on"] = entry_day
         item["entry_pct_of_equity"] = _entry_pct_of_equity(item)
         loaded.append(item)
-    return loaded
+    from live_trader.trade_phantoms import filter_phantom_session_trades
+
+    return filter_phantom_session_trades(loaded)
 
 
 def _entry_pct_of_equity(row: dict) -> float | None:

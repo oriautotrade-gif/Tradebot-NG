@@ -90,3 +90,4 @@ def test_merge_open_trade_rows_prefers_broker():
     assert len(merged) == 1
     assert merged[0]["trade_id"] == "broker-BE"
     assert merged[0]["entry_price"] == 181.0
+    assert merged[0]["entry_amount_usd"] == 244 * 181.0

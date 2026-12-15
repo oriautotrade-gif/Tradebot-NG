@@ -299,12 +299,26 @@
       if (!response.ok) throw new Error(await response.text());
       return response.json();
     }
-    async function postJson(url, body) {
-      const response = await apiFetch(url, {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify(body)
-      });
+    async function postJson(url, body, options) {
+      const timeoutMs = (options && options.timeoutMs) || 30000;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      let response;
+      try {
+        response = await apiFetch(url, {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify(body),
+          signal: controller.signal
+        });
+      } catch (error) {
+        clearTimeout(timer);
+        if (error && error.name === "AbortError") {
+          return {ok: false, status: 0, body: {detail: "Request timed out after " + (timeoutMs / 1000) + "s"}};
+        }
+        throw error;
+      }
+      clearTimeout(timer);
       if (response.status === 401) {
         showLogin("Session expired after a dashboard restart. Log in again, then click Save settings.");
         return {ok: false, status: 401, body: {detail: "login required"}};
@@ -2500,29 +2514,39 @@
       }
       status.className = "text-sm mt-2 text-slate-300";
       status.textContent = "Saving settings…";
-      const result = await postJson("/api/settings", { ...full, editing_profile: editingProfile });
-      const body = result.body;
-      if (saveBtn) {
-        saveBtn.disabled = false;
-        saveBtn.textContent = "Save settings";
-      }
-      if (result.ok) {
-        let msg = "Saved — " + (body.trading_environment || "paper") + ", " + (body.trading_mode || activeMode);
-        if (editingProfile === "manual" && full.manual_profile && full.manual_profile.watchlist_symbols) {
-          msg += ". Manual symbols: " + full.manual_profile.watchlist_symbols.join(", ");
+      try {
+        const result = await postJson("/api/settings", { ...full, editing_profile: editingProfile });
+        const body = result.body;
+        if (result.ok) {
+          let msg = "Saved — " + (body.trading_environment || "paper") + ", " + (body.trading_mode || activeMode);
+          if (editingProfile === "manual" && full.manual_profile && full.manual_profile.watchlist_symbols) {
+            msg += ". Manual symbols: " + full.manual_profile.watchlist_symbols.join(", ");
+          }
+          if (body.restarted) msg += ". Engine restarted.";
+          else if (body.needs_engine_restart) msg += ". Restart engine when flat to apply mode change.";
+          markSettingsSaved(msg);
+          settingsFullPayload = JSON.parse(JSON.stringify(full));
+          void loadSettings().then(() => {
+            refreshHeader();
+            paintTradingModeBadge(body.trading_mode || activeMode);
+          }).catch((err) => {
+            status.className = "text-sm mt-2 text-amber-300";
+            status.textContent = "Saved, but refresh failed: " + (err && err.message ? err.message : err);
+          });
+        } else {
+          status.className = "text-sm mt-2 text-rose-300";
+          status.textContent = result.status === 401
+            ? "Save failed: log in again (session expired after a dashboard restart)."
+            : ("Save failed: " + formatSaveError(body));
         }
-        if (body.restarted) msg += ". Engine restarted.";
-        else if (body.needs_engine_restart) msg += ". Restart engine when flat to apply mode change.";
-        markSettingsSaved(msg);
-        settingsFullPayload = JSON.parse(JSON.stringify(full));
-        await loadSettings();
-        refreshHeader();
-        paintTradingModeBadge(body.trading_mode || activeMode);
-      } else {
+      } catch (error) {
         status.className = "text-sm mt-2 text-rose-300";
-        status.textContent = result.status === 401
-          ? "Save failed: log in again (session expired after a dashboard restart)."
-          : ("Save failed: " + formatSaveError(body));
+        status.textContent = "Save failed: " + (error && error.message ? error.message : error);
+      } finally {
+        if (saveBtn) {
+          saveBtn.disabled = false;
+          saveBtn.textContent = "Save settings";
+        }
       }
     });
     async function track(url) {

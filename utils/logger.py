@@ -21,6 +21,7 @@ MODULE_LOGS = {
     "orders": "orders.log",
     "optimizer": "optimizer.log",
     "learning": "learning.log",
+    "dashboard": "dashboard.log",
 }
 LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
 

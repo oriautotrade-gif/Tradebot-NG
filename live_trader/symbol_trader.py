@@ -394,8 +394,13 @@ class SymbolTrader:
         if replaces and self.stop_order_id and replaces == self.stop_order_id:
             self.stop_order_id = order_id
         if event == "fill" and price is not None:
-            if order_id == self.entry_order_id and self.state == TraderState.ENTERING:
-                self.on_entry_fill(price, self.bid, self.ask, now)
+            if order_id == self.entry_order_id:
+                if filled_qty is not None and filled_qty > 0:
+                    self.qty = float(filled_qty)
+                if self.state == TraderState.ENTERING:
+                    self.on_entry_fill(price, self.bid, self.ask, now)
+                elif self.state == TraderState.IN_POSITION and self.trade_id:
+                    self._upgrade_reconciled_entry_fill(price, self.bid, self.ask, now)
             elif order_id == self.stop_order_id and self.state == TraderState.IN_POSITION:
                 self.on_exit_fill(price, self.bid, self.ask, now, "stop", exit_qty=filled_qty)
             elif order_id == self.exit_order_id and self.state == TraderState.EXITING:
@@ -475,6 +480,52 @@ class SymbolTrader:
 
             ensure_initial_stop(self, now, self.log_dir)
         emit_log("orders", "INFO", "entry fill", symbol=self.symbol, log_dir=self.log_dir)
+
+    def _upgrade_reconciled_entry_fill(
+        self, price: float, bid: float, ask: float, now: datetime
+    ) -> None:
+        """Entry stream arrived after a premature reconcile row captured a partial broker qty."""
+        if self.side is None or not self.trade_id:
+            return
+        self.entry_price = price
+        self.entry_bid = bid
+        self.entry_ask = ask
+        self.entry_time = self.entry_time or now
+        self.extreme = bid if self.side == "long" else ask
+        conn = self._connect()
+        try:
+            conn.execute(
+                """
+                UPDATE trades
+                SET entry_price = ?, entry_bid = ?, entry_ask = ?, qty = ?,
+                    entry_sizing_equity = COALESCE(entry_sizing_equity, ?)
+                WHERE trade_id = ?
+                """,
+                (
+                    self.entry_price,
+                    self.entry_bid,
+                    self.entry_ask,
+                    self.qty,
+                    self._entry_sizing_equity,
+                    self.trade_id,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        if not self.stop_order_id:
+            from live_trader.broker_reconcile import ensure_initial_stop
+
+            ensure_initial_stop(self, now, self.log_dir)
+        emit_log(
+            "live_trader",
+            "INFO",
+            "upgraded reconciled entry after fill",
+            symbol=self.symbol,
+            event_type="reconciled_entry_upgraded",
+            context={"trade_id": self.trade_id, "qty": self.qty},
+            log_dir=self.log_dir,
+        )
 
     def clear_local_position(self, *, release_risk: bool = True) -> None:
         """Drop in-memory position state when Alpaca is flat."""
@@ -567,6 +618,8 @@ class SymbolTrader:
 
     def apply_broker_position(self, position) -> None:
         """Mirror an open Alpaca position for monitor cards and in-flight stop management."""
+        if self.state == TraderState.ENTERING:
+            return
         qty = float(getattr(position, "qty", 0) or 0.0)
         if qty == 0.0:
             return
@@ -862,6 +915,11 @@ class SymbolTrader:
         self.pending_stop = None
         self.steps_armed = 0
         self.state = TraderState.HALTED if self.risk.entries_halted else TraderState.COOLDOWN
+        try:
+            if self._equity_refresh is not None:
+                self._equity_refresh(now)
+        except Exception:
+            pass
 
     def halt(self) -> None:
         if self.state in (TraderState.IDLE, TraderState.COOLDOWN):

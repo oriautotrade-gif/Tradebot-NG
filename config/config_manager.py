@@ -6,6 +6,8 @@ import os
 import re
 import shutil
 import tempfile
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -628,18 +630,45 @@ def _enforce_write_scope(before: Settings, after: Settings, source: str) -> Sett
     return Settings.model_validate(merged)
 
 
+def _deferred_settings_post_save(
+    before: Settings | None,
+    validated: Settings,
+    settings_path: Path,
+    *,
+    source: str,
+    actor: str,
+) -> None:
+    try:
+        _append_settings_changelog(before, validated, settings_path, source=source, actor=actor)
+    except Exception:
+        pass
+
+
 def save_settings(
     settings: Settings,
     path: Path | None = None,
     *,
     source: str = "unknown",
     actor: str = "system",
-) -> None:
+    before: Settings | None = None,
+    defer_post_save: bool = False,
+    collect_timings: bool = False,
+) -> dict[str, float] | None:
     """Validate, then replace the YAML file in one atomic rename."""
+    timings: dict[str, float] = {}
+    wall = time.perf_counter()
+
+    def mark(label: str, start: float) -> None:
+        if collect_timings:
+            timings[label] = round((time.perf_counter() - start) * 1000.0, 2)
+
     settings_path = Path(path) if path is not None else DEFAULT_SETTINGS_PATH
-    before: Settings | None = None
-    if settings_path.exists():
+    t0 = time.perf_counter()
+    if before is None and settings_path.exists():
         before = load_settings(settings_path)
+    mark("load_before_ms", t0)
+
+    t0 = time.perf_counter()
     payload = _coalesce_settings_dict(
         settings.model_dump(),
         profile_overrides=_settings_top_profile_keys(),
@@ -648,8 +677,14 @@ def save_settings(
     if before is not None:
         validated = _enforce_write_scope(before, validated, source)
         validated = finalize_settings(validated)
+    mark("validate_ms", t0)
+
+    t0 = time.perf_counter()
     if source == "dashboard" and settings_path.exists():
         backup_settings_file(settings_path)
+    mark("backup_ms", t0)
+
+    t0 = time.perf_counter()
     payload = validated.model_dump(mode="python")
     text = yaml.dump(
         payload,
@@ -681,7 +716,28 @@ def save_settings(
         except FileNotFoundError:
             pass
         raise
-    _append_settings_changelog(before, validated, settings_path, source=source, actor=actor)
+    mark("atomic_write_ms", t0)
+
+    t0 = time.perf_counter()
+    if defer_post_save:
+        snapshot_before = before
+        snapshot_validated = validated
+        threading.Thread(
+            target=_deferred_settings_post_save,
+            args=(snapshot_before, snapshot_validated, settings_path),
+            kwargs={"source": source, "actor": actor},
+            name="settings-post-save",
+            daemon=True,
+        ).start()
+        mark("defer_post_save_ms", t0)
+    else:
+        _append_settings_changelog(before, validated, settings_path, source=source, actor=actor)
+        mark("changelog_ms", t0)
+
+    if collect_timings:
+        timings["total_ms"] = round((time.perf_counter() - wall) * 1000.0, 2)
+        return timings
+    return None
 
 
 def _append_settings_changelog(

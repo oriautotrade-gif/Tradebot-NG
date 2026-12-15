@@ -411,6 +411,8 @@ def _latest_filled_exit_order(client, symbol: str, side: str, after: datetime | 
 
 def reconcile_missed_exits(client, engine, now: datetime) -> None:
     """Close DB trades when the broker is flat but we missed the fill event (e.g. during restart)."""
+    from live_trader.trade_phantoms import _find_engine_sibling, is_phantom_partial_reconcile_row
+
     db_path = _engine_db_path(engine)
     if db_path is None or not db_path.exists():
         return
@@ -427,7 +429,8 @@ def reconcile_missed_exits(client, engine, now: datetime) -> None:
     try:
         rows = conn.execute(
             """
-            SELECT trade_id, symbol, side, entry_price, qty, entry_time
+            SELECT trade_id, symbol, side, entry_price, qty, entry_time, entry_sizing_equity,
+                   params_snapshot_json
             FROM trades
             WHERE exit_time IS NULL AND mode IN ('paper', 'live')
             """
@@ -438,6 +441,36 @@ def reconcile_missed_exits(client, engine, now: datetime) -> None:
         sym = str(row["symbol"]).upper()
         if sym in open_syms:
             continue
+        if is_phantom_partial_reconcile_row(
+            trade_id=str(row["trade_id"]),
+            params_snapshot_json=row["params_snapshot_json"],
+            entry_sizing_equity=row["entry_sizing_equity"],
+        ):
+            conn_chk = connect(db_path)
+            try:
+                siblings = [
+                    dict(r)
+                    for r in conn_chk.execute(
+                        """
+                        SELECT trade_id, symbol, qty, entry_time, entry_sizing_equity, params_snapshot_json
+                        FROM trades
+                        WHERE symbol = ? AND exit_time IS NULL AND mode IN ('paper', 'live')
+                        """,
+                        (sym,),
+                    ).fetchall()
+                ]
+            finally:
+                conn_chk.close()
+            phantom = dict(row)
+            if _find_engine_sibling(siblings + [phantom], phantom) is not None:
+                conn = connect(db_path)
+                try:
+                    conn.execute("DELETE FROM trade_events WHERE trade_id = ?", (row["trade_id"],))
+                    conn.execute("DELETE FROM trades WHERE trade_id = ?", (row["trade_id"],))
+                    conn.commit()
+                finally:
+                    conn.close()
+                continue
         entry_when = None
         if row["entry_time"]:
             try:
@@ -541,6 +574,89 @@ def _engine_manages_symbol(engine, symbol: str) -> bool:
     return trader.state in {TraderState.ENTERING, TraderState.IN_POSITION, TraderState.EXITING}
 
 
+def _entry_sizing_equity_for_adopt(engine, trader) -> float | None:
+    if trader is not None:
+        sizing = getattr(trader, "_entry_sizing_equity", None)
+        if sizing is not None and float(sizing) > 0:
+            return float(sizing)
+    risk = getattr(engine, "risk", None)
+    if risk is not None:
+        for attr in ("equity", "start_equity"):
+            val = getattr(risk, attr, None)
+            if val is not None and float(val) > 0:
+                return float(val)
+    return None
+
+
+def sync_open_trade_with_broker(
+    db_path: Path,
+    symbol: str,
+    pos,
+    *,
+    trader=None,
+    engine=None,
+    log_dir=None,
+) -> bool:
+    """Align open DB trade qty/entry (and sizing equity when missing) with Alpaca."""
+    sym = str(symbol).upper()
+    qty_raw = float(getattr(pos, "qty", 0) or 0.0)
+    if qty_raw == 0.0:
+        return False
+    qty = abs(qty_raw)
+    entry = float(getattr(pos, "avg_entry_price", 0.0) or 0.0)
+    conn = connect(db_path)
+    try:
+        row = conn.execute(
+            """
+            SELECT trade_id, qty, entry_price, entry_sizing_equity
+            FROM trades
+            WHERE symbol = ? AND exit_time IS NULL AND mode IN ('paper', 'live')
+            LIMIT 1
+            """,
+            (sym,),
+        ).fetchone()
+        if row is None:
+            return False
+        trade_id = row["trade_id"]
+        old_qty = float(row["qty"] or 0.0)
+        old_entry = float(row["entry_price"] or 0.0)
+        sizing = row["entry_sizing_equity"]
+        if engine is not None or trader is not None:
+            adopt_eq = _entry_sizing_equity_for_adopt(engine, trader)
+            if sizing is None and adopt_eq is not None:
+                sizing = adopt_eq
+        qty_changed = abs(old_qty - qty) > 0.01
+        entry_changed = entry > 0 and abs(old_entry - entry) > 0.0001
+        sizing_changed = row["entry_sizing_equity"] is None and sizing is not None
+        if not (qty_changed or entry_changed or sizing_changed):
+            return False
+        conn.execute(
+            """
+            UPDATE trades
+            SET qty = ?, entry_price = ?, entry_sizing_equity = COALESCE(entry_sizing_equity, ?)
+            WHERE trade_id = ?
+            """,
+            (qty, entry if entry > 0 else old_entry, sizing, trade_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    if trader is not None:
+        trader.qty = qty
+        if entry > 0:
+            trader.entry_price = entry
+    emit_log(
+        "live_trader",
+        "INFO",
+        "synced open trade row with broker",
+        symbol=sym,
+        event_type="open_trade_synced",
+        context={"trade_id": trade_id, "qty": qty, "entry": entry},
+        log_dir=log_dir,
+    )
+    return True
+
+
 def reconcile_missed_entries(client, engine, now: datetime) -> None:
     """Create DB rows when Alpaca has a fill the trade stream did not persist."""
     db_path = _engine_db_path(engine)
@@ -549,8 +665,9 @@ def reconcile_missed_entries(client, engine, now: datetime) -> None:
     log_dir = getattr(engine, "log_dir", None)
     tz = ZoneInfo(getattr(engine.settings, "trading_hours").timezone)
     local = now.astimezone(tz) if now.tzinfo else now.replace(tzinfo=tz)
+    by_symbol = getattr(engine, "by_symbol", None) or {}
     for sym, pos in _broker_positions_map(client).items():
-        trader = engine.by_symbol.get(sym)
+        trader = by_symbol.get(sym)
         conn = connect(db_path)
         try:
             row = conn.execute(
@@ -564,11 +681,24 @@ def reconcile_missed_entries(client, engine, now: datetime) -> None:
         finally:
             conn.close()
         if row is not None:
+            sync_open_trade_with_broker(
+                db_path,
+                sym,
+                pos,
+                trader=trader,
+                engine=engine,
+                log_dir=log_dir,
+            )
+            continue
+        if trader is not None and trader.state == TraderState.ENTERING:
             continue
         qty_raw = float(getattr(pos, "qty", 0) or 0.0)
         side = "long" if qty_raw > 0 else "short"
         qty = abs(qty_raw)
         entry = float(getattr(pos, "avg_entry_price", 0.0) or 0.0)
+        planned = float(getattr(trader, "qty", 0.0) or 0.0) if trader is not None else 0.0
+        if planned > 0 and qty < planned * 0.95:
+            continue
         trade_id = (
             f"{sym}-{local.date().isoformat()}-reconcile-{int(time.time())}"
             if trader is None or not trader.trade_id
@@ -612,14 +742,15 @@ def reconcile_missed_entries(client, engine, now: datetime) -> None:
         payload["reconciled_entry"] = True
         payload["reconciled_at"] = local.isoformat()
         params_json = json.dumps(payload, sort_keys=True)
+        sizing_equity = _entry_sizing_equity_for_adopt(engine, trader)
         conn = connect(db_path)
         try:
             conn.execute(
                 """
                 INSERT INTO trades (
                     trade_id, mode, date, symbol, side, entry_time, entry_price,
-                    qty, slippage_est, params_snapshot_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    qty, slippage_est, params_snapshot_json, entry_sizing_equity
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     trade_id,
@@ -632,6 +763,7 @@ def reconcile_missed_entries(client, engine, now: datetime) -> None:
                     qty,
                     0.0,
                     params_json,
+                    sizing_equity,
                 ),
             )
             conn.commit()
@@ -782,6 +914,11 @@ def reconcile_traders_with_broker(client, engine, now: datetime) -> None:
     engine.risk.open_positions = len(broker_syms)
     reconcile_missed_entries(client, engine, now)
     reconcile_missed_exits(client, engine, now)
+    from live_trader.trade_phantoms import collapse_phantom_reconcile_trades
+
+    db_path = _engine_db_path(engine)
+    if db_path is not None:
+        collapse_phantom_reconcile_trades(db_path, log_dir=log_dir)
     ensure_protective_stops_for_broker(client, engine, now)
     close_unmanaged_broker_positions(client, engine, now)
 
