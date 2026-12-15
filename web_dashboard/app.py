@@ -1835,7 +1835,11 @@ def _engine_ops_status(app: FastAPI) -> dict:
 
     path = Path(app.state.db_path).parent / "engine_status.json"
     raw = read_engine_status(path)
-    return {"last_flatten": raw.get("last_flatten"), "updated_at": raw.get("updated_at")}
+    return {
+        "last_flatten": raw.get("last_flatten"),
+        "settings_reload": raw.get("settings_reload"),
+        "updated_at": raw.get("updated_at"),
+    }
 
 
 def _broker_open_trade_rows(app: FastAPI, settings, day: str) -> list[dict]:

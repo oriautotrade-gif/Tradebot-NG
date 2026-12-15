@@ -959,13 +959,24 @@
     function paintEngineOpsBanner(ops) {
       const node = document.getElementById("engine-ops-banner");
       if (!node) return;
+      const lines = [];
+      const reload = ops && ops.settings_reload;
+      if (reload && reload.pending_restart) {
+        lines.push(reload.message || "Restart engine when flat to apply saved settings.");
+      } else if (reload && reload.applied_at) {
+        lines.push("Settings applied at " + nyClock(reload.applied_at) + " New York (engine hot reload).");
+      }
       const flat = ops && ops.last_flatten;
-      if (!flat || !flat.message) {
+      if (flat && flat.message) lines.push(flat.message);
+      if (!lines.length) {
         node.classList.add("hidden");
         return;
       }
-      node.textContent = flat.message;
+      node.textContent = lines.join(" · ");
       node.classList.remove("hidden");
+      node.className = reload && reload.pending_restart
+        ? "px-4 py-2 text-sm font-semibold border-b bg-amber-900 text-amber-100 border-amber-800"
+        : "px-4 py-2 text-sm font-semibold border-b bg-sky-900 text-sky-100 border-sky-800";
     }
     function paintOptimizerBanner(payload) {
       if (tradingModeIsManual()) {

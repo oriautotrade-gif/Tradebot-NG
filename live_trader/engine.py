@@ -18,7 +18,7 @@ from alpaca.data.live.stock import StockDataStream
 from alpaca.trading.client import TradingClient
 from alpaca.trading.stream import TradingStream
 
-from config.config_manager import Settings
+from config.config_manager import DEFAULT_SETTINGS_PATH, Settings, load_settings
 from live_trader.risk_manager import RiskManager
 from db.database import connect
 from live_trader.symbol_trader import (
@@ -36,6 +36,10 @@ LIVE_KEY = "ALPACA_LIVE_API_KEY"
 LIVE_SECRET = "ALPACA_LIVE_SECRET_KEY"
 LIQUIDATE_AT = time(15, 55)
 HALT_PATH = Path(__file__).resolve().parent.parent / "logs" / "halt"
+_RUNTIME_RELOAD_SEC = 5.0
+_PROTECTED_TRADER_STATES = frozenset(
+    {TraderState.ENTERING, TraderState.IN_POSITION, TraderState.EXITING},
+)
 
 
 class LiveKeysMissing(RuntimeError):
@@ -217,6 +221,9 @@ class LiveEngine:
         self._open_cleanup_day = None
         self._status_path: Path | None = None
         self._watchlist_day = None
+        self._runtime_reload_next: datetime | None = None
+        self._settings_mtime_ns: int | None = None
+        self._watchlist_signature: tuple | None = None
         self._broker_client = None
         self._db_path: Path | None = None
         self._environ: dict | None = None
@@ -424,30 +431,109 @@ class LiveEngine:
         self.maybe_refresh_watchlist(now)
 
     def maybe_refresh_watchlist(self, now: datetime) -> None:
-        """Reload today's watchlist without restarting the process (e.g. after the optimizer saves names)."""
+        """Reload settings and today's watchlist without restarting (dashboard saves, optimizer)."""
+        self.maybe_reload_runtime(now)
+
+    def maybe_reload_runtime(self, now: datetime) -> None:
         if self._broker_client is None or self._db_path is None or self._environ is None:
             return
-        from config.config_manager import load_settings, DEFAULT_SETTINGS_PATH
-        from config.mode_profiles import manual_mode
+        if self._runtime_reload_next is not None and now < self._runtime_reload_next:
+            return
+        self._runtime_reload_next = now + timedelta(seconds=_RUNTIME_RELOAD_SEC)
+        from live_trader.engine_status import write_engine_status
 
         try:
-            self.settings = load_settings(DEFAULT_SETTINGS_PATH)
-        except Exception:
-            pass
-        local_day = _local(now, self.settings).date()
-        if self.symbols and self._watchlist_day == local_day and not manual_mode(self.settings):
+            mtime_ns = DEFAULT_SETTINGS_PATH.stat().st_mtime_ns
+        except OSError:
             return
+        try:
+            fresh = load_settings(DEFAULT_SETTINGS_PATH)
+        except Exception:
+            return
+        local_day = _local(now, fresh).date()
         conn = connect(self._db_path)
         try:
-            rows = load_watchlist(conn, local_day, self.settings)
+            rows = load_watchlist(conn, local_day, fresh)
         finally:
             conn.close()
-        if not rows:
-            return
+        rows = self._merge_open_positions(rows, self._db_path)
         new_symbols = [str(row["symbol"]).upper() for row in rows]
-        if new_symbols == list(self.symbols):
-            self._watchlist_day = local_day
+        row_by = {str(row["symbol"]).upper(): row for row in rows}
+        watch_sig = self._watchlist_signature_tuple(rows)
+        symbols_changed = new_symbols != list(self.symbols)
+        if not rows and not self.symbols:
             return
+        if (
+            mtime_ns == self._settings_mtime_ns
+            and watch_sig == self._watchlist_signature
+            and self._watchlist_day == local_day
+        ):
+            return
+
+        if fresh.trading_mode != self.settings.trading_mode:
+            write_engine_status(
+                self._status_path,
+                {
+                    "settings_reload": {
+                        "pending_restart": True,
+                        "reason": "trading_mode",
+                        "message": "Restart engine when flat to apply trading mode change.",
+                    }
+                },
+            )
+            return
+        if fresh.trading_environment != self.settings.trading_environment:
+            write_engine_status(
+                self._status_path,
+                {
+                    "settings_reload": {
+                        "pending_restart": True,
+                        "reason": "trading_environment",
+                        "message": "Restart engine to apply paper/live change.",
+                    }
+                },
+            )
+            return
+
+        self._settings_mtime_ns = mtime_ns
+        self._watchlist_signature = watch_sig
+        self.settings = fresh
+        self.risk.settings = fresh
+        for trader in self.traders:
+            trader.settings = fresh
+            trader.mode = fresh.trading_environment
+            trader.max_spread_pct = fresh.target_dna_profile.max_spread_pct
+            row = row_by.get(trader.symbol)
+            if row is None:
+                if trader.state not in _PROTECTED_TRADER_STATES:
+                    trader.entries_allowed = False
+                continue
+            trader.entries_allowed = bool(row.get("entries_allowed", True))
+            if trader.state not in _PROTECTED_TRADER_STATES:
+                raw = row["params"]
+                trader.params = trade_params_for_engine(
+                    raw if isinstance(raw, TradeParams) else json.dumps(raw),
+                    fresh,
+                )
+
+        if not symbols_changed and new_symbols:
+            self._watchlist_day = local_day
+            write_engine_status(
+                self._status_path,
+                {
+                    "settings_reload": {
+                        "applied_at": now.isoformat(),
+                        "pending_restart": False,
+                        "symbols": list(self.symbols),
+                        "trading_mode": fresh.trading_mode,
+                    }
+                },
+            )
+            return
+
+        if not new_symbols:
+            return
+
         preserved = dict(self.by_symbol)
         self.risk.open_positions = max(self.risk.open_positions, len(self._open_position_symbols()))
         self.traders = build_traders(
@@ -461,12 +547,11 @@ class LiveEngine:
         self.by_symbol = {trader.symbol: trader for trader in self.traders}
         for symbol, trader in self.by_symbol.items():
             prev = preserved.get(symbol)
-            if prev is not None and prev.state in {
-                TraderState.ENTERING,
-                TraderState.IN_POSITION,
-                TraderState.EXITING,
-            }:
+            if prev is not None and prev.state in _PROTECTED_TRADER_STATES:
                 self._copy_trader_state(trader, prev)
+                row = row_by.get(symbol)
+                if row is not None:
+                    trader.entries_allowed = bool(row.get("entries_allowed", True))
             else:
                 pos = self._broker_position(symbol)
                 if pos is not None:
@@ -479,6 +564,17 @@ class LiveEngine:
             "watchlist reloaded",
             context={"symbols": list(self.symbols), "day": local_day.isoformat()},
             log_dir=self.log_dir,
+        )
+        write_engine_status(
+            self._status_path,
+            {
+                "settings_reload": {
+                    "applied_at": now.isoformat(),
+                    "pending_restart": False,
+                    "symbols": list(self.symbols),
+                    "trading_mode": fresh.trading_mode,
+                }
+            },
         )
         if self.streams_launched:
             self.backfill(session_bars(self._environ, self.settings, self.symbols, now))
@@ -510,6 +606,19 @@ class LiveEngine:
             return [str(getattr(pos, "symbol", "")).upper() for pos in client.get_all_positions()]
         except Exception:
             return []
+
+    @staticmethod
+    def _watchlist_signature_tuple(rows: list[dict]) -> tuple:
+        parts: list[tuple] = []
+        for row in rows:
+            sym = str(row["symbol"]).upper()
+            raw = row["params"]
+            if isinstance(raw, TradeParams):
+                payload = tuple(sorted(raw.__dict__.items()))
+            else:
+                payload = json.dumps(raw, sort_keys=True) if not isinstance(raw, str) else raw
+            parts.append((sym, payload, bool(row.get("entries_allowed", True))))
+        return tuple(parts)
 
     def _merge_open_positions(self, rows: list[dict], conn_path: Path) -> list[dict]:
         seen = {str(row["symbol"]).upper() for row in rows}
