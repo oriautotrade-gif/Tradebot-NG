@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -116,6 +116,7 @@ def create_app(
         settings = load_settings(app.state.settings_path)
         now = datetime.now(ZoneInfo(settings.trading_hours.timezone))
         pnl, percent, pnl_parts = _daily_pnl(app.state.db_path, now.date(), app)
+        win_rates = _win_rate_summary(app.state.db_path, now.date())
         halted = app.state.halt_path.exists()
         snapshot = _paper_snapshot(app)
         engine = _engine_state(app)
@@ -147,6 +148,8 @@ def create_app(
             "daily_pnl_pct_entry_notional": pnl_parts.get("realized_pct_entry_notional"),
             "daily_realized_usd": pnl_parts.get("realized_usd"),
             "daily_unrealized_usd": pnl_parts.get("unrealized_usd"),
+            "win_rate_today": win_rates["today"],
+            "win_rate_5d": win_rates["last_5_days"],
             "cash_usd": snapshot["cash_usd"],
             "equity_usd": snapshot.get("equity_usd"),
             "buying_power_usd": snapshot.get("buying_power_usd"),
@@ -1706,6 +1709,43 @@ def pnl_percent(pnl, entry, qty) -> float | None:
     if notional == 0:
         return None
     return float(pnl) / notional * 100.0
+
+
+def _fetch_closed_trades_by_exit_days(db_path: Path, day_prefixes: list[str]) -> list[dict]:
+    if not db_path.exists() or not day_prefixes:
+        return []
+    unique = sorted({str(d)[:10] for d in day_prefixes})
+    placeholders = ",".join("?" * len(unique))
+    conn = connect(db_path)
+    try:
+        rows = conn.execute(
+            f"""
+            SELECT trade_id, symbol, qty, entry_time, entry_sizing_equity,
+                   params_snapshot_json, pnl_usd, exit_time
+            FROM trades
+            WHERE mode IN ('paper', 'live')
+              AND exit_time IS NOT NULL
+              AND substr(exit_time, 1, 10) IN ({placeholders})
+            """,
+            unique,
+        ).fetchall()
+    finally:
+        conn.close()
+    return [dict(row) for row in rows]
+
+
+def _win_rate_summary(db_path: Path, today: date) -> dict[str, dict]:
+    from live_trader.trade_phantoms import filter_phantom_session_trades, summarize_win_rate
+
+    today_s = today.isoformat()
+    prefixes = [(today - timedelta(days=offset)).isoformat() for offset in range(5)]
+    rows = _fetch_closed_trades_by_exit_days(db_path, prefixes)
+    filtered = filter_phantom_session_trades(rows)
+    today_rows = [row for row in filtered if str(row.get("exit_time") or "")[:10] == today_s]
+    return {
+        "today": summarize_win_rate(today_rows),
+        "last_5_days": summarize_win_rate(filtered),
+    }
 
 
 def _daily_pnl(db_path: Path, day: date, app: FastAPI | None = None) -> tuple[float, float | None, dict]:

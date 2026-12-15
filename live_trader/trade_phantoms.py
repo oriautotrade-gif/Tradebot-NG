@@ -89,6 +89,21 @@ def _find_engine_sibling(
     return best
 
 
+def summarize_win_rate(rows: list[dict]) -> dict[str, int | float | None]:
+    """Win = strictly positive ``pnl_usd``; breakeven and missing PnL excluded from denominator."""
+    scored: list[dict] = []
+    for row in rows:
+        pnl = row.get("pnl_usd")
+        if pnl is None:
+            continue
+        scored.append(row)
+    total = len(scored)
+    if total == 0:
+        return {"pct": None, "wins": 0, "total": 0}
+    wins = sum(1 for row in scored if float(row["pnl_usd"]) > 0)
+    return {"pct": round(wins / total * 100.0), "wins": wins, "total": total}
+
+
 def filter_phantom_session_trades(rows: list[dict]) -> list[dict]:
     """Drop phantom reconcile rows when a real sized trade exists for the same symbol."""
     phantoms = [

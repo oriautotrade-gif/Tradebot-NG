@@ -33,6 +33,11 @@
       <div class="text-xs text-slate-400" title="Alpaca account equity in US dollars.">Equity</div>
       <div id="equity" class="text-lg font-semibold" title="Net portfolio value; position sizing uses equity.">…</div>
     </div>
+    <div class="min-w-40" title="Share of today's closed paper/live trades with positive realized PnL (phantom reconcile rows excluded).">
+      <div class="text-xs text-slate-400" title="Winning closed trades divided by all closed trades today.">Win rate</div>
+      <div id="win-rate" class="text-lg font-semibold" title="Today's win rate from the trades database.">—</div>
+      <div id="win-rate-5d" class="text-xs text-slate-500" title="Win rate over the last five NY calendar days (exit date)."></div>
+    </div>
     <div class="min-w-32" title="Cash in the Alpaca paper account, in US dollars. Can look high when shorts are open.">
       <div class="text-xs text-slate-400" title="Paper account cash in US dollars.">Cash</div>
       <div id="cash" class="text-lg font-semibold" title="Paper account cash in US dollars. Shows unavailable when the paper keys are missing or Alpaca did not answer.">…</div>
@@ -1065,6 +1070,26 @@
       document.getElementById("pnl").title = "Today's total PnL in dollars. Percent is total PnL divided by start-of-day equity (current Alpaca equity minus today's total PnL). The parenthetical is the same day on sum of entry price times quantity for closed trades only.";
       document.getElementById("equity").textContent = status.equity_usd == null ? "unavailable" : money(status.equity_usd);
       document.getElementById("equity").title = "Net portfolio value. New entries size from equity, not cash.";
+      const winRateEl = document.getElementById("win-rate");
+      const winRate5d = document.getElementById("win-rate-5d");
+      const wr = status.win_rate_today || {};
+      if (winRateEl) {
+        if (!wr.total) {
+          winRateEl.textContent = "—";
+          winRateEl.title = "No closed trades today with realized PnL in the database.";
+        } else {
+          winRateEl.textContent = "Win rate " + wr.pct + "% (" + wr.wins + "/" + wr.total + ")";
+          winRateEl.title = "Closed trades where exit date is today (NY). Win = pnl_usd > 0. Phantom partial reconcile rows are excluded.";
+        }
+      }
+      if (winRate5d) {
+        const w5 = status.win_rate_5d || {};
+        if (w5.total) {
+          winRate5d.textContent = "5d: " + w5.pct + "% (" + w5.wins + "/" + w5.total + ")";
+        } else {
+          winRate5d.textContent = "";
+        }
+      }
       document.getElementById("cash").textContent = status.cash_usd == null ? "unavailable" : money(status.cash_usd);
       const bp = document.getElementById("buying-power");
       if (bp) bp.textContent = status.buying_power_usd == null ? "unavailable" : money(status.buying_power_usd);
