@@ -19,6 +19,7 @@ from alpaca.trading.enums import OrderSide, TimeInForce
 from alpaca.trading.requests import MarketOrderRequest, ReplaceOrderRequest, StopOrderRequest
 
 from db.database import connect
+from live_trader.entry_trigger import FirstBreakTracker, evaluate_entry_side
 from live_trader.risk_manager import RiskManager
 from utils.logger import emit_log
 
@@ -307,6 +308,7 @@ class SymbolTrader:
         self._minutes: list[tuple[datetime, float, float, float, float]] = []
         self._equity_refresh = None
         self._entry_sizing_equity: float | None = None
+        self._entry_break = FirstBreakTracker()
 
     def bind_equity_refresh(self, callback) -> None:
         self._equity_refresh = callback
@@ -728,9 +730,19 @@ class SymbolTrader:
             return False
         if self.prev_high is None or self.prev_low is None or self.rvol is None or self.day_open <= 0:
             return False
-        from optimizer.simulator import _signal
-
-        side = _signal(bid, ask, self.prev_high, self.prev_low, self.rvol, self.day_open, self.params)
+        side = evaluate_entry_side(
+            self._entry_break,
+            now=now,
+            timezone_name=self.settings.trading_hours.timezone,
+            timeframe=self.params.timeframe,
+            bid=bid,
+            ask=ask,
+            prev_high=self.prev_high,
+            prev_low=self.prev_low,
+            rvol=self.rvol,
+            day_open=self.day_open,
+            params=self.params,
+        )
         if side is None:
             return False
         capital = self._equity_for_sizing(now)

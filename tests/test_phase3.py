@@ -97,24 +97,50 @@ def _session_bars() -> pd.DataFrame:
     return _bars(specs)
 
 
+def _session_bars_two_bins() -> pd.DataFrame:
+    specs = []
+    for offset in range(5):
+        specs.append((offset, 100.0, 100.2, 99.8, 100.0, 1000.0))
+    for offset in range(5, 10):
+        specs.append((offset, 100.0, 101.0, 99.5, 100.5, 1000.0))
+    for offset in range(10, 15):
+        specs.append((offset, 100.0, 102.0, 99.0, 101.0, 1000.0))
+    return _bars(specs)
+
+
+# Prior 5m bin high is 100.20; first long entry needs an intra-candle bid cross above that level.
+def _long_break_quotes(*extra: tuple[int, int, float, float]) -> pd.DataFrame:
+    rows = [
+        (5, 0, 100.10, 100.15),
+        (5, 1, 100.25, 100.30),
+        (5, 2, 100.25, 100.30),
+    ]
+    rows.extend(extra)
+    return _quotes(rows)
+
+
+# Prior 5m bin low is 99.80; first short needs an intra-candle ask cross below that level.
+def _short_break_quotes(*extra: tuple[int, int, float, float]) -> pd.DataFrame:
+    rows = [
+        (5, 0, 99.85, 99.90),
+        (5, 1, 99.75, 99.79),
+        (5, 2, 99.75, 99.79),
+    ]
+    rows.extend(extra)
+    return _quotes(rows)
+
+
 def test_long_breakout_fills_ask_plus_slippage_and_stops_on_bid():
-    quotes = _quotes(
-        [
-            (5, 0, 100.40, 100.45),
-            (5, 1, 100.40, 100.45),
-            (6, 0, 99.00, 99.10),
-            (6, 1, 99.00, 99.10),
-        ]
-    )
+    quotes = _long_break_quotes((6, 0, 99.00, 99.10), (6, 1, 99.00, 99.10))
     trades = simulate_symbol(_session_bars(), quotes, _params(), _physics(), SETTINGS, "NVDA", DAY)
     assert len(trades) == 1
     trade = trades[0]
     assert trade.side == "long"
     assert trade.exit_reason == "stop"
-    assert abs(trade.entry_price - 100.45 * 1.0002) < 1e-6
-    assert abs(trade.entry_bid - 100.40) < 1e-9
+    assert abs(trade.entry_price - 100.30 * 1.0002) < 1e-6
+    assert abs(trade.entry_bid - 100.25) < 1e-9
     assert abs(trade.exit_price - 99.0 * (1 - 0.0002 * 1.2)) < 1e-6
-    assert pd.Timestamp(trade.entry_time) == pd.Timestamp(_et(9, 35, 1))
+    assert pd.Timestamp(trade.entry_time) == pd.Timestamp(_et(9, 35, 2))
     kinds = [event.event_type for event in trade.events]
     assert kinds[0] == "entry"
     assert "stop_set" in kinds
@@ -122,32 +148,21 @@ def test_long_breakout_fills_ask_plus_slippage_and_stops_on_bid():
 
 
 def test_short_breakout_fills_bid_minus_slippage():
-    quotes = _quotes(
-        [
-            (5, 0, 99.45, 99.50),
-            (5, 1, 99.45, 99.50),
-            (6, 0, 100.10, 100.20),
-            (6, 1, 100.10, 100.20),
-        ]
-    )
+    quotes = _short_break_quotes((6, 0, 100.10, 100.35), (6, 1, 100.10, 100.35))
     trades = simulate_symbol(_session_bars(), quotes, _params(), _physics(), SETTINGS, "NVDA", DAY)
     assert len(trades) == 1
     trade = trades[0]
     assert trade.side == "short"
-    assert abs(trade.entry_price - 99.45 * (1 - 0.0002)) < 1e-6
-    assert abs(trade.exit_price - 100.20 * (1 + 0.0002 * 1.2)) < 1e-6
+    assert abs(trade.entry_price - 99.75 * (1 - 0.0002)) < 1e-6  # bid at cross tick
+    assert abs(trade.exit_price - 100.35 * (1 + 0.0002 * 1.2)) < 1e-6
     assert trade.exit_reason == "stop"
 
 
 def test_open_trade_closes_at_1555_with_a_pnl():
-    quotes = _quotes(
-        [
-            (5, 0, 100.40, 100.45),
-            (5, 1, 100.40, 100.45),
-            (385, 0, 100.50, 100.55),
-            (385, 1, 100.60, 100.65),
-            (390, 0, 101.00, 101.05),
-        ]
+    quotes = _long_break_quotes(
+        (385, 0, 100.50, 100.55),
+        (385, 1, 100.60, 100.65),
+        (390, 0, 101.00, 101.05),
     )
     trades = simulate_symbol(_session_bars(), quotes, _params(), _physics(), SETTINGS, "BE", DAY)
     assert len(trades) == 1
@@ -174,7 +189,7 @@ def test_failed_names_stay_in_the_ranked_walk():
 
 
 def test_open_buffer_and_overextension_block_entries():
-    quotes = _quotes([(5, 0, 100.40, 100.45), (5, 1, 100.40, 100.45)])
+    quotes = _long_break_quotes()
     assert simulate_symbol(_session_bars(), quotes, _params(open_buffer_mins=20), _physics(), SETTINGS, "NVDA", DAY) == []
     blocked = simulate_symbol(
         _session_bars(), quotes, _params(overextension_pct=0.2), _physics(), SETTINGS, "NVDA", DAY
@@ -185,10 +200,12 @@ def test_open_buffer_and_overextension_block_entries():
 def test_trailing_stop_waits_for_the_update_delay():
     quotes = _quotes(
         [
-            (5, 0, 100.40, 100.41),
-            (5, 1, 100.55, 100.56),
-            (5, 2, 100.55, 100.56),
+            (5, 0, 100.10, 100.11),
+            (5, 1, 100.25, 100.26),
+            (5, 2, 100.25, 100.26),
             (5, 3, 100.55, 100.56),
+            (5, 4, 100.55, 100.56),
+            (5, 5, 100.55, 100.56),
         ]
     )
     trades = simulate_symbol(
@@ -203,23 +220,24 @@ def test_trailing_stop_waits_for_the_update_delay():
     assert len(trades) == 1
     updates = [event for event in trades[0].events if event.event_type == "stop_update"]
     assert len(updates) == 1
-    assert pd.Timestamp(updates[0].timestamp) == pd.Timestamp(_et(9, 35, 3))
-    assert updates[0].stop_price == round(100.41 * 1.0002, 2)
+    assert pd.Timestamp(updates[0].timestamp) == pd.Timestamp(_et(9, 35, 5))
+    assert updates[0].stop_price == 100.38
     initial = [event for event in trades[0].events if event.event_type == "stop_set"][0]
-    assert initial.stop_price == round(100.40 * 0.995, 2)
+    assert initial.stop_price == round(100.25 * 0.995, 2)
 
     slow = _quotes(
         [
-            (5, 0, 100.40, 100.41),
-            (5, 1, 100.40, 100.41),
-            (5, 2, 100.55, 100.56),
-            (5, 4, 100.55, 100.56),
+            (5, 0, 100.10, 100.11),
+            (5, 1, 100.25, 100.26),
+            (5, 2, 100.25, 100.26),
+            (5, 3, 100.55, 100.56),
             (5, 5, 100.55, 100.56),
+            (5, 6, 100.55, 100.56),
         ]
     )
     replaced = simulate_symbol(_session_bars(), slow, _params(), _physics(), SETTINGS, "NVDA", DAY)
     moves = [event for event in replaced[0].events if event.event_type == "stop_update"]
-    assert [pd.Timestamp(event.timestamp) for event in moves] == [pd.Timestamp(_et(9, 35, 5))]
+    assert [pd.Timestamp(event.timestamp) for event in moves] == [pd.Timestamp(_et(9, 35, 6))]
 
 
 def _lane(symbol: str, quotes, **params):
@@ -233,52 +251,73 @@ def test_live_spread_cap_rejects_entries_in_the_replay():
 
     cap = SETTINGS.target_dna_profile.max_spread_pct
     wide_ask = round(100.40 * (1 + 2 * cap / 100.0) + 0.01, 2)
-    quotes = _quotes([(5, 0, 100.40, wide_ask), (5, 1, 100.40, wide_ask), (5, 2, 100.40, 100.45), (5, 3, 100.40, 100.45)])
+    quotes = _quotes(
+        [
+            (5, 0, 100.10, 100.15),
+            (5, 1, 100.25, wide_ask),
+            (5, 2, 100.25, 100.30),
+            (5, 3, 100.25, 100.30),
+        ]
+    )
     session = simulate_session([_lane("NVDA", quotes)], _physics(), SETTINGS, DAY)
     assert session.rejections["NVDA"]["spread"] == 1
-    assert len(session.trades) == 1
-    assert pd.Timestamp(session.trades[0].entry_time) == pd.Timestamp(_et(9, 35, 3))
+    assert session.trades == []
 
 
 def test_a_symbol_re_enters_after_its_stop_like_live():
     quotes = _quotes(
         [
-            (5, 0, 100.40, 100.45),
-            (5, 1, 100.40, 100.45),
-            (5, 2, 99.00, 99.10),
+            (5, 0, 100.10, 100.15),
+            (5, 1, 100.25, 100.30),
+            (5, 2, 100.25, 100.30),
             (5, 3, 99.00, 99.10),
-            (5, 4, 100.40, 100.45),
-            (5, 5, 100.40, 100.45),
-            (5, 6, 99.00, 99.10),
-            (5, 7, 99.00, 99.10),
+            (5, 4, 99.00, 99.10),
+            (5, 5, 100.30, 100.35),
+            (5, 6, 100.35, 100.40),
+            (10, 0, 100.95, 101.00),
+            (10, 1, 101.05, 101.10),
+            (10, 2, 101.05, 101.10),
+            (10, 3, 99.00, 99.10),
+            (10, 4, 99.00, 99.10),
         ]
     )
-    trades = simulate_symbol(_session_bars(), quotes, _params(), _physics(), SETTINGS, "NVDA", DAY)
+    trades = simulate_symbol(_session_bars_two_bins(), quotes, _params(), _physics(), SETTINGS, "NVDA", DAY)
     assert [trade.exit_reason for trade in trades] == ["stop", "stop"]
     assert [trade.trade_id for trade in trades] == ["NVDA-2026-12-03-1", "NVDA-2026-12-03-2"]
     assert all(float(trade.qty).is_integer() for trade in trades)
 
 
 def test_one_position_and_the_daily_trade_total_span_every_symbol():
-    from optimizer.simulator import simulate_session
+    from optimizer.simulator import SessionLane, simulate_session
 
-    first = _quotes([(5, 0, 100.40, 100.45), (5, 1, 100.40, 100.45), (5, 10, 99.00, 99.10), (5, 11, 99.00, 99.10)])
+    first = _long_break_quotes((5, 10, 99.00, 99.10), (5, 11, 99.00, 99.10))
     second = _quotes(
         [
-            (5, 2, 100.40, 100.45),
-            (5, 12, 100.40, 100.45),
-            (5, 13, 100.40, 100.45),
-            (6, 0, 99.00, 99.10),
-            (6, 1, 99.00, 99.10),
+            (5, 2, 100.10, 100.15),
+            (5, 8, 100.25, 100.30),
+            (5, 9, 100.25, 100.30),
+            (10, 0, 100.95, 101.00),
+            (10, 1, 101.05, 101.10),
+            (10, 2, 101.05, 101.10),
         ]
     )
-    session = simulate_session([_lane("AAA", first), _lane("BBB", second)], _physics(), SETTINGS, DAY)
+    session = simulate_session(
+        [_lane("AAA", first), SessionLane("BBB", _session_bars_two_bins(), second, _params())],
+        _physics(),
+        SETTINGS,
+        DAY,
+    )
     assert [trade.symbol for trade in session.trades] == ["AAA", "BBB"]
     assert session.rejections["BBB"] == {"max_concurrent_positions": 1}
-    assert pd.Timestamp(session.trades[1].entry_time) == pd.Timestamp(_et(9, 35, 13))
+    assert pd.Timestamp(session.trades[1].entry_time) == pd.Timestamp(_et(9, 40, 2))
 
     capped = SETTINGS.model_copy(update={"max_trades_per_day": 1})
-    limited = simulate_session([_lane("AAA", first), _lane("BBB", second)], _physics(), capped, DAY)
+    limited = simulate_session(
+        [_lane("AAA", first), SessionLane("BBB", _session_bars_two_bins(), second, _params())],
+        _physics(),
+        capped,
+        DAY,
+    )
     assert [trade.symbol for trade in limited.trades] == ["AAA"]
     assert limited.rejections["BBB"]["max_trades_per_day"] == 1
 
@@ -288,11 +327,11 @@ def test_size_follows_live_equity_and_margin_rules():
 
     from optimizer.simulator import SimAccount
 
-    quotes = _quotes([(5, 0, 100.40, 100.45), (5, 1, 100.40, 100.45), (6, 0, 99.00, 99.10), (6, 1, 99.00, 99.10)])
+    quotes = _long_break_quotes((6, 0, 99.00, 99.10), (6, 1, 99.00, 99.10))
     equity = 44_026.01
     full = SimAccount(equity=equity, margin={"NVDA": {"long": 1.0, "short": 1.0}})
     trades = simulate_symbol(_session_bars(), quotes, _params(), _physics(), SETTINGS, "NVDA", DAY, account=full)
-    assert trades[0].qty == math.floor(equity * 0.98 / 1.03 / 100.45)
+    assert trades[0].qty == math.floor(equity * 0.98 / 1.03 / 100.30)
     looked_up = []
 
     def lookup(symbol):
@@ -301,17 +340,17 @@ def test_size_follows_live_equity_and_margin_rules():
 
     marginable = SimAccount(equity=equity, lookup=lookup)
     trades = simulate_symbol(_session_bars(), quotes, _params(), _physics(), SETTINGS, "NVDA", DAY, account=marginable)
-    assert trades[0].qty == math.floor(equity / 100.45)
+    assert trades[0].qty == math.floor(equity / 100.30)
     assert looked_up == ["NVDA"]
 
     four = SETTINGS.model_copy(update={"max_concurrent_positions": 4})
     split = SimAccount(equity=equity, margin={"NVDA": {"long": 1.0, "short": 1.0}})
     trades = simulate_symbol(_session_bars(), quotes, _params(), _physics(), four, "NVDA", DAY, account=split)
-    assert trades[0].qty == math.floor(equity / 4 / 100.45)
+    assert trades[0].qty == math.floor(equity / 4 / 100.30)
 
     from optimizer.simulator import SessionLane, simulate_session
 
-    short_quotes = _quotes([(5, 0, 99.45, 99.50), (5, 1, 99.45, 99.50)])
+    short_quotes = _short_break_quotes()
     blocked = SimAccount(equity=equity, margin={"SOXS": {"long": 1.0, "short": 1.0, "shortable": False}})
     session = simulate_session([SessionLane("SOXS", _session_bars(), short_quotes, _params())], _physics(), SETTINGS, DAY, account=blocked)
     assert session.trades == []
@@ -319,7 +358,7 @@ def test_size_follows_live_equity_and_margin_rules():
 
 
 def test_backtest_rows_record_every_stop_move(tmp_path: Path):
-    quotes = _quotes([(5, 0, 100.40, 100.45), (5, 1, 100.40, 100.45), (6, 0, 99.00, 99.10), (6, 1, 99.00, 99.10)])
+    quotes = _long_break_quotes((6, 0, 99.00, 99.10), (6, 1, 99.00, 99.10))
     trades = simulate_symbol(_session_bars(), quotes, _params(), _physics(), SETTINGS, "NVDA", DAY)
     conn = connect(tmp_path / "phase3.db")
     try:
@@ -875,8 +914,12 @@ def _write_symbol(cache: Path, symbol: str, adr_high: float) -> None:
     quotes = []
     volumes: list[float] = []
     for offset in range(30):
-        high = adr_high if offset == 0 else 100.2
-        low = 99.8
+        if offset < 5:
+            high, low = 100.2, 99.8
+        elif offset < 10:
+            high, low = 101.0, 99.5
+        else:
+            high, low = 102.0, 99.0
         close = 100.0
         if offset < 3:
             volume = 1_000.0
@@ -884,11 +927,20 @@ def _write_symbol(cache: Path, symbol: str, adr_high: float) -> None:
             volume = float(pd.Series(volumes).median() * 3.0)
         volumes.append(volume)
         bars.append((offset, 100.0, high, low, close, volume * 20_000.0))
-        if offset < 6:
-            bid, ask = 100.00, 100.02
+        if offset == 5:
+            quotes.extend(
+                [
+                    (offset, 0, 100.10, 100.15),
+                    (offset, 1, 100.25, 100.30),
+                    (offset, 2, 100.25, 100.30),
+                    (offset, 3, 99.00, 99.10),
+                    (offset, 4, 99.00, 99.10),
+                ]
+            )
+        elif offset < 6:
+            quotes.append((offset, 0, 100.00, 100.02))
         else:
-            bid, ask = 100.50, 100.52
-        quotes.append((offset, 0, bid, ask))
+            quotes.append((offset, 0, 100.50, 100.52))
     _bars(bars).to_parquet(folder / f"{DAY.isoformat()}_bars.parquet")
     _quotes(quotes).to_parquet(folder / f"{DAY.isoformat()}_quotes_1s.parquet")
 

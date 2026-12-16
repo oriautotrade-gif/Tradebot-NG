@@ -17,7 +17,8 @@ from live_trader.symbol_trader import (
     regular_minutes,
     spread_pct,
 )
-from optimizer.simulator import SimParams, _signal, _within
+from live_trader.entry_trigger import evaluate_entry_side
+from optimizer.simulator import SimParams, _within
 
 MONITOR_STALE_SEC = 45
 
@@ -446,8 +447,47 @@ def _entry_panel(trader, risk, bid, ask, now, levels, spread) -> dict:
     day_open = levels.get("day_open") or 0.0
     mid = (bid + ask) / 2.0 if bid and ask else 0.0
 
-    long_checks = _side_checks("long", bid, ask, prev_high, prev_low, rvol, day_open, params, spread, cap)
-    short_checks = _side_checks("short", bid, ask, prev_high, prev_low, rvol, day_open, params, spread, cap)
+    active_signal = evaluate_entry_side(
+        trader._entry_break,
+        now=now,
+        timezone_name=settings.trading_hours.timezone,
+        timeframe=params.timeframe,
+        bid=bid,
+        ask=ask,
+        prev_high=prev_high,
+        prev_low=prev_low,
+        rvol=rvol,
+        day_open=day_open,
+        params=params,
+    )
+    long_checks = _side_checks(
+        "long",
+        bid,
+        ask,
+        prev_high,
+        prev_low,
+        rvol,
+        day_open,
+        params,
+        spread,
+        cap,
+        active_signal=active_signal,
+        tracker=trader._entry_break,
+    )
+    short_checks = _side_checks(
+        "short",
+        bid,
+        ask,
+        prev_high,
+        prev_low,
+        rvol,
+        day_open,
+        params,
+        spread,
+        cap,
+        active_signal=active_signal,
+        tracker=trader._entry_break,
+    )
 
     status, detail = _entry_status_line(trader, risk, now, long_checks, short_checks, prev_high, prev_low, bid, ask)
 
@@ -468,7 +508,21 @@ def _entry_panel(trader, risk, bid, ask, now, levels, spread) -> dict:
     }
 
 
-def _side_checks(side, bid, ask, prev_high, prev_low, rvol, day_open, params, spread, cap) -> dict:
+def _side_checks(
+    side,
+    bid,
+    ask,
+    prev_high,
+    prev_low,
+    rvol,
+    day_open,
+    params,
+    spread,
+    cap,
+    *,
+    active_signal: str | None = None,
+    tracker=None,
+) -> dict:
     items = []
     if prev_high is None or prev_low is None or day_open <= 0:
         items.append(_check("Levels ready", False, "Waiting for enough intraday bars."))
@@ -496,14 +550,19 @@ def _side_checks(side, bid, ask, prev_high, prev_low, rvol, day_open, params, sp
         )
     )
     if side == "long":
-        breakout = bid > float(prev_high)
-        items.append(
-            _check(
-                "Breakout",
-                breakout,
-                f"Bid {bid:.2f} must clear prior high {float(prev_high):.2f}.",
+        ph = float(prev_high)
+        blocked = tracker is not None and tracker.long_blocked
+        breakout = active_signal == "long" or (not blocked and bid > ph)
+        if blocked and bid > ph and active_signal != "long":
+            detail = (
+                f"Bid {bid:.2f} is above prior high {ph:.2f}, but this candle already "
+                "opened above or used its long break."
             )
-        )
+        elif bid > ph:
+            detail = f"Bid {bid:.2f} cleared prior high {ph:.2f} on the first cross this candle."
+        else:
+            detail = f"Need first bid cross above prior high {ph:.2f} (bid {bid:.2f} now)."
+        items.append(_check("Breakout", breakout, detail))
         ext = _within(mid := (bid + ask) / 2.0, day_open, params.overextension_pct) and _within(
             mid, float(prev_low), params.overextension_pct
         )
@@ -515,14 +574,19 @@ def _side_checks(side, bid, ask, prev_high, prev_low, rvol, day_open, params, sp
             )
         )
     else:
-        breakout = ask < float(prev_low)
-        items.append(
-            _check(
-                "Breakdown",
-                breakout,
-                f"Ask {ask:.2f} must break below prior low {float(prev_low):.2f}.",
+        pl = float(prev_low)
+        blocked = tracker is not None and tracker.short_blocked
+        breakout = active_signal == "short" or (not blocked and ask < pl)
+        if blocked and ask < pl and active_signal != "short":
+            detail = (
+                f"Ask {ask:.2f} is below prior low {pl:.2f}, but this candle already "
+                "opened below or used its short break."
             )
-        )
+        elif ask < pl:
+            detail = f"Ask {ask:.2f} broke prior low {pl:.2f} on the first cross this candle."
+        else:
+            detail = f"Need first ask cross below prior low {pl:.2f} (ask {ask:.2f} now)."
+        items.append(_check("Breakdown", breakout, detail))
         ext = _within(mid := (bid + ask) / 2.0, day_open, params.overextension_pct) and _within(
             mid, float(prev_high), params.overextension_pct
         )
@@ -533,12 +597,11 @@ def _side_checks(side, bid, ask, prev_high, prev_low, rvol, day_open, params, sp
                 f"Mid ${mid:.2f} within {params.overextension_pct:.2f}% of open and prior high.",
             )
         )
-    signal = _signal(bid, ask, prev_high, prev_low, rvol, day_open, params)
     items.append(
         _check(
             "Combined signal",
-            (side == "long" and signal == "long") or (side == "short" and signal == "short"),
-            "All breakout rules pass together.",
+            (side == "long" and active_signal == "long") or (side == "short" and active_signal == "short"),
+            "All breakout rules pass together on this quote.",
         )
     )
     ready = all(item["pass"] for item in items)
@@ -574,12 +637,17 @@ def _entry_status_line(trader, risk, now, long_checks, short_checks, prev_high, 
     if prev_high is None or prev_low is None:
         return "Building levels", "Not enough bars for the prior high and low yet."
     if long_checks["ready"]:
-        return "Long setup ready", f"Bid {bid:.2f} cleared {float(prev_high):.2f} with rules passing."
+        return "Long setup ready", f"First bid cross above {float(prev_high):.2f} with rules passing."
     if short_checks["ready"]:
-        return "Short setup ready", f"Ask {ask:.2f} broke {float(prev_low):.2f} with rules passing."
+        return "Short setup ready", f"First ask cross below {float(prev_low):.2f} with rules passing."
+    if trader._entry_break.long_blocked and bid and prev_high and bid > float(prev_high):
+        return (
+            "Long break used or skipped",
+            f"Bid {bid:.2f} is above {float(prev_high):.2f} but this candle will not long again.",
+        )
     if bid and prev_high and bid < float(prev_high):
         gap = float(prev_high) - bid
-        return "Waiting for a long breakout", f"Need bid above {float(prev_high):.2f} ({gap:.2f} below now)."
+        return "Waiting for a long breakout", f"Need first bid cross above {float(prev_high):.2f} ({gap:.2f} below now)."
     if ask and prev_low and ask > float(prev_low):
         gap = ask - float(prev_low)
         return "Waiting for a short breakdown", f"Need ask below {float(prev_low):.2f} ({gap:.2f} above now)."

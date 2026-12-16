@@ -538,8 +538,8 @@ def _write_session(cache: Path, symbol: str) -> None:
     for offset in range(5, 10):
         bars.append(_bar(offset, 100.0, 101.0, 99.5, 100.5))
     quotes = [
-        _quote(5, 0, 100.40, 100.45),
-        _quote(5, 1, 100.40, 100.45),
+        _quote(5, 0, 100.10, 100.15),
+        _quote(5, 1, 100.25, 100.30),
         _quote(6, 0, 99.00, 99.10),
         _quote(6, 1, 99.00, 99.10),
     ]

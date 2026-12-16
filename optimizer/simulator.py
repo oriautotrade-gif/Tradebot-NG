@@ -20,6 +20,7 @@ import numpy as np
 import pandas as pd
 
 from config.config_manager import Settings
+from live_trader.entry_trigger import FirstBreakTracker, evaluate_entry_side
 from live_trader.risk_manager import RiskManager
 from live_trader.symbol_trader import margin_ceiling, move_exceeds, spread_pct
 
@@ -260,6 +261,7 @@ def _lane_state(lane: SessionLane, settings: Settings, tz: ZoneInfo, day: date) 
         "rejected": {},
         "sym_day_trades": 0,
         "cooldown_until": None,
+        "entry_break": FirstBreakTracker(),
     }
 
 
@@ -297,7 +299,18 @@ def _step(state, now, bid, ask, index, clock: _Clock, risk: RiskManager, account
         _reject(state, "no_opening_bar", now)
         return
     params: SimParams = state["params"]
-    side = _signal(bid, ask, state["prev_high"][index], state["prev_low"][index], state["rvol"][index], state["day_open"], params)
+    side = _signal(
+        bid,
+        ask,
+        state["prev_high"][index],
+        state["prev_low"][index],
+        state["rvol"][index],
+        state["day_open"],
+        params,
+        tracker=state["entry_break"],
+        now=now,
+        timezone_name=settings.trading_hours.timezone,
+    )
     if side is None:
         return
     from optimizer.replay_whatif import replay_whatif
@@ -456,19 +469,32 @@ def _levels(bars: pd.DataFrame, timeframe: str) -> pd.DataFrame:
     return work.drop_duplicates("minute", keep="last").set_index("minute")[["prev_high", "prev_low", "rvol"]]
 
 
-def _signal(bid, ask, prev_high, prev_low, rvol, day_open, params: SimParams) -> str | None:
-    if pd.isna(prev_high) or pd.isna(prev_low) or day_open <= 0:
-        return None
-    if pd.isna(rvol) or float(rvol) < params.min_rvol:
-        return None
-    mid = (bid + ask) / 2.0
-    long_ext = _within(mid, day_open, params.overextension_pct) and _within(mid, float(prev_low), params.overextension_pct)
-    short_ext = _within(mid, day_open, params.overextension_pct) and _within(mid, float(prev_high), params.overextension_pct)
-    if bid > float(prev_high) and long_ext:
-        return "long"
-    if ask < float(prev_low) and short_ext:
-        return "short"
-    return None
+def _signal(
+    bid,
+    ask,
+    prev_high,
+    prev_low,
+    rvol,
+    day_open,
+    params: SimParams,
+    *,
+    tracker: FirstBreakTracker,
+    now: datetime,
+    timezone_name: str,
+) -> str | None:
+    return evaluate_entry_side(
+        tracker,
+        now=now,
+        timezone_name=timezone_name,
+        timeframe=params.timeframe,
+        bid=bid,
+        ask=ask,
+        prev_high=prev_high,
+        prev_low=prev_low,
+        rvol=rvol,
+        day_open=day_open,
+        params=params,
+    )
 
 
 def _within(price: float, reference: float, limit_pct: float) -> bool:
