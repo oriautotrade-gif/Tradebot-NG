@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- dashboard-build: dev -->
+<!-- dashboard-build: poll-stale-cache -->
 <html lang="en">
 <head>
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
@@ -287,14 +287,43 @@
         if (banner) banner.classList.add("hidden");
       }
     }
-    async function get(url) {
-      const response = await apiFetch(url);
+    const dashboardCache = { liveMonitor: null, tradesToday: null, status: null };
+    let liveMonitorInFlight = null;
+    let refreshHeaderInFlight = null;
+    async function get(url, options) {
+      const timeoutMs = (options && options.timeoutMs) || 45000;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      let response;
+      try {
+        response = await apiFetch(url, { signal: controller.signal });
+      } catch (error) {
+        clearTimeout(timer);
+        if (error && error.name === "AbortError") {
+          throw new Error("Request timed out after " + Math.round(timeoutMs / 1000) + "s");
+        }
+        throw error;
+      }
+      clearTimeout(timer);
       if (response.status === 401) {
         showLogin("Session expired after a dashboard restart. Log in again, then click Save settings.");
         throw new Error("login required");
       }
       if (!response.ok) throw new Error(await response.text());
       return response.json();
+    }
+    function setTextKeepPrevious(node, text, keepWhenEmpty) {
+      if (!node) return;
+      if (keepWhenEmpty && !String(text || "").trim() && node.textContent && node.textContent !== "…") return;
+      node.textContent = text;
+    }
+    function updateTradesPanel(payload, stale) {
+      if (!payload) return;
+      dashboardCache.tradesToday = payload;
+      const box = document.getElementById("card-trades");
+      if (box && stale) box.dataset.stale = "1";
+      else if (box) delete box.dataset.stale;
+      renderTrades(payload.rows, payload.open_rows, { keepPrevious: !!stale });
     }
     async function postJson(url, body, options) {
       const timeoutMs = (options && options.timeoutMs) || 30000;
@@ -509,17 +538,21 @@
       });
       parent.appendChild(table);
     }
-    function renderTrades(rows, openRows) {
+    function renderTrades(rows, openRows, options) {
+      const opts = options || {};
       const box = document.getElementById("card-trades");
-      box.innerHTML = "";
       const open = openRows || [];
       const closed = (rows || []).filter((row) => row.exit_time);
       const openIds = new Set(open.map((row) => row.trade_id));
       const closedOnly = closed.filter((row) => !openIds.has(row.trade_id));
       if (!closedOnly.length && !open.length) {
-        box.textContent = "No paper trades today.";
+        if (opts.keepPrevious && box && box.childElementCount > 0) return;
+        if (box) box.innerHTML = "";
+        if (box) box.textContent = "No paper trades today.";
         return;
       }
+      if (box) box.innerHTML = "";
+      if (!box) return;
       if (open.length) {
         const note = document.createElement("p");
         note.className = "text-amber-300 mb-2 font-semibold flex items-center gap-2";
@@ -868,64 +901,100 @@
       box.innerHTML = "";
       box.appendChild(wrap);
     }
-    async function loadLiveMonitor() {
+    function applyLiveMonitorData(data, stale) {
       const watchBox = document.getElementById("live-monitor-watchlist");
       const watchHeading = document.getElementById("live-watchlist-heading");
       const meta = document.getElementById("live-monitor-meta");
       const banner = document.getElementById("live-monitor-banner");
-      if (!watchBox) return;
-      try {
-        const data = await get("/api/live/monitor");
-        const fetched = new Date();
-        const ageSec = data.newest_at ? Math.round((fetched.getTime() - new Date(data.newest_at).getTime()) / 1000) : null;
-        const source = data.source || (data.feed_ok ? "engine" : "none");
-        window._liveMonitorSource = source;
-        meta.textContent = data.feed_ok
+      const fetched = new Date();
+      const ageSec = data.newest_at ? Math.round((fetched.getTime() - new Date(data.newest_at).getTime()) / 1000) : null;
+      const source = data.source || (data.feed_ok ? "engine" : "none");
+      window._liveMonitorSource = source;
+      const staleNote = stale ? " · showing last good data" : "";
+      if (meta) {
+        meta.textContent = (data.feed_ok
           ? "Updated " + (ageSec != null ? ageSec + "s ago" : "just now")
             + (source === "dashboard" ? " · quote-based levels" : " · engine snapshots")
-          : "No live feed";
+          : "No live feed") + staleNote;
+        meta.classList.toggle("text-amber-300", !!stale);
         meta.title = data.newest_at
           ? "Snapshot at " + data.newest_at + ". Dashboard polls every 2 seconds."
           : "Live levels refresh about every 2 seconds while the market is open.";
+      }
+      if (banner) {
         if (data.message && (source === "dashboard" || !data.feed_ok)) {
           banner.textContent = data.message;
           banner.classList.remove("hidden");
-        } else {
+        } else if (!stale) {
           banner.classList.add("hidden");
         }
-        const maxN = data.watchlist_max != null ? data.watchlist_max : 4;
-        const wlCount = data.watchlist_count != null ? data.watchlist_count : (data.watchlist || []).length;
-        if (watchHeading) {
-          const manual = data.trading_mode === "manual";
-          watchHeading.textContent = manual
-            ? "Manual watchlist (" + wlCount + " of max " + maxN + ")"
-            : "Today's watchlist (" + wlCount + " of max " + maxN + ")";
-        }
-        window._tradingMode = data.trading_mode || "automatic";
-        paintTradingModeBadge(data.trading_mode || "automatic");
-        syncMonitorAutomaticPanels();
-        renderOpenPositionsTable(data.open_positions || []);
-        if (data.engine_ops) paintEngineOpsBanner(data.engine_ops);
-        try {
-          const trades = await get("/api/trades/today");
-          renderTrades(trades.rows, trades.open_rows);
-        } catch (_tradeErr) {}
-        const wlSet = new Set((data.watchlist || []).map((s) => String(s).toUpperCase()));
-        let watchCards = (data.watchlist_cards && data.watchlist_cards.length)
-          ? data.watchlist_cards
-          : (data.symbols || []).filter((s) => !wlSet.size || wlSet.has(String(s.symbol).toUpperCase()));
-        watchBox.innerHTML = "";
-        if (!watchCards.length) {
-          watchBox.textContent = data.watchlist && data.watchlist.length
-            ? "Loading live levels… (retrying every 2s)"
-            : "No symbols on today's watchlist.";
-        } else {
-          watchCards.forEach((sym) => watchBox.appendChild(renderLiveSymbolCard(sym)));
-        }
-      } catch (error) {
-        meta.textContent = "Live monitor failed to load";
-        if (watchBox) watchBox.textContent = "Could not load live levels.";
       }
+      const maxN = data.watchlist_max != null ? data.watchlist_max : 4;
+      const wlCount = data.watchlist_count != null ? data.watchlist_count : (data.watchlist || []).length;
+      if (watchHeading) {
+        const manual = data.trading_mode === "manual";
+        watchHeading.textContent = manual
+          ? "Manual watchlist (" + wlCount + " of max " + maxN + ")"
+          : "Today's watchlist (" + wlCount + " of max " + maxN + ")";
+      }
+      window._tradingMode = data.trading_mode || "automatic";
+      paintTradingModeBadge(data.trading_mode || "automatic");
+      syncMonitorAutomaticPanels();
+      renderOpenPositionsTable(data.open_positions || []);
+      if (data.engine_ops) paintEngineOpsBanner(data.engine_ops);
+      const wlSet = new Set((data.watchlist || []).map((s) => String(s).toUpperCase()));
+      let watchCards = (data.watchlist_cards && data.watchlist_cards.length)
+        ? data.watchlist_cards
+        : (data.symbols || []).filter((s) => !wlSet.size || wlSet.has(String(s.symbol).toUpperCase()));
+      if (!watchCards.length && dashboardCache.liveMonitor) {
+        const prev = dashboardCache.liveMonitor;
+        const prevCards = (prev.watchlist_cards && prev.watchlist_cards.length)
+          ? prev.watchlist_cards
+          : (prev.symbols || []);
+        if (prevCards.length && data.watchlist && data.watchlist.length) watchCards = prevCards;
+      }
+      if (!watchBox) return;
+      if (!watchCards.length) {
+        if (watchBox.childElementCount > 0 && data.watchlist && data.watchlist.length) return;
+        if (watchBox.childElementCount > 0 && stale) return;
+        watchBox.innerHTML = "";
+        watchBox.textContent = data.watchlist && data.watchlist.length
+          ? "Loading live levels… (retrying every 2s)"
+          : "No symbols on today's watchlist.";
+        return;
+      }
+      watchBox.innerHTML = "";
+      watchCards.forEach((sym) => watchBox.appendChild(renderLiveSymbolCard(sym)));
+    }
+    async function loadLiveMonitor() {
+      if (liveMonitorInFlight) return liveMonitorInFlight;
+      const watchBox = document.getElementById("live-monitor-watchlist");
+      const meta = document.getElementById("live-monitor-meta");
+      if (!watchBox) return;
+      liveMonitorInFlight = (async () => {
+        try {
+          const data = await get("/api/live/monitor", { timeoutMs: 25000 });
+          dashboardCache.liveMonitor = data;
+          applyLiveMonitorData(data, false);
+          try {
+            const trades = await get("/api/trades/today", { timeoutMs: 25000 });
+            updateTradesPanel(trades, false);
+          } catch (_tradeErr) {
+            if (dashboardCache.tradesToday) updateTradesPanel(dashboardCache.tradesToday, true);
+          }
+        } catch (error) {
+          if (dashboardCache.liveMonitor) {
+            applyLiveMonitorData(dashboardCache.liveMonitor, true);
+          } else if (meta) {
+            meta.textContent = "Live monitor failed to load";
+            meta.classList.add("text-amber-300");
+          }
+          if (!dashboardCache.liveMonitor && watchBox) {
+            watchBox.textContent = "Could not load live levels. Retrying…";
+          }
+        }
+      })().finally(() => { liveMonitorInFlight = null; });
+      return liveMonitorInFlight;
     }
     function setLight(id, text, tone, hint) {
       const node = document.getElementById(id);
@@ -1029,15 +1098,24 @@
       }
     }
     async function refreshHeader() {
+      if (refreshHeaderInFlight) return refreshHeaderInFlight;
+      refreshHeaderInFlight = (async () => {
       let status;
+      let statusStale = false;
       try {
-        status = await get("/api/status");
+        status = await get("/api/status", { timeoutMs: 20000 });
+        dashboardCache.status = status;
       } catch (error) {
-        setLight("alpaca-state", "unavailable", "bad", "The dashboard status call failed.");
-        setLight("engine-state", "unavailable", "bad", "The dashboard status call failed.");
-        setLight("trading-state", "unavailable", "bad", "The dashboard status call failed.");
-        document.getElementById("trading-detail").textContent = "";
-        return;
+        if (dashboardCache.status) {
+          status = dashboardCache.status;
+          statusStale = true;
+        } else {
+          setLight("alpaca-state", "unavailable", "bad", "The dashboard status call failed.");
+          setLight("engine-state", "unavailable", "bad", "The dashboard status call failed.");
+          setLight("trading-state", "unavailable", "bad", "The dashboard status call failed.");
+          document.getElementById("trading-detail").textContent = "";
+          return;
+        }
       }
       const banner = document.getElementById("banner");
       const live = status.trading_environment === "live";
@@ -1112,35 +1190,52 @@
         "trades " + status.max_trades_per_day,
         "concurrent " + status.max_concurrent_positions
       ].join(" · ");
-      let watchRows;
-      if (status.trading_mode === "manual") {
-        const mon = await get("/api/live/monitor");
-        watchRows = (mon.watchlist || []).map((s) => ({symbol: s, manual: true}));
-      } else {
-        const list = await get("/api/watchlist");
-        watchRows = list.rows;
+      const watchlistNode = document.getElementById("card-watchlist");
+      try {
+        let watchRows;
+        if (status.trading_mode === "manual") {
+          const mon = dashboardCache.liveMonitor || await get("/api/live/monitor", { timeoutMs: 25000 });
+          if (mon && !dashboardCache.liveMonitor) dashboardCache.liveMonitor = mon;
+          watchRows = (mon.watchlist || []).map((s) => ({symbol: s, manual: true}));
+        } else {
+          const list = await get("/api/watchlist", { timeoutMs: 15000 });
+          watchRows = list.rows;
+        }
+        const watchText = watchRows.length
+          ? watchRows.map((row) => {
+              if (row.manual) return row.symbol + " (manual)";
+              let tag = row.symbol + " " + Number(row.similarity_score || 0).toFixed(1);
+              if (row.ai_verdict === "carried_forward") tag += " (carried forward)";
+              try {
+                const reason = typeof row.selection_reason_json === "string"
+                  ? JSON.parse(row.selection_reason_json)
+                  : row.selection_reason_json;
+                if (reason && reason.carried_forward_from) {
+                  tag += " from " + reason.carried_forward_from;
+                }
+              } catch (_err) {}
+              return tag;
+            }).join(", ")
+          : "No watchlist";
+        setTextKeepPrevious(watchlistNode, watchText, false);
+      } catch (_watchErr) {
+        /* keep prior card-watchlist text */
       }
-      document.getElementById("card-watchlist").textContent = watchRows.length
-        ? watchRows.map((row) => {
-            if (row.manual) return row.symbol + " (manual)";
-            let tag = row.symbol + " " + Number(row.similarity_score || 0).toFixed(1);
-            if (row.ai_verdict === "carried_forward") tag += " (carried forward)";
-            try {
-              const reason = typeof row.selection_reason_json === "string"
-                ? JSON.parse(row.selection_reason_json)
-                : row.selection_reason_json;
-              if (reason && reason.carried_forward_from) {
-                tag += " from " + reason.carried_forward_from;
-              }
-            } catch (_err) {}
-            return tag;
-          }).join(", ")
-        : "No watchlist";
-      const trades = await get("/api/trades/today");
-      renderTrades(trades.rows, trades.open_rows);
+      try {
+        const trades = await get("/api/trades/today", { timeoutMs: 25000 });
+        updateTradesPanel(trades, false);
+      } catch (_tradeErr) {
+        if (dashboardCache.tradesToday) updateTradesPanel(dashboardCache.tradesToday, true);
+      }
+      if (statusStale) {
+        setLight("trading-state", (status.trading && status.trading.state) || "Reconnecting…", "idle",
+          "Status refresh failed; showing the last good snapshot until the next poll succeeds.");
+      }
       if (!tradingModeIsManual()) {
         loadOptimizerResults();
       }
+      })().finally(() => { refreshHeaderInFlight = null; });
+      return refreshHeaderInFlight;
     }
     function renderOptimizer(box, rows) {
       box.innerHTML = "";
@@ -2127,7 +2222,25 @@
       return true;
     }
     async function loadSettings() {
-      [settingsFullPayload, settingChoices] = await Promise.all([get("/api/settings"), get("/api/settings/choices")]);
+      const status = document.getElementById("settings-save-status");
+      let loaded;
+      try {
+        loaded = await Promise.all([get("/api/settings"), get("/api/settings/choices")]);
+      } catch (error) {
+        if (settingsFullPayload) {
+          if (status) {
+            status.className = "text-sm mt-2 text-amber-300";
+            status.textContent = "Could not refresh settings — showing last loaded values. " + (error.message || error);
+          }
+          return;
+        }
+        if (status) {
+          status.className = "text-sm mt-2 text-rose-300";
+          status.textContent = "Could not load settings: " + (error.message || error);
+        }
+        return;
+      }
+      [settingsFullPayload, settingChoices] = loaded;
       const activeSel = document.getElementById("trading-mode-active");
       const editSel = document.getElementById("profile-editor-mode");
       if (!settingsDirty) {

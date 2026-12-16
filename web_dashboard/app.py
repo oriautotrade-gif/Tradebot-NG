@@ -38,6 +38,8 @@ LOG_DIR = ROOT / "logs"
 OPTIMIZER_STALL_SEC = 120
 OPTIMIZER_QUOTES_STALL_SEC = 900
 DASHBOARD_RECONCILE_MIN_SEC = 12.0
+LIVE_MONITOR_CACHE_TTL_SEC = 2.5
+TRADES_TODAY_CACHE_TTL_SEC = 1.5
 LOG_NAMES = (
     "live_trader.log",
     "errors_and_alerts.log",
@@ -84,6 +86,8 @@ def create_app(
     app.state.sessions = set()
     app.state.dashboard_reconcile_lock = threading.Lock()
     app.state.dashboard_reconcile_last_at = 0.0
+    app.state.live_monitor_cache = None  # tuple[dict, float monotonic]
+    app.state.trades_today_cache = None  # tuple[dict, str day, float monotonic]
 
     @app.middleware("http")
     async def password_gate(request: Request, call_next):
@@ -407,92 +411,10 @@ def create_app(
         return {"rows": _open_trades(app.state.db_path)}
 
     @app.get("/api/live/monitor")
-    def live_monitor():
-        settings = load_settings(app.state.settings_path)
-        tz = ZoneInfo(settings.trading_hours.timezone)
-        today = datetime.now(tz).date()
-        day = today.isoformat()
-        from live_trader.live_positions import fetch_open_positions
-        from live_trader.monitor_snapshot import (
-            build_dashboard_live_monitor,
-            load_monitor_state,
-            merge_monitor_symbol_lists,
-            partition_monitor_symbols,
-        )
+    async def live_monitor():
+        from starlette.concurrency import run_in_threadpool
 
-        if manual_mode(settings):
-            symbols = resolve_watchlist_symbols(settings)
-        else:
-            symbols = [row["symbol"] for row in _watchlist(app.state.db_path, day)]
-        payload = load_monitor_state(app.state.db_path, symbols)
-        payload["day"] = day
-        payload["watchlist"] = symbols
-        payload["watchlist_max"] = settings.max_daily_stocks
-        payload["trading_mode"] = settings.trading_mode
-        engine_cards = list(payload.get("symbols") or [])
-        stale = not payload.get("feed_ok") or len(engine_cards) < len(symbols)
-        if symbols and stale:
-            environ = _env(app)
-            broker = app.state.broker
-            if broker is None:
-                try:
-                    from live_trader.engine import connect_broker
-
-                    broker, _, _ = connect_broker(settings, environ)
-                except Exception:
-                    broker = None
-            fb = build_dashboard_live_monitor(
-                settings,
-                environ,
-                app.state.db_path,
-                today,
-                symbols,
-                client=broker,
-            )
-            fb_cards = list(fb.get("symbols") or [])
-            merged = merge_monitor_symbol_lists(engine_cards, fb_cards, symbols)
-            if merged:
-                payload["symbols"] = merged
-                payload["feed_ok"] = len(merged) >= len(symbols)
-                payload["newest_at"] = fb.get("newest_at") or payload.get("newest_at")
-                if len(fb_cards) == len(symbols):
-                    payload["source"] = "dashboard"
-                    payload["message"] = fb.get("message")
-                elif engine_cards and fb_cards:
-                    payload["source"] = "mixed"
-                    payload["message"] = (
-                        "Engine snapshots warming up; quote-based levels shown for any missing symbols."
-                    )
-                else:
-                    payload["source"] = "engine" if payload.get("feed_ok") and engine_cards else "dashboard"
-                    payload["message"] = payload.get("message") or fb.get("message")
-        else:
-            payload["source"] = "engine" if payload.get("feed_ok") else "none"
-        parts = partition_monitor_symbols(
-            payload.get("symbols") or [],
-            symbols,
-            settings.max_daily_stocks,
-        )
-        payload.update(parts)
-        payload["carried_cards"] = []
-        payload["watchlist_count"] = len(symbols)
-        try:
-            environ = _env(app)
-            broker = app.state.broker
-            if broker is None:
-                from live_trader.engine import connect_broker
-
-                broker, _, _ = connect_broker(settings, environ)
-            open_positions = fetch_open_positions(broker, app.state.db_path, settings)
-            payload["open_positions"] = open_positions
-            from live_trader.monitor_broker_overlay import sync_monitor_cards_with_broker
-
-            sync_monitor_cards_with_broker(payload, open_positions)
-        except Exception:
-            payload["open_positions"] = []
-        _dashboard_reconcile_open_trades(app)
-        payload["engine_ops"] = _engine_ops_status(app)
-        return payload
+        return await run_in_threadpool(_live_monitor_payload, app)
 
     @app.get("/api/live/positions")
     def live_positions():
@@ -814,18 +736,125 @@ def _manual_watchlist_rows(settings: Settings) -> list[dict]:
     ]
 
 
+def _live_monitor_payload(app: FastAPI) -> dict:
+    """Build live-monitor JSON; short TTL cache so 2s UI polls do not stack Alpaca work on one worker."""
+    now = time.monotonic()
+    cached = getattr(app.state, "live_monitor_cache", None)
+    if isinstance(cached, tuple) and len(cached) == 2:
+        payload, at = cached
+        if isinstance(payload, dict) and (now - float(at)) < LIVE_MONITOR_CACHE_TTL_SEC:
+            return payload
+
+    settings = load_settings(app.state.settings_path)
+    tz = ZoneInfo(settings.trading_hours.timezone)
+    today = datetime.now(tz).date()
+    day = today.isoformat()
+    from live_trader.live_positions import fetch_open_positions
+    from live_trader.monitor_snapshot import (
+        build_dashboard_live_monitor,
+        load_monitor_state,
+        merge_monitor_symbol_lists,
+        partition_monitor_symbols,
+    )
+
+    if manual_mode(settings):
+        symbols = resolve_watchlist_symbols(settings)
+    else:
+        symbols = [row["symbol"] for row in _watchlist(app.state.db_path, day)]
+    payload = load_monitor_state(app.state.db_path, symbols)
+    payload["day"] = day
+    payload["watchlist"] = symbols
+    payload["watchlist_max"] = settings.max_daily_stocks
+    payload["trading_mode"] = settings.trading_mode
+    engine_cards = list(payload.get("symbols") or [])
+    stale = not payload.get("feed_ok") or len(engine_cards) < len(symbols)
+    if symbols and stale:
+        environ = _env(app)
+        broker = app.state.broker
+        if broker is None:
+            try:
+                from live_trader.engine import connect_broker
+
+                broker, _, _ = connect_broker(settings, environ)
+                app.state.broker = broker
+            except Exception:
+                broker = None
+        fb = build_dashboard_live_monitor(
+            settings,
+            environ,
+            app.state.db_path,
+            today,
+            symbols,
+            client=broker,
+        )
+        fb_cards = list(fb.get("symbols") or [])
+        merged = merge_monitor_symbol_lists(engine_cards, fb_cards, symbols)
+        if merged:
+            payload["symbols"] = merged
+            payload["feed_ok"] = len(merged) >= len(symbols)
+            payload["newest_at"] = fb.get("newest_at") or payload.get("newest_at")
+            if len(fb_cards) == len(symbols):
+                payload["source"] = "dashboard"
+                payload["message"] = fb.get("message")
+            elif engine_cards and fb_cards:
+                payload["source"] = "mixed"
+                payload["message"] = (
+                    "Engine snapshots warming up; quote-based levels shown for any missing symbols."
+                )
+            else:
+                payload["source"] = "engine" if payload.get("feed_ok") and engine_cards else "dashboard"
+                payload["message"] = payload.get("message") or fb.get("message")
+    else:
+        payload["source"] = "engine" if payload.get("feed_ok") else "none"
+    parts = partition_monitor_symbols(
+        payload.get("symbols") or [],
+        symbols,
+        settings.max_daily_stocks,
+    )
+    payload.update(parts)
+    payload["carried_cards"] = []
+    payload["watchlist_count"] = len(symbols)
+    try:
+        environ = _env(app)
+        broker = app.state.broker
+        if broker is None:
+            from live_trader.engine import connect_broker
+
+            broker, _, _ = connect_broker(settings, environ)
+            app.state.broker = broker
+        open_positions = fetch_open_positions(broker, app.state.db_path, settings)
+        payload["open_positions"] = open_positions
+        from live_trader.monitor_broker_overlay import sync_monitor_cards_with_broker
+
+        sync_monitor_cards_with_broker(payload, open_positions)
+    except Exception:
+        payload["open_positions"] = []
+    _dashboard_reconcile_open_trades(app)
+    payload["engine_ops"] = _engine_ops_status(app)
+    app.state.live_monitor_cache = (payload, now)
+    return payload
+
+
 def _trades_today_payload(app: FastAPI) -> dict:
     settings = load_settings(app.state.settings_path)
     day = datetime.now(ZoneInfo(settings.trading_hours.timezone)).date().isoformat()
+    now = time.monotonic()
+    cached = getattr(app.state, "trades_today_cache", None)
+    if isinstance(cached, tuple) and len(cached) == 3:
+        payload, cached_day, at = cached
+        if cached_day == day and isinstance(payload, dict) and (now - float(at)) < TRADES_TODAY_CACHE_TTL_SEC:
+            return payload
     _dashboard_reconcile_open_trades(app)
     open_rows = _broker_open_trade_rows(app, settings, day)
     db_open = _enrich_open_trades(app, _open_trades(app.state.db_path))
     open_rows = _merge_open_trade_rows(open_rows, db_open)
-    return {
+    payload = {
         "day": day,
         "rows": _session_trades(app.state.db_path, day),
         "open_rows": open_rows,
     }
+    app.state.trades_today_cache = (payload, day, now)
+    return payload
 
 
 def _mirror_profile_edits(proposed: Settings, body: dict) -> Settings:
