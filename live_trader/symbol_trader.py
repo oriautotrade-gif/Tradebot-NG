@@ -476,6 +476,25 @@ class SymbolTrader:
         self.steps_armed = 0
         self.trade_id = self._trade_id_for_entry_fill(now)
         self.state = TraderState.IN_POSITION
+        if self._entry_sizing_equity and self.qty > 0:
+            from live_trader.entry_guard import entry_notional_pct
+
+            pct = entry_notional_pct(self.qty, price, float(self._entry_sizing_equity))
+            if pct is not None and pct > 100.5:
+                emit_log(
+                    "live_trader",
+                    "WARNING",
+                    "entry fill notional above equity cap (slippage or duplicate stop)",
+                    symbol=self.symbol,
+                    event_type="entry_oversize_fill",
+                    context={
+                        "pct_of_equity": round(pct, 2),
+                        "qty": self.qty,
+                        "fill_price": price,
+                        "sizing_equity": self._entry_sizing_equity,
+                    },
+                    log_dir=self.log_dir,
+                )
         try:
             self._upsert_trade_on_entry(now)
             self._remove_superseded_reconcile_rows(keep_trade_id=self.trade_id)
@@ -937,6 +956,10 @@ class SymbolTrader:
     ) -> None:
         if self.state not in (TraderState.IN_POSITION, TraderState.EXITING) or self.trade_id is None:
             return
+        if self.client is not None:
+            from live_trader.broker_reconcile import cancel_open_orders_for_symbol
+
+            cancel_open_orders_for_symbol(self.client, self.symbol)
         db_entry, db_qty, db_side = self._load_trade_basis()
         entry = db_entry if db_entry and db_entry > 0 else self.entry_price
         qty = exit_qty if exit_qty and exit_qty > 0 else (db_qty if db_qty and db_qty > 0 else self.qty)

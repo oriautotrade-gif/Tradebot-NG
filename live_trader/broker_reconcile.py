@@ -12,6 +12,7 @@ from alpaca.trading.enums import OrderSide, QueryOrderStatus, TimeInForce
 from alpaca.trading.requests import GetOrdersRequest, LimitOrderRequest, MarketOrderRequest, StopOrderRequest
 
 from db.database import connect
+from live_trader.entry_guard import broker_position_qty
 from live_trader.symbol_trader import TraderState, submit_order
 from utils.logger import emit_log
 
@@ -369,6 +370,19 @@ def ensure_initial_stop(trader, now: datetime, log_dir) -> bool:
     if trader.state != TraderState.IN_POSITION or trader.side is None or trader.qty <= 0:
         return False
     if trader.client is None:
+        return False
+    broker_net = broker_position_qty(trader.client, trader.symbol)
+    expected = trader.qty if trader.side == "long" else -trader.qty
+    if abs(broker_net) < 0.01 or (broker_net > 0) != (expected > 0):
+        emit_log(
+            "live_trader",
+            "WARNING",
+            "skip stop: broker position does not match trader",
+            symbol=trader.symbol,
+            event_type="stop_skip_broker_mismatch",
+            context={"broker_net": broker_net, "trader_side": trader.side, "trader_qty": trader.qty},
+            log_dir=log_dir,
+        )
         return False
     cancel_misaligned_stop_orders(
         trader.client, trader.symbol, trader.side, log_dir=log_dir
@@ -843,6 +857,11 @@ def reconcile_missed_entries(client, engine, now: datetime) -> None:
         payload["reconciled_at"] = local.isoformat()
         params_json = json.dumps(payload, sort_keys=True)
         sizing_equity = _entry_sizing_equity_for_adopt(engine, trader)
+        if sizing_equity is not None and entry > 0 and qty > 0:
+            notional = qty * entry
+            floor_eq = notional / 1.005
+            if float(sizing_equity) < floor_eq:
+                sizing_equity = floor_eq
         conn = connect(db_path)
         try:
             conn.execute(
@@ -962,6 +981,32 @@ def ensure_protective_stops_for_broker(client, engine, now: datetime) -> None:
                 trader._try_arm_trailing_stop(now)
             continue
         if open_stops:
+            continue
+        conn_row = None
+        conn = connect(db_path)
+        try:
+            conn_row = conn.execute(
+                """
+                SELECT trade_id FROM trades
+                WHERE symbol = ? AND exit_time IS NULL AND mode IN ('paper', 'live')
+                LIMIT 1
+                """,
+                (sym,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if conn_row is None and (trader is None or trader.state not in {
+            TraderState.IN_POSITION,
+            TraderState.ENTERING,
+        }):
+            emit_log(
+                "live_trader",
+                "WARNING",
+                "skip orphan protective stop (no open trade row and trader idle)",
+                symbol=sym,
+                event_type="orphan_stop_skipped",
+                log_dir=log_dir,
+            )
             continue
         qty = abs(qty_raw)
         entry = float(getattr(pos, "avg_entry_price", 0.0) or 0.0)

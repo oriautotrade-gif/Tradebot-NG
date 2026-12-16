@@ -71,6 +71,12 @@ def entry_blocked_reason(
     return None
 
 
+def entry_notional_pct(qty: float, price: float, sizing_equity: float) -> float | None:
+    if sizing_equity <= 0 or qty <= 0 or price <= 0:
+        return None
+    return float(qty) * float(price) / float(sizing_equity) * 100.0
+
+
 def cap_planned_qty_for_equity(
     price: float,
     qty: float,
