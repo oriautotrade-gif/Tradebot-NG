@@ -375,8 +375,8 @@ def create_app(
         snapshot = _paper_snapshot(app)
         positions = list(snapshot.get("positions") or [])
         previous_pid = _systemd_main_pid(ENGINE_UNIT)
-        outcome = _invoke_engine_restart(app)
-        new_pid = _systemd_main_pid(ENGINE_UNIT)
+        outcome = _invoke_engine_restart(app, previous_pid=previous_pid)
+        new_pid = outcome.get("new_pid") or _systemd_main_pid(ENGINE_UNIT)
         return {
             "ok": bool(outcome.get("ok")),
             "error": outcome.get("error"),
@@ -890,14 +890,19 @@ def _merge_settings(current: Settings, patch: dict) -> Settings:
         raise HTTPException(status_code=422, detail=json.loads(exc.json())) from exc
 
 
-def _restart_engine() -> dict[str, object]:
-    return _systemd_restart(ENGINE_UNIT)
+def _restart_engine(previous_pid: int | None = None) -> dict[str, object]:
+    return _systemd_restart(ENGINE_UNIT, previous_pid=previous_pid)
 
 
-def _invoke_engine_restart(app: FastAPI) -> dict[str, object]:
+def _invoke_engine_restart(app: FastAPI, *, previous_pid: int | None = None) -> dict[str, object]:
     restarter = app.state.restarter
     try:
-        outcome = restarter()
+        outcome = restarter(previous_pid=previous_pid)
+    except TypeError:
+        try:
+            outcome = restarter()
+        except Exception as exc:
+            return {"ok": False, "error": type(exc).__name__}
     except Exception as exc:
         return {"ok": False, "error": type(exc).__name__}
     if outcome is None:
@@ -907,7 +912,29 @@ def _invoke_engine_restart(app: FastAPI) -> dict[str, object]:
     return {"ok": bool(outcome)}
 
 
-def _systemd_restart(unit: str, *, timeout: float = 45.0) -> dict[str, object]:
+def _clear_stale_engine_lock(lock_path: Path) -> None:
+    """Remove a stale lock file when the recorded PID is not a live engine process."""
+    if not lock_path.exists():
+        return
+    try:
+        raw = lock_path.read_text(encoding="utf-8").strip().splitlines()[0]
+        pid = int(raw)
+    except (OSError, ValueError, IndexError):
+        return
+    try:
+        import os
+
+        os.kill(pid, 0)
+    except OSError:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _systemd_restart(unit: str, *, timeout: float = 45.0, previous_pid: int | None = None) -> dict[str, object]:
+    lock_path = Path(DEFAULT_DB_PATH).parent / "engine.lock"
+    _clear_stale_engine_lock(lock_path)
     try:
         result = subprocess.run(
             ["systemctl", "restart", unit],
@@ -923,7 +950,16 @@ def _systemd_restart(unit: str, *, timeout: float = 45.0) -> dict[str, object]:
         if not detail:
             detail = f"systemctl exit {result.returncode}"
         return {"ok": False, "error": detail}
-    return {"ok": True}
+    deadline = time.monotonic() + 25.0
+    new_pid: int | None = None
+    while time.monotonic() < deadline:
+        candidate = _systemd_main_pid(unit)
+        if candidate and candidate != previous_pid:
+            new_pid = candidate
+            break
+        time.sleep(0.4)
+    new_pid = new_pid or _systemd_main_pid(unit)
+    return {"ok": True, "new_pid": new_pid}
 
 
 def _start_job(app: FastAPI, kind: str, fn) -> str:
@@ -2026,6 +2062,7 @@ def _engine_ops_status(app: FastAPI) -> dict:
         "last_flatten": raw.get("last_flatten"),
         "settings_reload": raw.get("settings_reload"),
         "updated_at": raw.get("updated_at"),
+        "engine_boot": raw.get("engine_boot"),
     }
 
 

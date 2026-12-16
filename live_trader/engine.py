@@ -960,9 +960,23 @@ def serve() -> None:
     )
     for trader in engine.traders:
         trader.bind_equity_refresh(engine.refresh_equity_for_entry)
+    import os
+    from live_trader.engine_status import write_engine_status
+
+    boot_now = datetime.now(ZoneInfo(settings.trading_hours.timezone))
+    if engine._status_path is not None:
+        write_engine_status(
+            engine._status_path,
+            {
+                "engine_boot": {
+                    "pid": os.getpid(),
+                    "started_at": boot_now.isoformat(),
+                },
+            },
+        )
     from live_trader.broker_reconcile import reconcile_on_startup
 
-    reconcile_on_startup(client, engine, datetime.now(ZoneInfo(settings.trading_hours.timezone)))
+    reconcile_on_startup(client, engine, boot_now)
     launched = False
     while True:
         now = datetime.now(ZoneInfo(settings.trading_hours.timezone))
