@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- dashboard-build: poll-stale-cache -->
+<!-- dashboard-build: alpaca-status-async -->
 <html lang="en">
 <head>
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
@@ -1007,8 +1007,13 @@
     function renderStatusLights(status) {
       try {
         const alpaca = status.alpaca === "connected" ? "connected" : "unavailable";
-        setLight("alpaca-state", alpaca, alpaca === "connected" ? "good" : "bad",
-          alpaca === "connected" ? "The Alpaca paper account answered the last check." : "Alpaca did not answer, or the paper keys are missing.");
+        const alpacaHint = status.alpaca_stale
+          ? "Alpaca is reachable but the last refresh timed out; numbers are from the last good check."
+          : (alpaca === "connected"
+            ? "The Alpaca paper account answered the last check."
+            : "Alpaca did not answer, or the paper keys are missing.");
+        setLight("alpaca-state", alpaca === "connected" && status.alpaca_stale ? "connected (cached)" : alpaca,
+          alpaca === "connected" ? "good" : "bad", alpacaHint);
         if (!engineRestarting) {
           const engine = status.engine === "up" ? "Engine up" : status.engine === "down" ? "Engine down" : "unavailable";
           setLight("engine-state", engine, status.engine === "up" ? "good" : "bad",
@@ -1109,8 +1114,11 @@
         if (dashboardCache.status) {
           status = dashboardCache.status;
           statusStale = true;
+        } else if (dashboardCache.status && dashboardCache.status.alpaca === "connected") {
+          status = dashboardCache.status;
+          statusStale = true;
         } else {
-          setLight("alpaca-state", "unavailable", "bad", "The dashboard status call failed.");
+          setLight("alpaca-state", "unavailable", "bad", "The dashboard status call failed or timed out — Alpaca may still be fine.");
           setLight("engine-state", "unavailable", "bad", "The dashboard status call failed.");
           setLight("trading-state", "unavailable", "bad", "The dashboard status call failed.");
           document.getElementById("trading-detail").textContent = "";

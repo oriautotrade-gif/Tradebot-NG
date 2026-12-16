@@ -116,63 +116,10 @@ def create_app(
         return {"ok": True}
 
     @app.get("/api/status")
-    def status():
-        settings = load_settings(app.state.settings_path)
-        now = datetime.now(ZoneInfo(settings.trading_hours.timezone))
-        pnl, percent, pnl_parts = _daily_pnl(app.state.db_path, now.date(), app)
-        win_rates = _win_rate_summary(app.state.db_path, now.date())
-        halted = app.state.halt_path.exists()
-        snapshot = _paper_snapshot(app)
-        engine = _engine_state(app)
-        try:
-            if manual_mode(settings):
-                listed = len(resolve_watchlist_symbols(settings))
-                today_rows = _manual_watchlist_rows(settings)
-            else:
-                listed = _watchlist_count(app.state.db_path, now.date())
-                today_rows = _watchlist(app.state.db_path, now.date().isoformat())
-        except Exception:
-            listed = 0
-            today_rows = []
-        alert = _dashboard_alert(engine, session_is_open(now, settings, None), _watchlist_alert(today_rows, settings))
-        trading = trading_state(
-            now,
-            settings,
-            engine=engine,
-            halted=halted,
-            market_open=snapshot["market_open"],
-            positions=snapshot["positions"],
-            watchlist_count=listed,
-        )
-        return {
-            "trading_environment": settings.trading_environment,
-            "daily_pnl_usd": pnl,
-            "daily_pnl_pct": percent,
-            "daily_start_equity_usd": pnl_parts.get("start_equity_usd"),
-            "daily_pnl_pct_entry_notional": pnl_parts.get("realized_pct_entry_notional"),
-            "daily_realized_usd": pnl_parts.get("realized_usd"),
-            "daily_unrealized_usd": pnl_parts.get("unrealized_usd"),
-            "win_rate_today": win_rates["today"],
-            "win_rate_5d": win_rates["last_5_days"],
-            "cash_usd": snapshot["cash_usd"],
-            "equity_usd": snapshot.get("equity_usd"),
-            "buying_power_usd": snapshot.get("buying_power_usd"),
-            "alpaca": "connected" if snapshot["alpaca_connected"] else "unavailable",
-            "engine": engine,
-            "trading": trading,
-            "watchdog": _watchdog(app.state.log_dir, halted),
-            "halted": halted,
-            "schedule_open": session_is_open(now, settings, None),
-            "max_daily_loss_pct": settings.max_daily_loss_pct,
-            "daily_profit_target_pct": settings.daily_profit_target_pct,
-            "max_trades_per_day": settings.max_trades_per_day,
-            "max_concurrent_positions": settings.max_concurrent_positions,
-            "watchlist_count": listed,
-            "alert_banner": alert,
-            "open_positions": list(snapshot.get("positions") or []),
-            "trading_mode": settings.trading_mode,
-            "engine_ops": _engine_ops_status(app),
-        }
+    async def status():
+        from starlette.concurrency import run_in_threadpool
+
+        return await run_in_threadpool(_status_payload, app)
 
     @app.get("/api/settings")
     def get_settings():
@@ -501,6 +448,67 @@ _EMPTY_SNAPSHOT = {
 }
 
 
+def _status_payload(app: FastAPI) -> dict:
+    settings = load_settings(app.state.settings_path)
+    now = datetime.now(ZoneInfo(settings.trading_hours.timezone))
+    pnl, percent, pnl_parts = _daily_pnl(app.state.db_path, now.date(), app)
+    win_rates = _win_rate_summary(app.state.db_path, now.date())
+    halted = app.state.halt_path.exists()
+    snapshot = _paper_snapshot(app)
+    engine = _engine_state(app)
+    try:
+        if manual_mode(settings):
+            listed = len(resolve_watchlist_symbols(settings))
+            today_rows = _manual_watchlist_rows(settings)
+        else:
+            listed = _watchlist_count(app.state.db_path, now.date())
+            today_rows = _watchlist(app.state.db_path, now.date().isoformat())
+    except Exception:
+        listed = 0
+        today_rows = []
+    alert = _dashboard_alert(engine, session_is_open(now, settings, None), _watchlist_alert(today_rows, settings))
+    trading = trading_state(
+        now,
+        settings,
+        engine=engine,
+        halted=halted,
+        market_open=snapshot["market_open"],
+        positions=snapshot["positions"],
+        watchlist_count=listed,
+    )
+    stale = bool(snapshot.get("alpaca_stale"))
+    return {
+        "trading_environment": settings.trading_environment,
+        "daily_pnl_usd": pnl,
+        "daily_pnl_pct": percent,
+        "daily_start_equity_usd": pnl_parts.get("start_equity_usd"),
+        "daily_pnl_pct_entry_notional": pnl_parts.get("realized_pct_entry_notional"),
+        "daily_realized_usd": pnl_parts.get("realized_usd"),
+        "daily_unrealized_usd": pnl_parts.get("unrealized_usd"),
+        "win_rate_today": win_rates["today"],
+        "win_rate_5d": win_rates["last_5_days"],
+        "cash_usd": snapshot["cash_usd"],
+        "equity_usd": snapshot.get("equity_usd"),
+        "buying_power_usd": snapshot.get("buying_power_usd"),
+        "alpaca": "connected" if snapshot["alpaca_connected"] else "unavailable",
+        "alpaca_stale": stale,
+        "engine": engine,
+        "trading": trading,
+        "watchdog": _watchdog(app.state.log_dir, halted),
+        "halted": halted,
+        "schedule_open": session_is_open(now, settings, None),
+        "max_daily_loss_pct": settings.max_daily_loss_pct,
+        "daily_profit_target_pct": settings.daily_profit_target_pct,
+        "max_trades_per_day": settings.max_trades_per_day,
+        "max_concurrent_positions": settings.max_concurrent_positions,
+        "watchlist_count": listed,
+        "alert_banner": alert,
+        "open_positions": list(snapshot.get("positions") or []),
+        "trading_mode": settings.trading_mode,
+        "engine_ops": _engine_ops_status(app),
+    }
+
+
 def _paper_snapshot(app: FastAPI) -> dict:
     """Paper account cash, whether Alpaca answered, the market clock, and open positions.
 
@@ -550,7 +558,20 @@ def _paper_snapshot(app: FastAPI) -> dict:
             except Exception:
                 snapshot["positions"] = None
         except Exception:
+            prior, prior_at = app.state.cash
+            if (
+                isinstance(prior, dict)
+                and prior.get("alpaca_connected")
+                and prior_at
+                and time.monotonic() - float(prior_at) < 120.0
+            ):
+                stale = dict(prior)
+                stale["alpaca_stale"] = True
+                return stale
             snapshot = dict(_EMPTY_SNAPSHOT)
+            app.state.cash = (snapshot, time.monotonic())
+            return snapshot
+        snapshot.pop("alpaca_stale", None)
         app.state.cash = (snapshot, time.monotonic())
         return snapshot
 
