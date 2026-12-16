@@ -1146,7 +1146,8 @@ def test_resend_email_includes_pnl_percent_explanation_and_chart(tmp_path: Path)
     assert 'class="interactive-chart"' in decoded
     assert "lightweight-charts" in decoded
     assert "subscribeCrosshairMove" in decoded
-    assert html_files[0]["content_type"] == "text/html"
+    assert html_files[0]["content_type"] == "text/html; charset=utf-8"
+    assert html_files[0]["filename"] == "eod-2026-12-04-interactive-report.html"
     assert decoded.startswith("<!DOCTYPE html>")
     assert "unpkg.com" not in decoded
     assert "Lightweight Charts" in decoded

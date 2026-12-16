@@ -429,7 +429,7 @@ def _send_via_resend(html, images, smtp_config, subject, env, api_key, http_clie
     for extra in extra_files or []:
         attachments.append(
             {
-                "filename": extra.name,
+                "filename": _resend_attachment_filename(extra),
                 "content": base64.b64encode(extra.read_bytes()).decode("ascii"),
                 "content_type": _attachment_type(extra),
             }
@@ -468,10 +468,17 @@ def _send_via_smtp(html, images, smtp_config, smtp_factory, subject, extra_files
     for image in images:
         message.add_attachment(image.read_bytes(), maintype="image", subtype="png", filename=image.name)
     for extra in extra_files or []:
-        if _attachment_type(extra) == "text/html":
-            message.add_attachment(extra.read_text(encoding="utf-8"), subtype="html", filename=extra.name)
+        filename = _resend_attachment_filename(extra)
+        if _attachment_type(extra).startswith("text/html"):
+            message.add_attachment(
+                extra.read_bytes(),
+                maintype="text",
+                subtype="html",
+                filename=filename,
+                params={"charset": "utf-8"},
+            )
         else:
-            message.add_attachment(extra.read_bytes(), maintype="application", subtype="octet-stream", filename=extra.name)
+            message.add_attachment(extra.read_bytes(), maintype="application", subtype="octet-stream", filename=filename)
     smtp = smtp_factory(smtp_config["host"], int(smtp_config["port"]))
     try:
         user = smtp_config.get("user") or ""
@@ -522,22 +529,21 @@ def deliver_eod(
     lessons = journal_lessons(conn, day)
     notes = _quote_gap_notes(trades, bars_by_symbol, quotes_by_symbol)
     html = build_html(day, selected, audit, health, lessons, trades=closed, images=images, quote_notes=notes)
-    interactive = chart_dir / INTERACTIVE_NAME
-    interactive.write_text(
-        build_interactive_html(
-            day,
-            selected,
-            audit,
-            health,
-            lessons,
-            closed,
-            bars_by_symbol,
-            trades,
-            quotes_by_symbol,
-            notes,
-        ),
-        encoding="utf-8",
+    interactive_body = build_interactive_html(
+        day,
+        selected,
+        audit,
+        health,
+        lessons,
+        closed,
+        bars_by_symbol,
+        trades,
+        quotes_by_symbol,
+        notes,
     )
+    interactive = interactive_attachment_path(chart_dir, day)
+    interactive.write_text(interactive_body, encoding="utf-8")
+    (chart_dir / INTERACTIVE_NAME).write_text(interactive_body, encoding="utf-8")
     send_report(
         html,
         images,
@@ -552,7 +558,18 @@ def deliver_eod(
 
 
 def _attachment_type(path: Path) -> str:
-    return "text/html" if path.suffix.lower() in (".html", ".htm") else "application/octet-stream"
+    if path.suffix.lower() in (".html", ".htm"):
+        return "text/html; charset=utf-8"
+    return "application/octet-stream"
+
+
+def _resend_attachment_filename(path: Path) -> str:
+    return path.name
+
+
+def interactive_attachment_path(chart_dir: Path, day) -> Path:
+    """On-disk path used for the interactive attachment (dated filename)."""
+    return chart_dir / f"eod-{day.isoformat()}-interactive-report.html"
 
 
 def _mail_env(environ: dict | None) -> dict:
@@ -719,7 +736,7 @@ def _image_html(images: list[Path]) -> str:
     parts.append(
         "<p>PNG charts in this email show candles, volume, the entry, the exit, the trailing stop, "
         "and bid and ask where quotes were stored. The lighter band is the time the trade was open.</p>"
-        f"<p>The attached {INTERACTIVE_NAME} is a web page for zoom, pan, and hover. "
+        "<p>The attached interactive report (.html) is a web page for zoom, pan, and hover. "
         "Mail previews (Gmail included) show attached web pages as code, so download it "
         "and open the saved file in a browser.</p>"
     )
@@ -988,8 +1005,13 @@ def _open_band(candles: list[dict], trade: dict) -> dict | None:
 def _chart_library_tag() -> str:
     try:
         source = CHART_LIBRARY.read_text(encoding="utf-8")
-    except OSError:
-        return f'<script src="{CHART_CDN}"></script>'
+    except OSError as exc:
+        raise RuntimeError(
+            f"EOD interactive report requires vendored chart library at {CHART_LIBRARY}; "
+            "deploy live_trader/vendor/lightweight-charts.standalone.production.js"
+        ) from exc
+    if "LightweightCharts" not in source and "lightweight-charts" not in source.lower():
+        raise RuntimeError(f"Chart vendor at {CHART_LIBRARY} does not look like Lightweight Charts")
     return "<script>" + source.replace("</script", "<\\/script") + "</script>"
 
 

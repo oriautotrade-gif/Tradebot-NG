@@ -2095,12 +2095,48 @@
           + " names. A DNA reference is in the walk only because it was scored. Days checked, the parameters chosen, and why are on the optimizer table.";
       }
     }
+    function savedTradingMode() {
+      return (settingsFullPayload && settingsFullPayload.trading_mode) || "automatic";
+    }
+    function activeTradingModeFromUi() {
+      const sel = document.getElementById("trading-mode-active");
+      return sel ? sel.value : savedTradingMode();
+    }
+    function tradingModePendingMessage(mode) {
+      const label = mode === "manual" ? "Manual" : "Automatic";
+      let msg = "Active mode set to " + label + " (unsaved). Click Save settings";
+      if (mode !== savedTradingMode()) {
+        msg += " — then restart the engine when flat so the engine runs in " + label + ".";
+      }
+      return msg + ".";
+    }
+    async function applyProfileEditorMode(nextMode) {
+      if (settingsDirty && editingProfile !== nextMode && !confirm("Discard unsaved changes and switch parameter set?")) {
+        const editSel = document.getElementById("profile-editor-mode");
+        if (editSel) editSel.value = editingProfile;
+        return false;
+      }
+      editingProfile = nextMode;
+      const editSel = document.getElementById("profile-editor-mode");
+      if (editSel) {
+        editSel.value = nextMode;
+        editSel.dataset.userPicked = "1";
+      }
+      settingsDirty = false;
+      await loadSettings();
+      return true;
+    }
     async function loadSettings() {
       [settingsFullPayload, settingChoices] = await Promise.all([get("/api/settings"), get("/api/settings/choices")]);
       const activeSel = document.getElementById("trading-mode-active");
       const editSel = document.getElementById("profile-editor-mode");
-      if (activeSel) activeSel.value = settingsFullPayload.trading_mode || "automatic";
-      if (editSel) editingProfile = editSel.value || editingProfile;
+      if (!settingsDirty) {
+        if (activeSel) activeSel.value = settingsFullPayload.trading_mode || "automatic";
+        if (editSel && !editSel.dataset.userPicked) {
+          editingProfile = settingsFullPayload.trading_mode === "manual" ? "manual" : "automatic";
+        }
+      }
+      if (editSel) editSel.value = editingProfile;
       settingsPayload = profileView(settingsFullPayload, editingProfile);
       const form = document.getElementById("settings-form");
       form.innerHTML = "";
@@ -2331,13 +2367,28 @@
       await loadManualReplayResults();
     });
     document.getElementById("profile-editor-mode")?.addEventListener("change", async () => {
-      if (settingsDirty && !confirm("Discard unsaved changes and switch parameter set?")) {
-        document.getElementById("profile-editor-mode").value = editingProfile;
-        return;
+      const next = document.getElementById("profile-editor-mode").value;
+      await applyProfileEditorMode(next);
+    });
+    document.getElementById("trading-mode-active")?.addEventListener("change", async () => {
+      const mode = activeTradingModeFromUi();
+      markSettingsDirty();
+      const status = document.getElementById("settings-save-status");
+      if (status) {
+        status.className = "text-sm mt-2 text-amber-300";
+        status.textContent = tradingModePendingMessage(mode);
       }
-      editingProfile = document.getElementById("profile-editor-mode").value;
-      settingsDirty = false;
-      await loadSettings();
+      if (mode === "manual") {
+        const editSel = document.getElementById("profile-editor-mode");
+        if (editSel && editSel.value !== "manual") {
+          await applyProfileEditorMode("manual");
+          markSettingsDirty();
+          if (status) status.textContent = tradingModePendingMessage(mode);
+        } else {
+          syncDnaAutomaticPanels();
+          syncManualStockEditorVisibility();
+        }
+      }
     });
     document.getElementById("manual-symbol-add")?.addEventListener("click", () => {
       if (!settingsFullPayload) return;
