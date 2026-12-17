@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- dashboard-build: alpaca-status-async -->
+<!-- dashboard-build: dna-profile-editor-fix -->
 <html lang="en">
 <head>
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
@@ -263,7 +263,11 @@
         loadTrades();
         if (priceChart) priceChart.resize();
       }
-      if (name === "dna") loadSettings();
+      if (name === "dna") {
+        syncDnaAutomaticPanels();
+        syncManualStockEditorVisibility();
+        void loadSettings();
+      }
       if (name === "strategy") loadStrategy();
       if (name === "learning") loadJournal();
       if (name === "logs") loadLogs();
@@ -1897,6 +1901,37 @@
     let settingsPayload = null;
     let settingsFullPayload = null;
     let editingProfile = "automatic";
+    const DNA_PROFILE_EDITOR_KEY = "dna_profile_editor";
+    function readStoredProfileEditor() {
+      try {
+        const mode = sessionStorage.getItem(DNA_PROFILE_EDITOR_KEY);
+        if (mode === "manual" || mode === "automatic") return mode;
+      } catch (_err) {}
+      return null;
+    }
+    function writeStoredProfileEditor(mode) {
+      try {
+        sessionStorage.setItem(DNA_PROFILE_EDITOR_KEY, mode);
+      } catch (_err) {}
+    }
+    function profileEditorModeFromDom() {
+      const editSel = document.getElementById("profile-editor-mode");
+      if (!editSel) return editingProfile;
+      return editSel.value === "manual" ? "manual" : "automatic";
+    }
+    function applyProfileEditorUi(mode) {
+      editingProfile = mode === "manual" ? "manual" : "automatic";
+      const editSel = document.getElementById("profile-editor-mode");
+      if (editSel) {
+        editSel.value = editingProfile;
+        editSel.dataset.userPicked = "1";
+      }
+      writeStoredProfileEditor(editingProfile);
+      syncDnaAutomaticPanels();
+      syncManualStockEditorVisibility();
+      const activeMode = activeTradingModeFromUi();
+      updateAutoJobButtons(activeMode);
+    }
     const SHARED_SETTINGS_KEYS = ["trading_environment", "llm_provider", "llm_model", "llm_enabled", "trading_hours", "simulator_physics", "learning_settings", "trading_mode"];
     const PROFILE_FIELD_KEYS = [
       "daily_profit_target_pct", "max_daily_loss_pct", "max_trade_loss_pct", "max_trades_per_day",
@@ -1921,7 +1956,9 @@
     function syncDnaAutomaticPanels() {
       const auto = document.getElementById("dna-automatic-only");
       const manualPanel = document.getElementById("manual-live-params");
-      const editing = editingProfile === "manual";
+      const sharedForm = document.getElementById("settings-form");
+      const editing = profileEditorModeFromDom() === "manual";
+      editingProfile = editing ? "manual" : "automatic";
       if (auto) auto.classList.toggle("hidden", editing);
       if (manualPanel) manualPanel.classList.toggle("hidden", !editing);
     }
@@ -2061,9 +2098,8 @@
     }
     function syncManualStockEditorVisibility() {
       const panel = document.getElementById("manual-stock-editor");
-      const editing = document.getElementById("profile-editor-mode");
-      if (!panel || !editing) return;
-      panel.classList.toggle("hidden", editing.value !== "manual");
+      if (!panel) return;
+      panel.classList.toggle("hidden", profileEditorModeFromDom() !== "manual");
     }
     function renderManualStockList(symbols, maxStocks) {
       const list = document.getElementById("manual-symbol-list");
@@ -2219,17 +2255,13 @@
       return msg + ".";
     }
     async function applyProfileEditorMode(nextMode) {
-      if (settingsDirty && editingProfile !== nextMode && !confirm("Discard unsaved changes and switch parameter set?")) {
+      const mode = nextMode === "manual" ? "manual" : "automatic";
+      if (settingsDirty && editingProfile !== mode && !confirm("Discard unsaved changes and switch parameter set?")) {
         const editSel = document.getElementById("profile-editor-mode");
         if (editSel) editSel.value = editingProfile;
         return false;
       }
-      editingProfile = nextMode;
-      const editSel = document.getElementById("profile-editor-mode");
-      if (editSel) {
-        editSel.value = nextMode;
-        editSel.dataset.userPicked = "1";
-      }
+      applyProfileEditorUi(mode);
       settingsDirty = false;
       await loadSettings();
       return true;
@@ -2256,13 +2288,23 @@
       [settingsFullPayload, settingChoices] = loaded;
       const activeSel = document.getElementById("trading-mode-active");
       const editSel = document.getElementById("profile-editor-mode");
-      if (!settingsDirty) {
-        if (activeSel) activeSel.value = settingsFullPayload.trading_mode || "automatic";
-        if (editSel && !editSel.dataset.userPicked) {
-          editingProfile = settingsFullPayload.trading_mode === "manual" ? "manual" : "automatic";
-        }
+      if (!settingsDirty && activeSel) {
+        activeSel.value = settingsFullPayload.trading_mode || "automatic";
       }
-      if (editSel) editSel.value = editingProfile;
+      if (editSel) {
+        if (editSel.dataset.userPicked) {
+          editingProfile = profileEditorModeFromDom();
+        } else {
+          const stored = readStoredProfileEditor();
+          editingProfile = stored
+            || (settingsFullPayload.trading_mode === "manual" ? "manual" : "automatic");
+          editSel.dataset.userPicked = "1";
+          writeStoredProfileEditor(editingProfile);
+        }
+        editSel.value = editingProfile;
+      }
+      syncDnaAutomaticPanels();
+      syncManualStockEditorVisibility();
       settingsPayload = profileView(settingsFullPayload, editingProfile);
       const form = document.getElementById("settings-form");
       form.innerHTML = "";
@@ -2493,8 +2535,16 @@
       await loadManualReplayResults();
     });
     document.getElementById("profile-editor-mode")?.addEventListener("change", async () => {
-      const next = document.getElementById("profile-editor-mode").value;
-      await applyProfileEditorMode(next);
+      const editSel = document.getElementById("profile-editor-mode");
+      const next = editSel ? editSel.value : "automatic";
+      const prev = editingProfile;
+      if (settingsDirty && prev !== next && !confirm("Discard unsaved changes and switch parameter set?")) {
+        if (editSel) editSel.value = prev;
+        return;
+      }
+      applyProfileEditorUi(next);
+      settingsDirty = false;
+      await loadSettings();
     });
     document.getElementById("trading-mode-active")?.addEventListener("change", async () => {
       const mode = activeTradingModeFromUi();
@@ -2504,16 +2554,11 @@
         status.className = "text-sm mt-2 text-amber-300";
         status.textContent = tradingModePendingMessage(mode);
       }
-      if (mode === "manual") {
-        const editSel = document.getElementById("profile-editor-mode");
-        if (editSel && editSel.value !== "manual") {
-          await applyProfileEditorMode("manual");
-          markSettingsDirty();
-          if (status) status.textContent = tradingModePendingMessage(mode);
-        } else {
-          syncDnaAutomaticPanels();
-          syncManualStockEditorVisibility();
-        }
+      if (mode === "manual" && profileEditorModeFromDom() !== "manual") {
+        applyProfileEditorUi("manual");
+        await loadSettings();
+        markSettingsDirty();
+        if (status) status.textContent = tradingModePendingMessage(mode);
       }
     });
     document.getElementById("manual-symbol-add")?.addEventListener("click", () => {
