@@ -44,6 +44,9 @@ def manual_trade_params_payload(settings: Settings, symbol: str | None = None) -
     else:
         payload = profile.trade_params.model_dump()
     payload["open_buffer_mins"] = int(payload.get("open_buffer_mins", profile.trade_params.open_buffer_mins))
+    if str(payload.get("dynamic_stop_mode", "")).lower() == "profit_lock":
+        payload.setdefault("profit_lock_arm_pct", profile.trade_params.profit_lock_arm_pct)
+        payload.setdefault("profit_lock_pct", profile.trade_params.profit_lock_pct)
     return payload
 
 

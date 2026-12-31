@@ -45,6 +45,8 @@ class TradeParams:
     dynamic_stop_mode: str = "off"
     tier_full_profit_pct: float = 0.45
     min_stop_offset_pct: float = 0.08
+    profit_lock_arm_pct: float = 0.7
+    profit_lock_pct: float = 0.7
 
 
 SESSION_OPEN_MINUTE = 9 * 60 + 30
@@ -200,6 +202,8 @@ def trade_params_for_engine(payload: str | dict | TradeParams, settings) -> Trad
         dynamic_stop_mode=getattr(base, "dynamic_stop_mode", "off"),
         tier_full_profit_pct=getattr(base, "tier_full_profit_pct", 0.45),
         min_stop_offset_pct=getattr(base, "min_stop_offset_pct", 0.08),
+        profit_lock_arm_pct=getattr(base, "profit_lock_arm_pct", 0.7),
+        profit_lock_pct=getattr(base, "profit_lock_pct", 0.7),
     )
 
 
@@ -289,6 +293,7 @@ class SymbolTrader:
         self.trade_id: str | None = None
         self.extreme = 0.0
         self.steps_armed = 0
+        self._profit_lock_applied = False
         self.pending_stop: float | None = None
         self._stop_task = None
         self._stop_generation = 0
@@ -476,6 +481,7 @@ class SymbolTrader:
         self.entry_time = now
         self.extreme = bid if self.side == "long" else ask
         self.steps_armed = 0
+        self._profit_lock_applied = False
         self.trade_id = self._trade_id_for_entry_fill(now)
         self.state = TraderState.IN_POSITION
         if self._entry_sizing_equity and self.qty > 0:
@@ -595,12 +601,19 @@ class SymbolTrader:
         self.pending_stop = None
         self.steps_armed = 0
         self.extreme = 0.0
+        self._profit_lock_applied = False
         if release_risk and was_open:
             self.risk.note_close()
 
     def sync_trail_state_from_quotes(self, bid: float, ask: float) -> None:
         """Re-seed extreme and steps_armed when adopting a broker position mid-trade."""
         if self.side is None or self.entry_price <= 0:
+            return
+        if str(self.params.dynamic_stop_mode or "off").lower() == "profit_lock":
+            if self.side == "long" and bid > 0:
+                self.extreme = max(self.extreme, bid) if self.extreme > 0 else bid
+            elif ask > 0:
+                self.extreme = min(self.extreme, ask) if self.extreme > 0 else ask
             return
         step = self.params.trailing_step_pct / 100.0
         if step <= 0:
@@ -637,9 +650,35 @@ class SymbolTrader:
         )
 
     def _try_arm_trailing_stop(self, now: datetime) -> None:
-        from live_trader.dynamic_stop import stop_improves
+        from live_trader.dynamic_stop import propose_profit_lock_stop, stop_improves
 
         if self.state != TraderState.IN_POSITION or self.entry_price <= 0 or self.side is None:
+            return
+        mode = str(self.params.dynamic_stop_mode or "off").lower()
+        if mode == "profit_lock":
+            if self._profit_lock_applied:
+                return
+            proposed = propose_profit_lock_stop(
+                self.side,
+                self.entry_price,
+                self.params.profit_lock_pct,
+            )
+            if proposed is None:
+                return
+            from live_trader.dynamic_stop import favorable_gain_pct
+
+            if favorable_gain_pct(self.side, self.entry_price, self.extreme) < self.params.profit_lock_arm_pct:
+                return
+            current = self.stop_price or (0.0 if self.side == "long" else float("inf"))
+            if not stop_improves(self.side, current, proposed):
+                self._profit_lock_applied = True
+                return
+            if self.stop_price and abs(proposed - self.stop_price) < 0.005:
+                self._profit_lock_applied = True
+                return
+            self._profit_lock_applied = True
+            self.pending_stop = proposed
+            self._schedule_stop()
             return
         step = self.params.trailing_step_pct / 100.0
         if step <= 0:
@@ -652,7 +691,6 @@ class SymbolTrader:
         step_increased = steps > self.steps_armed
         if steps > self.steps_armed:
             self.steps_armed = steps
-        mode = str(self.params.dynamic_stop_mode or "off").lower()
         if mode == "off" and not step_increased:
             return
         proposed = self._proposed_trailing_stop()

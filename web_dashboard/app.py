@@ -230,8 +230,11 @@ def create_app(
         replay_stop_mode = body.get("replay_dynamic_stop_mode")
         if replay_stop_mode is not None:
             replay_stop_mode = str(replay_stop_mode).strip().lower()
-            if replay_stop_mode not in {"off", "tiered"}:
-                raise HTTPException(status_code=422, detail="replay_dynamic_stop_mode must be off or tiered")
+            if replay_stop_mode not in {"off", "tiered", "profit_lock"}:
+                raise HTTPException(
+                    status_code=422,
+                    detail="replay_dynamic_stop_mode must be off, tiered, or profit_lock",
+                )
         job_id = _start_job(
             app,
             "manual_replay",

@@ -86,6 +86,16 @@ def stop_improves(side: str, current: float, proposed: float) -> bool:
     return proposed < current
 
 
+def propose_profit_lock_stop(side: str, entry: float, lock_profit_pct: float) -> float | None:
+    """Stop price that locks ``lock_profit_pct`` open profit from entry."""
+    if entry <= 0:
+        return None
+    lock = float(lock_profit_pct) / 100.0
+    if side == "long":
+        return round(entry * (1.0 + lock), 2)
+    return round(entry * (1.0 - lock), 2)
+
+
 def propose_dynamic_stop(
     side: str,
     entry: float,
@@ -95,6 +105,12 @@ def propose_dynamic_stop(
 ) -> float | None:
     """Hybrid tiered + step trail. Mode ``off`` uses step trail only."""
     mode = str(_param(params, "dynamic_stop_mode", "off") or "off").lower()
+    if mode == "profit_lock":
+        arm = float(_param(params, "profit_lock_arm_pct", 0.7))
+        lock = float(_param(params, "profit_lock_pct", 0.7))
+        if favorable_gain_pct(side, entry, extreme) < arm:
+            return None
+        return propose_profit_lock_stop(side, entry, lock)
     step_stop = propose_step_trail_stop(
         side,
         entry,
