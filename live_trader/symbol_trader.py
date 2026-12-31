@@ -656,12 +656,26 @@ class SymbolTrader:
             return
         mode = str(self.params.dynamic_stop_mode or "off").lower()
         if mode == "profit_lock":
-            from live_trader.dynamic_stop import favorable_gain_pct
+            from live_trader.dynamic_stop import favorable_gain_pct, propose_profit_lock_stop
 
             if favorable_gain_pct(self.side, self.entry_price, self.extreme) < self.params.profit_lock_arm_pct:
                 return
-            if not self._profit_lock_applied:
-                self._profit_lock_applied = True
+            if self._profit_lock_applied:
+                return
+            lock_stop = propose_profit_lock_stop(
+                self.side, self.entry_price, self.params.profit_lock_pct
+            )
+            if lock_stop is None:
+                return
+            self._profit_lock_applied = True
+            current = self.stop_price or (0.0 if self.side == "long" else float("inf"))
+            if not stop_improves(self.side, current, lock_stop):
+                return
+            if self.stop_price and abs(lock_stop - self.stop_price) < 0.005:
+                return
+            self.pending_stop = lock_stop
+            self._schedule_stop()
+            return
         step = self.params.trailing_step_pct / 100.0
         if step <= 0:
             return

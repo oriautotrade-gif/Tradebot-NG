@@ -1821,7 +1821,7 @@
       "trade_params.min_rvol": "Minimum relative volume on the signal bar (bar volume ÷ median prior bars). Unit: ratio.",
       "trade_params.initial_stop_offset_pct": "First stop-market offset from entry bid/ask. Unit: percent of that quote.",
       "trade_params.trailing_step_pct": "Each favorable step ratchets the stop by this % of entry. Unit: percent.",
-      "trade_params.dynamic_stop_mode": "off = step trail only. tiered = profit-tiered distance from the favorable extreme, hybrid max(long)/min(short) with step trail so the stop never loosens. profit_lock = hard stop at initial_stop_offset_pct; at profit_lock_arm_pct move stop to at least profit_lock_pct; then step-trail with trailing_step_pct so profit can run.",
+      "trade_params.dynamic_stop_mode": "off = step trail only. tiered = profit-tiered distance from the favorable extreme, hybrid max(long)/min(short) with step trail so the stop never loosens. profit_lock = hard stop at initial_stop_offset_pct; at profit_lock_arm_pct one replace locks profit_lock_pct (no step trail after lock).",
       "trade_params.profit_lock_arm_pct": "Profit-lock mode only: arm the lock when favorable open profit reaches this % from entry.",
       "trade_params.profit_lock_pct": "Profit-lock mode only: after arm, stop price locks this % profit from entry (fixed; no trailing).",
       "trade_params.tier_full_profit_pct": "When unrealized gain reaches this %, tiered offset shrinks to the floor. Example: initial 0.30%, tier full 0.45%, at +0.45% MFE offset → min_stop_offset_pct.",

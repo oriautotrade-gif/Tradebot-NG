@@ -604,12 +604,28 @@ def _arm_trail(position, now, bid, ask, step, latency: timedelta) -> None:
     if steps > position["steps_armed"]:
         position["steps_armed"] = steps
     if mode == "profit_lock":
-        from live_trader.dynamic_stop import favorable_gain_pct
+        from live_trader.dynamic_stop import favorable_gain_pct, propose_profit_lock_stop
 
         arm = float(snap.get("profit_lock_arm_pct", 0.7))
         if favorable_gain_pct(side, entry, float(position["extreme"])) < arm:
             return
+        if position.get("profit_lock_applied"):
+            return
+        lock_stop = propose_profit_lock_stop(
+            side, entry, float(snap.get("profit_lock_pct", 0.7))
+        )
+        if lock_stop is None:
+            return
         position["profit_lock_applied"] = True
+        if not stop_improves(side, position["stop"], lock_stop):
+            return
+        if abs(lock_stop - position["stop"]) < 0.005:
+            return
+        position["pending_stop"] = lock_stop
+        if position["pending_stop_time"] is None:
+            delay = int(snap["stop_update_delay_sec"])
+            position["pending_stop_time"] = now + timedelta(seconds=delay) + latency
+        return
     if step <= 0:
         return
     if mode == "off" and not step_increased:
