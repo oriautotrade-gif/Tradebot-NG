@@ -3026,8 +3026,34 @@
       startApp();
     });
     async function startApp() {
-      const probe = await apiFetch("/api/status");
-      if (!probe.ok) return;
+      const probeController = new AbortController();
+      const probeTimer = setTimeout(() => probeController.abort(), 20000);
+      let probe;
+      try {
+        probe = await apiFetch("/api/status", { signal: probeController.signal });
+      } catch (err) {
+        clearTimeout(probeTimer);
+        const msg = err && err.name === "AbortError"
+          ? "Dashboard status timed out after login. Restart trading-dashboard.service."
+          : "Could not load dashboard status after login.";
+        showLogin(msg);
+        return;
+      }
+      clearTimeout(probeTimer);
+      if (!probe.ok) {
+        let detail = "HTTP " + probe.status;
+        try {
+          const body = await probe.json();
+          if (body && body.detail) detail = String(body.detail);
+        } catch (_ignore) {
+          try {
+            const text = await probe.text();
+            if (text) detail = text.slice(0, 200);
+          } catch (_ignore2) { /* ignore */ }
+        }
+        showLogin("Login OK but dashboard failed: " + detail + ". Try restarting trading-dashboard.service.");
+        return;
+      }
       document.getElementById("login-screen").classList.add("hidden");
       document.getElementById("app").classList.remove("hidden");
       show("monitor");
