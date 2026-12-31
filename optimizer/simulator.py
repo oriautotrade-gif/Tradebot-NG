@@ -593,31 +593,7 @@ def _arm_trail(position, now, bid, ask, step, latency: timedelta) -> None:
         position["extreme"] = min(position["extreme"], ask)
     snap = position["trade"].params_snapshot
     mode = str(snap.get("dynamic_stop_mode") or "off").lower()
-    if mode == "profit_lock":
-        if position.get("profit_lock_applied"):
-            return
-        proposed = propose_dynamic_stop(
-            side,
-            entry,
-            float(position["extreme"]),
-            int(position["steps_armed"]),
-            snap,
-        )
-        if proposed is None:
-            return
-        if not stop_improves(side, position["stop"], proposed):
-            position["profit_lock_applied"] = True
-            return
-        if abs(proposed - position["stop"]) < 0.005:
-            position["profit_lock_applied"] = True
-            return
-        position["profit_lock_applied"] = True
-        position["pending_stop"] = proposed
-        if position["pending_stop_time"] is None:
-            delay = int(snap["stop_update_delay_sec"])
-            position["pending_stop_time"] = now + timedelta(seconds=delay) + latency
-        return
-    if step <= 0:
+    if step <= 0 and mode != "profit_lock":
         return
     if side == "long":
         gain = (position["extreme"] / entry) - 1.0
@@ -627,6 +603,15 @@ def _arm_trail(position, now, bid, ask, step, latency: timedelta) -> None:
     step_increased = steps > position["steps_armed"]
     if steps > position["steps_armed"]:
         position["steps_armed"] = steps
+    if mode == "profit_lock":
+        from live_trader.dynamic_stop import favorable_gain_pct
+
+        arm = float(snap.get("profit_lock_arm_pct", 0.7))
+        if favorable_gain_pct(side, entry, float(position["extreme"])) < arm:
+            return
+        position["profit_lock_applied"] = True
+    if step <= 0:
+        return
     if mode == "off" and not step_increased:
         return
     proposed = propose_dynamic_stop(

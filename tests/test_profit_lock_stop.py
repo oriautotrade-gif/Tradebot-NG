@@ -27,9 +27,22 @@ def test_dynamic_stop_profit_lock_waits_for_arm():
         dynamic_stop_mode="profit_lock",
         profit_lock_arm_pct=0.7,
         profit_lock_pct=0.7,
+        trailing_step_pct=0.05,
     ).__dict__
     assert propose_dynamic_stop("long", 100.0, 100.5, 0, params) is None
     assert propose_dynamic_stop("long", 100.0, 100.71, 0, params) == pytest.approx(100.70)
+
+
+def test_profit_lock_step_trail_above_lock_floor():
+    params = TradeParams(
+        dynamic_stop_mode="profit_lock",
+        profit_lock_arm_pct=0.7,
+        profit_lock_pct=0.7,
+        trailing_step_pct=0.10,
+    ).__dict__
+    # 1.2% MFE, 12 steps → step stop 101.10, floor lock 100.70
+    proposed = propose_dynamic_stop("long", 100.0, 101.2, 12, params)
+    assert proposed == pytest.approx(101.10)
 
 
 def test_initial_stop_uses_offset_then_replace_on_arm(tmp_path):

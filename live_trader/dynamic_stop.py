@@ -110,7 +110,15 @@ def propose_dynamic_stop(
         lock = float(_param(params, "profit_lock_pct", 0.7))
         if favorable_gain_pct(side, entry, extreme) < arm:
             return None
-        return propose_profit_lock_stop(side, entry, lock)
+        lock_stop = propose_profit_lock_stop(side, entry, lock)
+        step_stop = propose_step_trail_stop(
+            side,
+            entry,
+            extreme,
+            steps_armed,
+            float(_param(params, "trailing_step_pct", 0.2)),
+        )
+        return combine_hybrid_stop(side, step_stop, lock_stop)
     step_stop = propose_step_trail_stop(
         side,
         entry,

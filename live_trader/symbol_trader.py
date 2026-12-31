@@ -650,36 +650,18 @@ class SymbolTrader:
         )
 
     def _try_arm_trailing_stop(self, now: datetime) -> None:
-        from live_trader.dynamic_stop import propose_profit_lock_stop, stop_improves
+        from live_trader.dynamic_stop import stop_improves
 
         if self.state != TraderState.IN_POSITION or self.entry_price <= 0 or self.side is None:
             return
         mode = str(self.params.dynamic_stop_mode or "off").lower()
         if mode == "profit_lock":
-            if self._profit_lock_applied:
-                return
-            proposed = propose_profit_lock_stop(
-                self.side,
-                self.entry_price,
-                self.params.profit_lock_pct,
-            )
-            if proposed is None:
-                return
             from live_trader.dynamic_stop import favorable_gain_pct
 
             if favorable_gain_pct(self.side, self.entry_price, self.extreme) < self.params.profit_lock_arm_pct:
                 return
-            current = self.stop_price or (0.0 if self.side == "long" else float("inf"))
-            if not stop_improves(self.side, current, proposed):
+            if not self._profit_lock_applied:
                 self._profit_lock_applied = True
-                return
-            if self.stop_price and abs(proposed - self.stop_price) < 0.005:
-                self._profit_lock_applied = True
-                return
-            self._profit_lock_applied = True
-            self.pending_stop = proposed
-            self._schedule_stop()
-            return
         step = self.params.trailing_step_pct / 100.0
         if step <= 0:
             return
